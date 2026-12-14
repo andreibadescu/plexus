@@ -2,7 +2,13 @@
 //! with the operation in `CNI_COMMAND` and the network configuration on stdin.
 //! See <https://github.com/containernetworking/cni/blob/main/SPEC.md>.
 
+pub mod commands;
+pub mod conf;
+pub mod datapath;
+
 use serde::Serialize;
+
+pub use conf::{Env, NetConf};
 
 /// The CNI specification version plexus reports in its own output.
 pub const CNI_VERSION: &str = "1.1.0";
@@ -15,10 +21,22 @@ pub const SUPPORTED_VERSIONS: &[&str] = &["1.0.0", "1.1.0"];
 pub enum ErrorCode {
     /// The runtime asked for a CNI version the plugin does not support.
     IncompatibleVersion = 1,
+    /// The container is unknown to the plugin.
+    UnknownContainer = 3,
     /// A required environment variable is missing or invalid.
     InvalidEnvironment = 4,
     /// Stdin could not be decoded.
     DecodingFailure = 6,
+    /// A transient failure; the runtime should retry.
+    TryAgainLater = 11,
+    /// STATUS: the plugin cannot set up new pods.
+    PluginNotAvailable = 50,
+    /// plexus: no address is left in the node's pod CIDR.
+    Exhausted = 100,
+    /// plexus: creating or removing interfaces or routes failed.
+    Datapath = 101,
+    /// plexus: the agent refused or answered something unexpected.
+    Agent = 102,
 }
 
 /// A CNI error, printed on stdout as JSON with a non-zero exit status.
@@ -56,6 +74,12 @@ impl CniError {
     pub fn code(&self) -> u32 {
         self.code
     }
+
+    /// The short message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.msg
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -72,23 +96,36 @@ struct VersionRequest {
     cni_version: String,
 }
 
-/// Runs one CNI operation and returns the JSON to print on stdout.
+/// Runs one CNI operation and returns what to print on stdout, if anything.
 ///
 /// # Errors
 ///
-/// Returns a [`CniError`] for a missing or unknown command, undecodable stdin or an
-/// unsupported CNI version. The caller prints it and exits with a non-zero status.
-pub fn run(command: Option<&str>, stdin: &[u8]) -> Result<String, CniError> {
-    match command {
-        Some("VERSION") => version(stdin),
-        Some(other) => Err(CniError::new(
-            ErrorCode::InvalidEnvironment,
-            format!("unsupported CNI_COMMAND {other:?}"),
-        )),
-        None => Err(CniError::new(
+/// Returns a [`CniError`] for a missing or unknown command, undecodable stdin, an
+/// unsupported CNI version or a failed operation. The caller prints it and exits with a
+/// non-zero status.
+pub fn run(env: &Env, stdin: &[u8]) -> Result<Option<String>, CniError> {
+    let Some(command) = env.command.as_deref() else {
+        return Err(CniError::new(
             ErrorCode::InvalidEnvironment,
             "CNI_COMMAND is not set",
-        )),
+        ));
+    };
+    if command == "VERSION" {
+        return version(stdin).map(Some);
+    }
+    if !["ADD", "DEL", "CHECK", "STATUS", "GC"].contains(&command) {
+        return Err(CniError::new(
+            ErrorCode::InvalidEnvironment,
+            format!("unsupported CNI_COMMAND {command:?}"),
+        ));
+    }
+    let conf = NetConf::parse(stdin)?;
+    match command {
+        "ADD" => commands::add(env, &conf).map(Some),
+        "DEL" => commands::del(env, &conf).map(|()| None),
+        "CHECK" => commands::check(env, &conf).map(|()| None),
+        "STATUS" => commands::status(&conf).map(|()| None),
+        _ => commands::gc(&conf).map(|()| None),
     }
 }
 
@@ -132,35 +169,59 @@ pub fn to_json(value: &impl Serialize) -> Result<String, CniError> {
 mod tests {
     use super::*;
 
+    fn command(name: &str) -> Env {
+        Env {
+            command: Some(name.into()),
+            ..Env::default()
+        }
+    }
+
     #[test]
     fn version_lists_supported_versions() {
-        let out = run(Some("VERSION"), br#"{"cniVersion":"1.0.0"}"#).unwrap();
+        let out = run(&command("VERSION"), br#"{"cniVersion":"1.0.0"}"#).unwrap();
         assert_eq!(
-            out,
-            r#"{"cniVersion":"1.1.0","supportedVersions":["1.0.0","1.1.0"]}"#
+            out.as_deref(),
+            Some(r#"{"cniVersion":"1.1.0","supportedVersions":["1.0.0","1.1.0"]}"#)
         );
     }
 
     #[test]
     fn version_accepts_empty_stdin() {
-        assert!(run(Some("VERSION"), b"\n").is_ok());
+        assert!(run(&command("VERSION"), b"\n").is_ok());
     }
 
     #[test]
     fn version_rejects_unknown_version() {
-        let err = run(Some("VERSION"), br#"{"cniVersion":"0.3.1"}"#).unwrap_err();
+        let err = run(&command("VERSION"), br#"{"cniVersion":"0.3.1"}"#).unwrap_err();
         assert_eq!(err.code(), 1);
     }
 
     #[test]
     fn version_rejects_bad_json() {
-        let err = run(Some("VERSION"), b"{").unwrap_err();
+        let err = run(&command("VERSION"), b"{").unwrap_err();
         assert_eq!(err.code(), 6);
     }
 
     #[test]
     fn missing_and_unknown_commands_are_rejected() {
-        assert_eq!(run(None, b"").unwrap_err().code(), 4);
-        assert_eq!(run(Some("FROB"), b"").unwrap_err().code(), 4);
+        assert_eq!(run(&Env::default(), b"").unwrap_err().code(), 4);
+        assert_eq!(run(&command("FROB"), b"").unwrap_err().code(), 4);
+    }
+
+    #[test]
+    fn network_commands_check_the_configuration_first() {
+        assert_eq!(
+            run(&command("ADD"), br#"{"cniVersion":"0.3.1"}"#)
+                .unwrap_err()
+                .code(),
+            1
+        );
+        assert_eq!(run(&command("DEL"), b"[]").unwrap_err().code(), 6);
+    }
+
+    #[test]
+    fn add_needs_the_pod_environment() {
+        let err = run(&command("ADD"), br#"{"cniVersion":"1.1.0"}"#).unwrap_err();
+        assert_eq!(err.code(), 4);
     }
 }

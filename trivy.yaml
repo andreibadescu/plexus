@@ -1,0 +1,2 @@
+# Trivy loads this file from the working directory, which ./check sets to the project root.
+ignorefile: .trivyignore.yaml

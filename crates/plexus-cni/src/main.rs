@@ -3,25 +3,25 @@
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
+use plexus_cni::{CniError, Env, ErrorCode};
+
 fn main() -> ExitCode {
-    let command = std::env::var("CNI_COMMAND").ok();
+    let env = Env::from_lookup(|key| std::env::var(key).ok());
     let mut stdin = Vec::new();
     let result = match std::io::stdin().read_to_end(&mut stdin) {
-        Ok(_) => plexus_cni::run(command.as_deref(), &stdin),
-        Err(e) => Err(plexus_cni::CniError::new(
-            plexus_cni::ErrorCode::DecodingFailure,
-            "cannot read stdin",
-        )
-        .with_details(e.to_string())),
+        Ok(_) => plexus_cni::run(&env, &stdin),
+        Err(e) => Err(
+            CniError::new(ErrorCode::DecodingFailure, "cannot read stdin")
+                .with_details(e.to_string()),
+        ),
     };
     let (out, status) = match result {
         Ok(out) => (out, ExitCode::SUCCESS),
-        Err(err) => (
-            plexus_cni::to_json(&err).unwrap_or_default(),
-            ExitCode::FAILURE,
-        ),
+        Err(err) => (plexus_cni::to_json(&err).ok(), ExitCode::FAILURE),
     };
-    // The runtime reads the result or error from stdout; nothing useful remains if that fails.
-    let _ = writeln!(std::io::stdout(), "{out}");
+    if let Some(out) = out {
+        // The runtime reads the result or error from stdout; nothing useful remains if that fails.
+        let _ = writeln!(std::io::stdout(), "{out}");
+    }
     status
 }

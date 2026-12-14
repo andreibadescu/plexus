@@ -36,7 +36,8 @@ install_tool kubectl "https://dl.k8s.io/release/$2/bin/linux/$arch/kubectl" "$ku
 
 check_isolation() {
     # </dev/null keeps the caller's stdin for the command that follows.
-    shares=$(in_vm sh -c 'findmnt -rn -o FSTYPE,SOURCE,TARGET -t virtiofs,9p,fuse.sshfs,sshfs || true' </dev/null)
+    shares=$(in_vm sh -c 'findmnt -rn -o FSTYPE,SOURCE,TARGET -t virtiofs,9p,fuse.sshfs,sshfs || true
+[ ! -e /Users ] || echo "/Users exists"' </dev/null)
     if [ -n "$shares" ]; then
         printf 'The test VM has host shares; refusing to use it:\n%s\n' "$shares" >&2
         exit 1
@@ -50,6 +51,7 @@ check_isolation() {
 
 case "${1-}" in
     up)
+        "$(dirname "$0")/disk-check" 15
         if ! colima status -p "$profile" >/dev/null 2>&1; then
             colima start -p "$profile" --cpu 4 --memory 8 --disk 40 --mount none \
                 --activate=false --ssh-config=false --port-forwarder none

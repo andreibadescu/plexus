@@ -1,0 +1,196 @@
+#!/bin/sh
+# shellcheck disable=SC2310,SC2312 # Every check compares output: a failed command yields empty output, which fails the check.
+# Pod networking checks, run inside the test VM by scripts/e2e: run.sh IMAGE
+# Each check prints "PASS | scenario | observation"; the first failure stops the run.
+set -eu
+image=$1
+dir=$(cd "$(dirname "$0")/../.." && pwd)
+ns=plexus-e2e
+agnhost=registry.k8s.io/e2e-test-images/agnhost:2.61@sha256:101f3357d1ad890c3090e78ea6c6a47dc5137cbe19836796e13d5dcb2b84d2e6
+cp=plexus-control-plane
+w1=plexus-worker
+w2=plexus-worker2
+passed=0
+agent_patched=false
+
+k() { kubectl --context kind-plexus "$@"; }
+pass() { passed=$((passed + 1)); echo "PASS | $1 | $2"; }
+fail() { echo "FAIL | $1 | $2" >&2; exit 1; }
+
+cleanup() {
+    docker rm -f plexus-e2e-echo >/dev/null 2>&1 || true
+    if [ "$agent_patched" = true ]; then
+        k -n kube-system patch ds plexus-agent --type json \
+            -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector"}]' >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+
+# retry SECONDS COMMAND...: run COMMAND until it succeeds or SECONDS pass.
+retry() {
+    end=$(($(date +%s) + $1))
+    shift
+    until "$@"; do
+        [ "$(date +%s)" -lt "$end" ] || return 1
+        sleep 2
+    done
+}
+
+ip_int() { echo "$1" | awk -F. '{ print (($1 * 256 + $2) * 256 + $3) * 256 + $4 }'; }
+in_cidr() {
+    awk -v ip="$(ip_int "$1")" -v net="$(ip_int "${2%/*}")" -v bits="${2#*/}" \
+        'BEGIN { size = 2 ^ (32 - bits); exit !(int(ip / size) == int(net / size)) }'
+}
+pod_ip() { k -n "$ns" get pod "$1" -o jsonpath='{.status.podIP}'; }
+node_cidr() { k get node "$1" -o jsonpath='{.spec.podCIDR}'; }
+node_ip() { k get node "$1" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}'; }
+fetch() { k -n "$ns" exec "$1" -- wget -qO- -T 5 "$2" || echo "(no answer)"; }
+plx_links() { docker exec "$1" ip -o link show | grep -c ': plx' || true; }
+leased() { docker exec "$1" cat /var/lib/plexus/ipam.json | grep -q "\"ip\": \"$2\""; }
+agents_gone() { [ -z "$(k -n kube-system get pods -l app.kubernetes.io/name=plexus-agent -o name)" ]; }
+
+# pod NAME NODE ARGS: an agnhost pod pinned to NODE.
+pod() {
+    k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $1
+  namespace: $ns
+  labels: {app: $1}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $2}
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: main
+      image: $agnhost
+      args: [$3]
+YAML
+}
+
+echo "== Installing $image"
+sed "s|image: plexus.local/plexus:dev|image: $image|" "$dir/deploy/kubernetes/plexus.yaml" | k apply -f - >/dev/null
+k -n kube-system rollout status ds/plexus-agent --timeout=180s >/dev/null
+# Older plexus tags on the nodes only take space. ctr removes just the tag (crictl rmi would
+# remove the image with all its tags, including the current one if the content is the same).
+for node in "$cp" "$w1" "$w2"; do
+    docker exec "$node" ctr -n k8s.io images ls -q | grep '^plexus.local/plexus:' | grep -vx "$image" |
+        xargs -r docker exec "$node" ctr -n k8s.io images rm >/dev/null 2>&1 || true
+done
+k wait --for=condition=Ready nodes --all --timeout=180s >/dev/null
+ready=$(k get nodes --no-headers | awk '$2 == "Ready"' | wc -l)
+[ "$ready" -eq 3 ] || fail "Nodes become Ready after install" "$ready of 3 nodes Ready"
+pass "Nodes become Ready after install" "3 of 3 nodes Ready"
+# Pod readiness, not rollout status: a deployment stuck without a CNI for 10 minutes stays
+# marked ProgressDeadlineExceeded even after its pods start.
+k -n kube-system wait --for=condition=Ready pod -l k8s-app=kube-dns --timeout=180s >/dev/null
+
+echo "== Workloads"
+k delete namespace "$ns" --ignore-not-found --wait=true >/dev/null
+k create namespace "$ns" >/dev/null
+pod server-a "$w1" '"netexec", "--http-port=8080"'
+pod server-b "$w2" '"netexec", "--http-port=8080"'
+pod client-a "$w1" '"pause"'
+k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Service
+metadata: {name: server-b, namespace: $ns}
+spec:
+  selector: {app: server-b}
+  ports: [{port: 8080}]
+YAML
+k -n "$ns" wait --for=condition=Ready pod --all --timeout=180s >/dev/null
+
+echo "== Checks"
+for p in server-a:$w1 server-b:$w2 client-a:$w1; do
+    name=${p%%:*} node=${p#*:} ip=$(pod_ip "${p%%:*}") cidr=$(node_cidr "${p#*:}")
+    in_cidr "$ip" "$cidr" || fail "Pod gets an address from its node's CIDR" "$name $ip not in $node $cidr"
+done
+pass "Pod gets an address from its node's CIDR" "server-a, client-a in $(node_cidr "$w1"), server-b in $(node_cidr "$w2")"
+
+got=$(fetch client-a "http://$(pod_ip server-a):8080/hostname")
+[ "$got" = server-a ] || fail "Same-node pods connect" "got '$got'"
+pass "Same-node pods connect" "client-a -> server-a on $w1 answered $got"
+
+got=$(fetch client-a "http://$(pod_ip server-b):8080/hostname")
+[ "$got" = server-b ] || fail "Pods on different nodes connect" "got '$got'"
+pass "Pods on different nodes connect" "client-a on $w1 -> server-b on $w2 answered $got"
+
+got=$(fetch client-a "http://$(pod_ip server-b):8080/clientip")
+[ "${got%:*}" = "$(pod_ip client-a)" ] || fail "The peer sees the real pod address" "server-b saw $got"
+pass "The peer sees the real pod address" "server-b saw ${got%:*}, client-a's address"
+
+got=$(fetch client-a "http://server-b.$ns.svc.cluster.local:8080/hostname")
+[ "$got" = server-b ] || fail "Pods reach a service by name" "got '$got'"
+pass "Pods reach a service by name" "server-b.$ns.svc.cluster.local answered $got"
+
+docker rm -f plexus-e2e-echo >/dev/null 2>&1 || true
+docker run -d --rm --name plexus-e2e-echo --network kind "$agnhost" netexec --http-port=8080 >/dev/null
+echo_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' plexus-e2e-echo)
+answers() { [ "$(fetch "$1" "$2")" != "(no answer)" ]; }
+retry 30 answers client-a "http://$echo_ip:8080/hostname" || fail "Traffic leaving the cluster is masqueraded" "outside server never answered"
+got=$(fetch client-a "http://$echo_ip:8080/clientip")
+[ "${got%:*}" = "$(node_ip "$w1")" ] || fail "Traffic leaving the cluster is masqueraded" "outside server saw $got"
+pass "Traffic leaving the cluster is masqueraded" "server outside the cluster saw ${got%:*}, $w1's address"
+
+routes=$(docker exec "$w1" ip -4 route show proto 112)
+for n in "$cp" "$w2"; do
+    echo "$routes" | grep -q "^$(node_cidr "$n") via $(node_ip "$n") " ||
+        fail "Routes follow nodes" "no route to $n in: $routes"
+done
+echo "$routes" | grep -q "^unreachable $(node_cidr "$w1")" || fail "Routes follow nodes" "no unreachable route in: $routes"
+pass "Routes follow nodes" "$w1 routes $(node_cidr "$cp") and $(node_cidr "$w2") via their nodes; own CIDR unreachable"
+
+docker exec "$w1" ip route add 10.244.250.0/24 via "$(node_ip "$w2")" proto 112
+stale_gone() { [ -z "$(docker exec "$w1" ip -4 route show 10.244.250.0/24)" ]; }
+retry 60 stale_gone || fail "Stale routes are removed" "10.244.250.0/24 still present after 60s"
+pass "Stale routes are removed" "a stray proto 112 route on $w1 was removed by the agent"
+
+before=$(plx_links "$w2")
+pod tmp "$w2" '"pause"'
+k -n "$ns" wait --for=condition=Ready pod/tmp --timeout=120s >/dev/null
+tmp_ip=$(pod_ip tmp)
+leased "$w2" "$tmp_ip" || fail "Deleting a pod frees its interface and address" "$tmp_ip not leased while running"
+[ "$(plx_links "$w2")" -eq $((before + 1)) ] || fail "Deleting a pod frees its interface and address" "no new interface"
+k -n "$ns" delete pod tmp --wait=true >/dev/null
+freed() { [ "$(plx_links "$w2")" -eq "$before" ] && ! leased "$w2" "$tmp_ip"; }
+retry 60 freed || fail "Deleting a pod frees its interface and address" "interface or lease of $tmp_ip remains"
+pass "Deleting a pod frees its interface and address" "$tmp_ip released and its veth removed on $w2"
+
+server_b=$(pod_ip server-b)
+k -n kube-system delete pod -l app.kubernetes.io/name=plexus-agent --field-selector "spec.nodeName=$w2" --wait=true >/dev/null
+k -n kube-system rollout status ds/plexus-agent --timeout=120s >/dev/null
+leased "$w2" "$server_b" || fail "Agent restart keeps pod addresses" "$server_b lost from the saved state"
+got=$(fetch client-a "http://$server_b:8080/hostname")
+[ "$got" = server-b ] || fail "Agent restart keeps pod addresses" "server-b unreachable after restart"
+pod tmp2 "$w2" '"pause"'
+k -n "$ns" wait --for=condition=Ready pod/tmp2 --timeout=120s >/dev/null
+[ "$(pod_ip tmp2)" != "$server_b" ] || fail "Agent restart keeps pod addresses" "new pod reused $server_b"
+pass "Agent restart keeps pod addresses" "after restarting $w2's agent server-b kept $server_b; a new pod got $(pod_ip tmp2)"
+
+for verb in DEL DEL STATUS; do
+    docker exec "$w1" sh -c "echo '{\"cniVersion\":\"1.1.0\",\"name\":\"plexus\",\"type\":\"plexus\"}' |
+        CNI_COMMAND=$verb CNI_CONTAINERID=plexus-e2e-missing CNI_IFNAME=eth0 CNI_PATH=/opt/cni/bin /opt/cni/bin/plexus" ||
+        fail "DEL is idempotent and STATUS reports ready" "$verb failed"
+done
+pass "DEL is idempotent and STATUS reports ready" "DEL twice for an unknown container and STATUS exit 0 on $w1"
+
+agent_patched=true
+k -n kube-system patch ds plexus-agent --type merge \
+    -p '{"spec":{"template":{"spec":{"nodeSelector":{"plexus.dev/e2e":"no-agent"}}}}}' >/dev/null
+retry 60 agents_gone || fail "Pods wait for the agent" "agents still running"
+pod waiter "$w1" '"pause"'
+sleep 20
+phase=$(k -n "$ns" get pod waiter -o jsonpath='{.status.phase}')
+[ "$phase" != Running ] || fail "Pods wait for the agent" "waiter is Running without an agent"
+events=$(k -n "$ns" get events --field-selector involvedObject.name=waiter -o jsonpath='{.items[*].message}')
+node_msg=$(k get node "$w1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}')
+k -n kube-system patch ds plexus-agent --type json -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector"}]' >/dev/null
+agent_patched=false
+k -n kube-system rollout status ds/plexus-agent --timeout=120s >/dev/null
+k -n "$ns" wait --for=condition=Ready pod/waiter --timeout=240s >/dev/null ||
+    fail "Pods wait for the agent" "waiter did not start after the agent returned"
+pass "Pods wait for the agent" "without an agent: phase $phase; events: ${events:-none}; node: ${node_msg:-none}; then Running"
+
+k delete namespace "$ns" --wait=false >/dev/null
+echo "All $passed checks passed."

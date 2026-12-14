@@ -33,13 +33,16 @@ case "${1-}" in
             echo "Archive $2 has sha256 $sum, expected $3; not loading it." >&2
             exit 1
         fi
-        vm sh -c 'umask 077; cat > /tmp/plexus-image.tar' < "$2"
+        # One remote shell: the copy, the check and the load share a private temp file that
+        # the trap removes whatever happens.
         # shellcheck disable=SC2016 # The script expands inside the VM.
         vm sh -euc '
-trap "rm -f /tmp/plexus-image.tar" EXIT
-printf "%s  /tmp/plexus-image.tar\n" "$1" | sha256sum -c --quiet - ||
+tmp=$(mktemp /tmp/plexus-image.XXXXXX)
+trap "rm -f \"$tmp\"" EXIT
+cat > "$tmp"
+printf "%s  %s\n" "$1" "$tmp" | sha256sum -c --quiet - ||
     { echo "Image archive changed in transit; not loading it." >&2; exit 1; }
-kind load image-archive /tmp/plexus-image.tar --name "$2"' sh "$sum" "$name"
+kind load image-archive "$tmp" --name "$2"' sh "$sum" "$name" < "$2"
         echo "Loaded $2 (sha256 $sum) into $name."
         ;;
     kubectl)

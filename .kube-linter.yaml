@@ -1,0 +1,14 @@
+# Every built-in check except the ones below; exceptions specific to one object are
+# annotated on that object with their reason.
+checks:
+  addAllBuiltIn: true
+  exclude:
+    # Manifests keep Kubernetes' conventional field order (name first), not alphabetical.
+    - sorted-keys
+    # Needs network to download schemas; kubeconform validates them in ./check security.
+    - schema-validation
+    # Organisation conventions (owner label, contact e-mail) that a public project lacks.
+    - required-annotation-email
+    - required-label-owner
+    # The cluster's default DNS settings are what plexus wants.
+    - dnsconfig-options

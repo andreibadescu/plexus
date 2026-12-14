@@ -1,0 +1,39 @@
+#!/bin/sh
+# End-to-end test: build the plexus image, load it into the test cluster, install plexus and
+# check pod networking. Usage: scripts/e2e [--fresh]   (--fresh recreates the cluster first)
+# Only the image archive and the test inputs go into the test VM.
+# Needs at least 15 GB free on the Mac (scripts/disk-check).
+set -eu
+root=$(cd -P "$(dirname "$0")/.." && pwd -P)
+cd "$root"
+mkdir -p .local
+arch=$(docker info --format '{{.Architecture}}')
+case "$arch" in
+    aarch64 | arm64) platform=linux/arm64 ;;
+    x86_64 | amd64) platform=linux/amd64 ;;
+    *) echo "Unsupported Docker architecture $arch" >&2; exit 1 ;;
+esac
+revision=$(git describe --always --dirty)
+archive=.local/plexus-e2e.tar
+
+scripts/disk-check 15
+scripts/image plexus.local/plexus:build >/dev/null
+# The tag carries the image ID, so every new build rolls the DaemonSet.
+id=$(docker image inspect -f '{{.Id}}' plexus.local/plexus:build)
+id=${id#sha256:}
+tag=plexus.local/plexus:$revision-$(printf '%.12s' "$id")
+docker tag plexus.local/plexus:build "$tag"
+docker save --platform "$platform" -o "$archive" "$tag"
+sum=$(shasum -a 256 "$archive")
+sum=${sum%% *}
+printf '%s %s %s\n' "$tag" "$sum" "$revision" > .local/plexus-e2e.build
+echo "Build record: $tag sha256 $sum" >&2
+
+if [ "${1-}" = --fresh ]; then
+    scripts/cluster down || true
+fi
+scripts/cluster up >/dev/null
+scripts/cluster load "$archive" "$sum"
+tar -cf - tests/e2e deploy/kubernetes |
+    scripts/vm ssh sh -c 'rm -rf /tmp/plexus-e2e && mkdir -m 700 /tmp/plexus-e2e && tar -xf - -C /tmp/plexus-e2e'
+scripts/vm ssh sh /tmp/plexus-e2e/tests/e2e/run.sh "$tag"

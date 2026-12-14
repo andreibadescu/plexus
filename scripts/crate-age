@@ -1,7 +1,11 @@
 #!/bin/sh
 # Fail if any crates.io package in Cargo.lock was published less than MIN_AGE_DAYS (7) ago.
-# Needs network. Publish dates never change, so they are cached.
+# With --suggest, also print the cargo update command for the newest compatible release that
+# is old enough. Needs network. Publish dates never change, so they are cached.
 set -eu
+suggest=false
+[ "${1-}" != --suggest ] || suggest=true
+ua='User-Agent: plexus-crate-age (github.com/andreibadescu/plexus)'
 min_days=${MIN_AGE_DAYS:-7}
 now=$(date +%s)
 cutoff=$((now - min_days * 86400))
@@ -21,8 +25,7 @@ while read -r name version; do
     file=$cache/$name-$version
     if [ ! -s "$file" ]; then
         sleep 1 # crates.io crawler policy: at most one request per second.
-        curl -fsS --proto '=https' -H 'User-Agent: plexus-crate-age (github.com/andreibadescu/plexus)' \
-            "https://crates.io/api/v1/crates/$name/$version" | jq -er .version.created_at > "$file.tmp"
+        curl -fsS --proto '=https' -H "$ua" "https://crates.io/api/v1/crates/$name/$version" | jq -er .version.created_at > "$file.tmp"
         mv "$file.tmp" "$file"
     fi
     published=$(cat "$file")
@@ -30,6 +33,22 @@ while read -r name version; do
     if [ "$published_at" -gt "$cutoff" ]; then
         echo "$name $version was published $published, less than $min_days days ago." >&2
         young=1
+        if [ "$suggest" = true ]; then
+            sleep 1
+            # Same major version (same minor for 0.x), not yanked, no pre-release, old enough.
+            older=$(curl -fsS --proto '=https' -H "$ua" "https://crates.io/api/v1/crates/$name/versions?per_page=100" |
+                jq -r --arg v "$version" --argjson cutoff "$cutoff" '
+                    ($v | split(".")) as $p
+                    | [.versions[] | select((.yanked | not) and (.num | test("-") | not)
+                        and ((.created_at | sub("\\.[0-9]+"; "") | fromdateiso8601) < $cutoff)
+                        and ((.num | split(".")) as $q | if $p[0] == "0" then $q[0:2] == $p[0:2] else $q[0] == $p[0] end))]
+                    | first | .num // empty')
+            if [ -n "$older" ]; then
+                echo "  cargo update -p $name@$version --precise $older"
+            else
+                echo "  no compatible release of $name is old enough"
+            fi
+        fi
     fi
 done < "$list"
 [ "$young" = 0 ] || exit 1

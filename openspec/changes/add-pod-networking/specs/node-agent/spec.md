@@ -1,0 +1,52 @@
+# Node agent
+
+## ADDED Requirements
+
+### Requirement: Node readiness
+
+The agent SHALL install the plugin and the CNI configuration only once it can serve the
+plugin, which makes the node `Ready`.
+
+#### Scenario: Nodes become Ready after install
+
+- **WHEN** plexus is installed on the cluster without a CNI
+- **THEN** all three nodes become `Ready`
+
+### Requirement: Routes between nodes
+
+The agent SHALL route every other node's pod CIDR via that node's `InternalIP`, mark its own
+CIDR unreachable, and remove routes with its protocol (112) that it does not want.
+
+#### Scenario: Routes follow nodes
+
+- **WHEN** the agents run on all nodes
+- **THEN** each node routes the other nodes' pod CIDRs via their addresses and its own CIDR as unreachable
+
+#### Scenario: Stale routes are removed
+
+- **WHEN** a protocol 112 route that no node needs appears
+- **THEN** the agent removes it within a minute
+
+### Requirement: Durable allocations
+
+The agent SHALL keep allocations across restarts and SHALL refuse to start on state it cannot
+trust.
+
+#### Scenario: Agent restart keeps pod addresses
+
+- **WHEN** a node's agent restarts
+- **THEN** existing pods keep their addresses and connectivity and new pods get other addresses
+
+#### Scenario: A corrupt state file stops the agent
+
+- **WHEN** the state file cannot be decoded
+- **THEN** loading fails with an error naming the file instead of starting with an empty pool
+
+### Requirement: Agent outages
+
+While a node's agent is down, new pods on it SHALL wait rather than start without networking.
+
+#### Scenario: Pods wait for the agent
+
+- **WHEN** the agent is removed from a node and a pod is scheduled there
+- **THEN** the pod does not run, and once the agent returns the pod starts

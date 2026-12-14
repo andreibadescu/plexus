@@ -10,8 +10,9 @@ strict_lint() {
     # check and flow come verbatim from project-starter, which tests them; its A && B || C
     # idiom is deliberate, so they get warnings and errors only.
     shellcheck --norc --severity=warning check flow
-    shellcheck quality scripts/*
-    hadolint --failure-threshold style tools/dev/Dockerfile
+    shellcheck quality scripts/* tests/e2e/*.sh
+    hadolint --failure-threshold style tools/dev/Dockerfile deploy/image/Dockerfile
+    kube-linter lint --config .kube-linter.yaml deploy/kubernetes
     markdownlint-cli2
 }
 strict_build() {
@@ -24,6 +25,7 @@ project_tests() {
 security_checks() {
     scripts/crate-age
     cargo deny --log-level error check advisories
+    kubeconform -strict -summary -kubernetes-version 1.34.0 deploy/kubernetes
 }
 
 (strict_lint)

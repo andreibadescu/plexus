@@ -9,8 +9,15 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+plexus-api.workspace = true
+futures.workspace = true
+ipnet.workspace = true
+nix.workspace = true
+rtnetlink.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

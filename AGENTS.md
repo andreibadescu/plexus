@@ -69,4 +69,12 @@ infrastructure skills out of public repositories.
   that run before a command that reads stdin.
 - `docker save --platform` for multi-arch images, or `kind load` fails on missing content.
 - Kind nodes: containerd 2.x, Debian trixie, `rp_filter=1`, `ip_forward=1`, kube-proxy in
-  iptables mode, pod CIDRs from 10.244.0.0/16 per node.
+  iptables mode, pod CIDRs from 10.244.0.0/16 per node. containerd calls CNI STATUS, so a
+  node without a running agent reports NotReady.
+- Disk: the Mac filled up once and broke every Colima VM with I/O errors. Keep the guards
+  (`scripts/disk-check`), never build images that carry `target/`, and remove old images.
+- The default Colima VM shares Docker with other projects (other `*-dev` images and
+  volumes): only remove images labelled `change=plexus/*` or created by plexus builds.
+- If DNS fails in the default VM after a restart, its `/etc/resolv.conf` may point at
+  192.168.5.1; the working resolver is the gateway, 192.168.5.2.
+- `crictl rmi TAG` removes the whole image with every tag; use `ctr -n k8s.io images rm`.

@@ -20,9 +20,13 @@ fi
 hash=$(cat "$root/tools/dev/Dockerfile" "$root/tools/dev/fetch.sh" \
     "$root/tools/dev/node/package.json" "$root/tools/dev/node/package-lock.json" | git hash-object --stdin)
 image=plexus-dev:$(printf '%.12s' "$hash")
+"$root/scripts/disk-check" 10
 if ! docker image inspect "$image" >/dev/null 2>&1; then
     echo "Building $image" >&2
     docker build -q --label change=plexus/dev -t "$image" "$root/tools/dev" >/dev/null
+    # Older dev images are 2-3 GB each; keep only the current one.
+    docker images --filter label=change=plexus/dev --format '{{.Repository}}:{{.Tag}}' |
+        grep -vx "$image" | xargs -r docker rmi >/dev/null 2>&1 || true
 fi
 
 prefs=$(git -C "$root" config --local --get starter.preferencesFile || true)

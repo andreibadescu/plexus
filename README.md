@@ -7,15 +7,48 @@ moves the datapath into eBPF for network policy, service load balancing and flow
 It is a portfolio project: built in public, tested on real multi-node clusters, and meant to
 be read as well as run.
 
-> **Status:** bootstrap. The development environment, checks and test cluster work; the
-> plugin answers the CNI `VERSION` command. Pod networking is the next milestone.
+> **Status:** pod networking works. On a three-node cluster pods get addresses, reach each
+> other on the same node and across nodes, use Services and DNS, and reach the outside world.
+> eBPF flow visibility is the next milestone.
+
+## How it works
+
+```text
+ pod netns                   node                                        other node
+ eth0 10.244.1.5/32          plx3fa9c2e81d04 (veth, no address)
+ default via 169.254.1.1 ──► 10.244.1.5/32 dev plx…         (pod route, plugin)
+                             10.244.2.0/24 via 172.18.0.4    (node route, agent) ──► 172.18.0.4
+                             nftables: masquerade pod traffic leaving 10.244.0.0/16
+```
+
+- **`plexus-cni`**, the plugin the container runtime runs for each pod: creates a veth
+  pair, gives the pod side a /32 address and a link-local gateway whose neighbour entry is
+  the host side's MAC, and routes the address into the host side. No bridge.
+- **`plexus-agent`**, a DaemonSet: owns each node's pod addresses (kept on disk), answers the
+  plugin over a unix socket, routes every other node's pod CIDR via that node, masquerades
+  traffic leaving the cluster, and installs the plugin and its CNI configuration.
+- **`plexus-api`**: the small JSON protocol between them.
+
+Design and trade-offs:
+[openspec/changes/archive/](openspec/changes/archive/).
+
+## Try it
+
+```sh
+scripts/vm up           # test VM without host shares (Colima, 4 CPUs, 8 GiB)
+scripts/e2e --fresh     # new 3-node kind cluster, build and install plexus, run every check
+scripts/cluster kubectl get pods -A -o wide
+```
+
+`scripts/e2e` prints one `PASS` line per scenario, from "Pods on different nodes connect"
+to "Pods wait for the agent".
 
 ## Roadmap
 
 | Milestone | What it adds |
 | --- | --- |
-| Bootstrap | Pinned dev container, strict checks, share-free test VM with a kind cluster |
-| Pod networking | CNI plugin and node agent: IPAM from each node's pod CIDR, routed veth pairs, routes between nodes, masquerade |
+| Bootstrap (done) | Pinned dev container, strict checks, share-free test VM with a kind cluster |
+| Pod networking (done) | CNI plugin and node agent: IPAM from each node's pod CIDR, routed veth pairs, routes between nodes, masquerade |
 | Flow visibility | eBPF programs on each pod's interface report flows to the agent and a small CLI |
 | Network policy | Kubernetes NetworkPolicy enforced in eBPF by pod identity |
 | kube-proxy replacement | Services load-balanced in eBPF at connect time, NodePort |
@@ -54,8 +87,10 @@ scripts/cluster load IMAGE.tar SHA256          # load an image archive into ever
 scripts/cluster down && scripts/vm down        # stop
 ```
 
-Nodes stay `NotReady` until a CNI is installed. `docker save` multi-platform images with
-`--platform linux/arm64` (or the VM's architecture) before loading them.
+Nodes stay `NotReady` until a CNI is installed. `scripts/image TAG` builds the plexus image:
+the binaries compile in the dev container (cached between builds) and only they are
+packaged. Heavy steps check for free disk space first (`scripts/disk-check`), because
+Colima's disks grow on demand and a full Mac disk breaks every VM.
 
 ## Verify
 
@@ -65,7 +100,8 @@ Every check runs inside the dev container (`runner=workspace` in `check`).
 | --- | --- |
 | Formatting and lint during development | `scripts/dev ./check style` |
 | Ordinary change | `scripts/dev ./check` |
-| Dependencies, release age and scanners | `scripts/dev --net ./check security` |
+| Dependencies, release age, manifest schemas and scanners | `scripts/dev --net ./check security` |
+| Pod networking on a real cluster | `scripts/e2e` |
 | A planned change before merging | `scripts/dev ./flow NAME ready REVIEWED_SHA` |
 
 ## License

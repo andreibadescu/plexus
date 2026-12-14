@@ -1,0 +1,28 @@
+#!/bin/sh
+# Build the plexus image for the Docker engine's architecture: compile in the dev container
+# (incremental, cached), then package the two binaries. Prints the image tag.
+# Usage: scripts/image TAG
+set -eu
+root=$(cd -P "$(dirname "$0")/.." && pwd -P)
+cd "$root"
+tag=${1:?Usage: scripts/image TAG}
+scripts/disk-check 10
+arch=$(docker info --format '{{.Architecture}}')
+case "$arch" in
+    aarch64 | arm64) triple=aarch64-unknown-linux-musl ;;
+    x86_64 | amd64) triple=x86_64-unknown-linux-musl ;;
+    *) echo "Unsupported Docker architecture $arch" >&2; exit 1 ;;
+esac
+context=.local/image
+rm -rf "$context"
+mkdir -p "$context"
+cp deploy/image/Dockerfile "$context/"
+# shellcheck disable=SC2016 # Expands inside the container.
+scripts/dev env CC_aarch64_unknown_linux_musl=musl-gcc CC_x86_64_unknown_linux_musl=musl-gcc sh -euc '
+cargo build --release --locked --quiet --target "$1" --bin plexus-agent --bin plexus-cni
+cp "$CARGO_TARGET_DIR/$1/release/plexus-agent" "$CARGO_TARGET_DIR/$1/release/plexus-cni" "$2/"' sh "$triple" "$context" >&2
+docker build -q --label change=plexus/image -t "$tag" "$context" >/dev/null
+# Keep only the newest plexus image; older ones are a few hundred MB each over time.
+docker images --filter label=change=plexus/image --format '{{.Repository}}:{{.Tag}}' |
+    grep -vx "$tag" | xargs -r docker rmi >/dev/null 2>&1 || true
+echo "$tag"

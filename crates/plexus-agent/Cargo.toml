@@ -1,0 +1,27 @@
+[package]
+name = "plexus-agent"
+description = "The plexus node agent: IPAM, routes between nodes, masquerade and plugin installation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+plexus-api.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+ipnet.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+rtnetlink.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

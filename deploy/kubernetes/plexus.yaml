@@ -1,0 +1,134 @@
+# plexus: one agent per node. It installs the CNI plugin and configuration on the node,
+# hands out pod addresses and routes between nodes.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: plexus
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: plexus
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: plexus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: plexus
+subjects:
+  - kind: ServiceAccount
+    name: plexus
+    namespace: kube-system
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: plexus-agent
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: plexus-agent
+  annotations:
+    ignore-check.kube-linter.io/host-network: "The agent wires the node's own network before pod networking exists."
+    ignore-check.kube-linter.io/run-as-non-root: "It writes root-owned host directories; every capability but NET_ADMIN is dropped."
+    ignore-check.kube-linter.io/writable-host-mount: "It installs the CNI plugin and configuration and keeps its socket and state on the host."
+    ignore-check.kube-linter.io/no-node-affinity: "A CNI agent must run on every node."
+    ignore-check.kube-linter.io/non-isolated-pod: "NetworkPolicy does not apply to host-network pods."
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: plexus-agent
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: plexus-agent
+    spec:
+      serviceAccountName: plexus
+      # The agent runs before pod networking exists, so it uses the node's network.
+      hostNetwork: true
+      priorityClassName: system-node-critical
+      tolerations:
+        - operator: Exists
+      terminationGracePeriodSeconds: 10
+      restartPolicy: Always
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: plexus.local/plexus:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: PLEXUS_CLUSTER_CIDR
+              value: 10.244.0.0/16
+          # The probes ask the agent's own socket whether it serves the CNI plugin.
+          startupProbe:
+            exec:
+              command: ["/usr/local/bin/plexus-agent", "health"]
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/plexus-agent", "health"]
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/plexus-agent", "health"]
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_ADMIN"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: cni-bin
+              mountPath: /host/opt/cni/bin
+            - name: cni-conf
+              mountPath: /host/etc/cni/net.d
+            - name: run
+              mountPath: /var/run/plexus
+            - name: state
+              mountPath: /var/lib/plexus
+      volumes:
+        - name: cni-bin
+          hostPath:
+            path: /opt/cni/bin
+            type: DirectoryOrCreate
+        - name: cni-conf
+          hostPath:
+            path: /etc/cni/net.d
+            type: DirectoryOrCreate
+        - name: run
+          hostPath:
+            path: /var/run/plexus
+            type: DirectoryOrCreate
+        - name: state
+          hostPath:
+            path: /var/lib/plexus
+            type: DirectoryOrCreate
