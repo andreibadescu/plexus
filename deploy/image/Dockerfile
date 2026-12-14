@@ -9,8 +9,7 @@ LABEL org.opencontainers.image.title="plexus" \
       org.opencontainers.image.description="Kubernetes CNI in Rust" \
       org.opencontainers.image.source="https://github.com/andreibadescu/plexus" \
       org.opencontainers.image.licenses="Apache-2.0"
-# The agent writes the host's CNI directories and its routing table, so it runs as root;
-# the DaemonSet drops every capability except NET_ADMIN.
-# hadolint ignore=DL3002
-USER 0:0
+# Non-root by default. The DaemonSet runs the agent as root (runAsUser: 0), because it writes
+# the node's CNI directories, with every capability dropped except NET_ADMIN.
+USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/plexus-agent"]
