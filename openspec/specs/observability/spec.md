@@ -1,0 +1,24 @@
+# observability Specification
+
+## Purpose
+
+What plexus tells operators about itself: Prometheus metrics for requests, address pools,
+routes and syncs, and its logs.
+
+## Requirements
+
+### Requirement: Prometheus metrics
+
+Every agent SHALL serve Prometheus metrics for plugin requests, request latency, address
+pool capacity and usage, routes to other nodes, sync results and its version.
+
+#### Scenario: Metrics are exposed
+
+- **WHEN** a node runs pods and its agent serves metrics
+- **THEN** its `/metrics` shows the routes to the other nodes, the pool capacity, the
+  allocated addresses and request counters
+
+#### Scenario: Requests and pool usage are counted
+
+- **WHEN** the agent answers an allocation and a status request
+- **THEN** the request counters for both increase and the allocated-address gauge is 1
