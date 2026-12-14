@@ -20,6 +20,7 @@ printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --p
 # One multi-architecture image from the per-architecture images, signed by digest.
 set --
 for build in "$builds"/*/; do
+    [ -f "$build/digest" ] || continue
     arch=$(basename "$build")
     digest=$(cat "$build/digest")
     set -- "$@" "$image@$digest"
@@ -37,6 +38,15 @@ chart_digest=$(helm push "$dist/plexus-$version.tgz" "oci://$charts" 2>&1 | awk 
 [ -n "$chart_digest" ] || { echo 'helm push printed no digest' >&2; exit 1; }
 cosign sign --yes "$charts/plexus@$chart_digest"
 
+# The CLI binaries, each with a keyless cosign bundle.
+find "$builds" -type f -name 'plexus-*-*' | while read -r binary; do
+    name=$(basename "$binary")
+    cp "$binary" "$dist/$name"
+    chmod 0755 "$dist/$name"
+    cosign sign-blob --yes --bundle "$dist/$name.sigstore.json" "$dist/$name" >/dev/null
+done
+ls "$dist"/plexus-linux-* "$dist"/plexus-darwin-* >/dev/null
+
 # The plain manifest, pinned to the image digest.
 scripts/manifest --stdout --set "image.tag=$version" --set "image.digest=$index" > "$dist/plexus.yaml"
 (cd "$dist" && sha256sum -- * > SHA256SUMS)
@@ -45,5 +55,6 @@ sed -e "s|@VERSION@|$version|g" -e "s|@IMAGE@|$image|g" -e "s|@DIGEST@|$index|g"
     -e "s|@CHARTS@|$charts|g" -e "s|@REPOSITORY@|${GITHUB_REPOSITORY:?}|g" \
     docs/release-notes.md > "$dist/NOTES.md"
 gh release create "v$version" --verify-tag --title "plexus $version" --notes-file "$dist/NOTES.md" \
-    "$dist/plexus.yaml" "$dist/plexus-$version.tgz" "$dist"/*.cdx.json "$dist/SHA256SUMS"
+    "$dist/plexus.yaml" "$dist/plexus-$version.tgz" "$dist"/*.cdx.json "$dist/SHA256SUMS" \
+    "$dist"/plexus-linux-* "$dist"/plexus-darwin-*
 echo "Released $image:$version ($index) and $charts/plexus:$version ($chart_digest)"

@@ -15,7 +15,7 @@ use kube::runtime::{WatchStreamExt, reflector, watcher};
 use kube::{Api, Client};
 use plexus_agent::config::{Config, LogFormat};
 use plexus_agent::metrics::{self, Metrics};
-use plexus_agent::server::{self, Shared};
+use plexus_agent::server::{self, About, RouteState, Shared};
 use plexus_agent::{install, masq, routes, state};
 use prometheus_client::registry::Registry;
 use tokio::net::UnixListener;
@@ -26,6 +26,7 @@ use tracing::{error, info, warn};
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("health") => health(),
+        Some("inventory") => inventory(),
         Some("--version" | "version") => {
             println!("plexus-agent {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -47,6 +48,32 @@ fn health() -> ExitCode {
         Ok(plexus_api::Response::Ready { .. }) => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,
     }
+}
+
+/// `plexus-agent inventory`: prints this node's inventory as JSON. The `plexus` CLI runs it
+/// inside the agent's container, where the root-only socket is reachable.
+fn inventory() -> ExitCode {
+    use std::io::Write;
+    let socket =
+        std::env::var("PLEXUS_SOCKET").unwrap_or_else(|_| plexus_api::DEFAULT_SOCKET.into());
+    let (out, code) = match plexus_api::call(
+        Path::new(&socket),
+        &plexus_api::Request::Inventory,
+        Duration::from_secs(5),
+    ) {
+        Ok(plexus_api::Response::Inventory(inventory)) => match serde_json::to_string(&inventory) {
+            Ok(json) => (json, ExitCode::SUCCESS),
+            Err(e) => (format!("encoding the inventory: {e}"), ExitCode::FAILURE),
+        },
+        Ok(other) => (format!("unexpected answer: {other:?}"), ExitCode::FAILURE),
+        Err(e) => (e.to_string(), ExitCode::FAILURE),
+    };
+    if code == ExitCode::SUCCESS {
+        let _ = writeln!(std::io::stdout(), "{out}");
+    } else {
+        let _ = writeln!(std::io::stderr(), "{out}");
+    }
+    code
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -124,6 +151,12 @@ async fn run(config: Config) -> anyhow::Result<()> {
         pool: Mutex::new(pool),
         state_file,
         metrics: Arc::clone(&metrics),
+        about: About {
+            node: config.node_name.clone(),
+            masquerade: config.masquerade,
+            mtu: config.mtu,
+        },
+        routes: std::sync::Mutex::new(RouteState::default()),
     });
     server::observe_pool(&shared, &*shared.pool.lock().await);
 
@@ -140,7 +173,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .context("writing the CNI configuration")?;
     info!(socket = %config.socket.display(), "ready");
 
-    let stopped = follow_nodes(&config, nodes, pod_cidr, masquerade, &metrics).await;
+    let stopped = follow_nodes(&config, nodes, pod_cidr, masquerade, &shared).await;
     server.abort();
     let _ = std::fs::remove_file(&config.socket);
     info!("stopped");
@@ -154,8 +187,9 @@ async fn follow_nodes(
     nodes: Api<Node>,
     pod_cidr: Ipv4Net,
     masquerade: Option<Ipv4Net>,
-    metrics: &Metrics,
+    shared: &Shared,
 ) -> anyhow::Result<()> {
+    let metrics = &shared.metrics;
     let (connection, handle, _) = rtnetlink::new_connection().context("opening netlink")?;
     tokio::spawn(connection);
     let (reader, writer) = reflector::store::<Node>();
@@ -191,6 +225,18 @@ async fn follow_nodes(
         let desired = routes::desired(&config.node_name, nodes.iter().map(AsRef::as_ref));
         let result = routes::reconcile(&handle, pod_cidr, &desired).await;
         Metrics::sync(&metrics.route_syncs, result.is_ok());
+        if let Ok(mut state) = shared.routes.lock() {
+            state.routes = desired
+                .iter()
+                .map(|(&dst, &via)| plexus_api::NodeRoute { dst, via })
+                .collect();
+            state.last_sync = Some(plexus_api::RouteSync {
+                ok: result.is_ok(),
+                at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+            });
+        }
         match result {
             Ok((added, removed)) => {
                 metrics

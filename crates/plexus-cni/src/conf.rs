@@ -141,37 +141,7 @@ impl NetConf {
     }
 }
 
-/// Interface names for one attachment, derived from it so DEL finds what ADD created.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Names {
-    /// The host side of the veth pair.
-    pub host: String,
-    /// The pod side's name until it is moved into the pod and renamed.
-    pub temp: String,
-}
-
-impl Names {
-    /// Names for `attachment`: a fixed prefix and 48 bits of an FNV-1a hash, 15 characters,
-    /// the kernel's limit.
-    #[must_use]
-    pub fn new(attachment: &Attachment) -> Self {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in attachment
-            .container_id
-            .bytes()
-            .chain(*b"/")
-            .chain(attachment.ifname.bytes())
-        {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        let hash = hash & 0xffff_ffff_ffff;
-        Self {
-            host: format!("plx{hash:012x}"),
-            temp: format!("plt{hash:012x}"),
-        }
-    }
-}
+pub use plexus_api::Names;
 
 #[cfg(test)]
 mod tests {
@@ -230,22 +200,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(conf.valid_attachments[0].container_id, "a");
-    }
-
-    #[test]
-    fn names_are_stable_short_and_distinct() {
-        let a = Attachment {
-            container_id: "0123456789abcdef".repeat(4),
-            ifname: "eth0".into(),
-        };
-        let names = Names::new(&a);
-        assert_eq!(names, Names::new(&a));
-        assert_eq!(names.host.len(), 15);
-        assert!(names.host.starts_with("plx") && names.temp.starts_with("plt"));
-        let other = Attachment {
-            ifname: "eth1".into(),
-            ..a
-        };
-        assert_ne!(Names::new(&other).host, names.host);
     }
 }

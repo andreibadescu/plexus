@@ -13,6 +13,14 @@ helm install plexus oci://@CHARTS@/plexus --version @VERSION@ \
 
 Image: `@IMAGE@:@VERSION@` (`@DIGEST@`), linux/amd64 and linux/arm64.
 
+The `plexus` CLI (status, endpoints, routes):
+
+```sh
+os=$(uname -s | tr '[:upper:]' '[:lower:]'); arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+curl -fsSLo plexus "https://github.com/@REPOSITORY@/releases/download/v@VERSION@/plexus-$os-$arch"
+chmod +x plexus && sudo mv plexus /usr/local/bin/
+```
+
 ## Verify
 
 ```sh
@@ -21,7 +29,8 @@ cosign verify @IMAGE@@@DIGEST@ \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-Each image carries a signed CycloneDX SBOM (`cosign verify-attestation --type cyclonedx`);
-`SHA256SUMS` covers the files below.
+Each image carries a signed CycloneDX SBOM (`cosign verify-attestation --type cyclonedx`),
+each CLI binary a cosign bundle (`cosign verify-blob --bundle plexus-linux-amd64.sigstore.json`),
+and `SHA256SUMS` covers the files below.
 
 Documentation: <https://github.com/@REPOSITORY@/tree/v@VERSION@/docs>

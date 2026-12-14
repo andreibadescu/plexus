@@ -25,11 +25,11 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
 - **Safe by construction.** One agent per node owns its addresses and saves them atomically.
   It refuses to start on state it can't trust. Failed operations roll back. Nodes report
   `NotReady` while the agent is down instead of starting pods without a network.
-- **Operable.** Prometheus metrics, JSON logs, health probes, a Helm chart with a validated
-  schema and documented defaults.
+- **Operable.** A `plexus` CLI for status, endpoints and routes. Prometheus metrics, JSON
+  logs, health probes, and a Helm chart with a validated schema and documented defaults.
 - **Supply chain.** Multi-architecture images (amd64, arm64) from static binaries, scanned
   with Trivy, signed with cosign, with SBOMs. Dependencies are pinned and at least 7 days old.
-- **Tested for real.** Every push runs the end-to-end test on a three-node cluster: 15
+- **Tested for real.** Every push runs the end-to-end test on a three-node cluster: 19
   checks, from "pods on different nodes connect" to "pods wait for the agent".
 
 ## How it works
@@ -47,6 +47,7 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
 | `plexus-cni` | The plugin the container runtime runs for each pod: creates the veth pair, the pod's /32 address, its link-local gateway and the node's route to it. Stateless. |
 | `plexus-agent` | A DaemonSet: owns each node's pod addresses, answers the plugin over a unix socket, routes between nodes, masquerades, exports metrics, installs the plugin. |
 | `plexus-api` | The small JSON protocol between them. |
+| `plexus` | The CLI: reads every agent through the Kubernetes API. |
 
 More: [architecture](docs/architecture.md), including packet walks and a comparison with Cilium.
 
@@ -65,12 +66,22 @@ Requirements, a kind quick start, signature verification and uninstalling:
 [installation](docs/installation.md). Settings and defaults:
 [configuration](docs/configuration.md).
 
+Then, with the [CLI](docs/cli.md):
+
+```console
+$ plexus status
+NODE                  AGENT  VERSION  POD CIDR       ADDRESSES  ROUTES  LAST SYNC
+plexus-control-plane  ready  0.2.0    10.244.0.0/24  3/253      2       ok, 12s ago
+plexus-worker         ready  0.2.0    10.244.1.0/24  2/253      2       ok, 12s ago
+```
+
 ## Documentation
 
 | | |
 | --- | --- |
 | [Installation](docs/installation.md) | Requirements, kubectl, Helm, kind, verifying signatures, upgrades |
 | [Configuration](docs/configuration.md) | Every setting with its default |
+| [CLI](docs/cli.md) | `plexus status`, `endpoints`, `routes`: install and permissions |
 | [Architecture](docs/architecture.md) | Datapath, addresses, failure handling, security, Cilium comparison |
 | [Observability](docs/observability.md) | Metrics, scraping, queries, logs |
 | [Troubleshooting](docs/troubleshooting.md) | NotReady nodes, stuck pods, CNI error codes, inspecting a node |
@@ -82,8 +93,8 @@ Requirements, a kind quick start, signature verification and uninstalling:
 | --- | --- |
 | Pod networking: IPAM, routed veths, routes between nodes, masquerade | done |
 | Distribution: Helm, manifest, signed multi-arch images, metrics, settings, docs | done |
-| `plexus` CLI: status, endpoints, routes | next |
-| Flow observer (eBPF, Hubble-like): `plexus observe` | planned |
+| `plexus` CLI: status, endpoints, routes | done |
+| Flow observer (eBPF, Hubble-like): `plexus observe` | next |
 | NetworkPolicy in eBPF with label identities | planned |
 | kube-proxy replacement in eBPF | planned |
 | Overlay (VXLAN/Geneve) and WireGuard encryption | planned |

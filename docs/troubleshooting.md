@@ -1,5 +1,8 @@
 # Troubleshooting
 
+Start with `plexus status` ([CLI](cli.md)): it shows every node's agent, its address pool and
+route sync, and exits 1 when a node is not fully served.
+
 ## Nodes stay NotReady
 
 `kubectl describe node <node>` shows the runtime's reason.

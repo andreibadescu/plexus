@@ -35,6 +35,8 @@ Every setting and its default: [configuration.md](configuration.md), or
 `helm show values oci://ghcr.io/andreibadescu/charts/plexus`. The chart validates values
 against a schema, so a typo fails the install instead of being ignored.
 
+Check every node with the [CLI](cli.md): `plexus status`.
+
 ## Try it on kind
 
 ```sh

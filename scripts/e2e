@@ -29,6 +29,7 @@ mkdir -p .local/e2e
 scripts/dev scripts/manifest --stdout --set image.repository=plexus.local/plexus \
     --set "image.tag=${tag#*:}" --set image.pullPolicy=Never \
     --set mtu=1400 --set logging.format=json > .local/e2e/plexus.yaml
+cp ".local/cli/plexus-linux-${platform#linux/}" .local/e2e/plexus
 # The containerd image store needs --platform for images with several platforms; the classic
 # store (GitHub's runners) rejects the flag but stores one platform anyway.
 docker save --platform "$platform" -o "$archive" "$tag" 2>/dev/null || docker save -o "$archive" "$tag"
@@ -42,6 +43,6 @@ if [ "${1-}" = --fresh ]; then
 fi
 scripts/cluster up >/dev/null
 scripts/cluster load "$archive" "$sum"
-tar -cf - tests/e2e -C .local/e2e plexus.yaml |
+tar -cf - tests/e2e -C .local/e2e plexus.yaml plexus |
     scripts/vm ssh sh -c 'rm -rf /tmp/plexus-e2e && mkdir -m 700 /tmp/plexus-e2e && tar -xf - -C /tmp/plexus-e2e'
 scripts/vm ssh sh /tmp/plexus-e2e/tests/e2e/run.sh "$tag"

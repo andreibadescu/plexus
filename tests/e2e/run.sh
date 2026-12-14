@@ -4,7 +4,8 @@
 # Each check prints "PASS | scenario | observation"; the first failure stops the run.
 set -eu
 image=$1
-dir=$(cd "$(dirname "$0")/../.." && pwd) # holds plexus.yaml, the rendered chart
+dir=$(cd "$(dirname "$0")/../.." && pwd) # holds plexus.yaml (the rendered chart) and the plexus CLI
+cli=$dir/plexus
 ns=plexus-e2e
 agnhost=registry.k8s.io/e2e-test-images/agnhost:2.61@sha256:101f3357d1ad890c3090e78ea6c6a47dc5137cbe19836796e13d5dcb2b84d2e6
 cp=plexus-control-plane
@@ -156,6 +157,32 @@ allocated=$(echo "$metrics" | awk '$1 == "plexus_ipam_allocated_addresses" { pri
 [ "${allocated:-0}" -ge 2 ] || fail "Metrics are exposed" "allocated addresses $allocated on $w1"
 pass "Metrics are exposed" "$w1 /metrics: 2 node routes, $allocated of 253 addresses allocated, request counters"
 
+status=$("$cli" status) || fail "The CLI reports every node" "plexus status exited non-zero: $status"
+for n in "$cp" "$w1" "$w2"; do
+    row=$(echo "$status" | awk -v n="$n" '$1 == n')
+    echo "$row" | awk -v cidr="$(node_cidr "$n")" '$2 == "ready" && $4 == cidr && $5 ~ /\/253$/ && $6 == 2 { ok = 1 } END { exit !ok }' ||
+        fail "The CLI reports every node" "unexpected row for $n: $row"
+done
+"$cli" status -o json | grep -q '"agent": "ready"' || fail "The CLI reports every node" "no JSON output"
+pass "The CLI reports every node" "plexus status: 3 nodes ready, pod CIDRs match, 2 routes each, exit 0"
+
+row=$("$cli" endpoints "$ns" | awk '$2 == "server-a"')
+ep_ip=$(echo "$row" | awk '{ print $3 }')
+ep_node=$(echo "$row" | awk '{ print $4 }')
+ep_if=$(echo "$row" | awk '{ print $5 }')
+if [ "$ep_ip" != "$(pod_ip server-a)" ] || [ "$ep_node" != "$w1" ]; then
+    fail "The CLI lists endpoints" "server-a row: $row"
+fi
+docker exec "$w1" ip link show "$ep_if" >/dev/null || fail "The CLI lists endpoints" "interface $ep_if not on $w1"
+pass "The CLI lists endpoints" "server-a at $ep_ip on $ep_node through $ep_if, which exists on the node"
+
+routes_rows=$("$cli" routes | awk 'NR > 1' | wc -l)
+via=$("$cli" routes | awk -v n="$w1" -v d="$(node_cidr "$w2")" '$1 == n && $2 == d { print $3 }')
+if [ "$routes_rows" -ne 6 ] || [ "$via" != "$(node_ip "$w2")" ]; then
+    fail "The CLI lists routes" "$routes_rows routes; $w1 reaches $(node_cidr "$w2") via '$via'"
+fi
+pass "The CLI lists routes" "6 routes; $w1 reaches $(node_cidr "$w2") via $via"
+
 docker exec "$w1" ip route add 10.244.250.0/24 via "$(node_ip "$w2")" proto 112
 stale_gone() { [ -z "$(docker exec "$w1" ip -4 route show 10.244.250.0/24)" ]; }
 retry 60 stale_gone || fail "Stale routes are removed" "10.244.250.0/24 still present after 60s"
@@ -199,6 +226,10 @@ sleep 20
 phase=$(k -n "$ns" get pod waiter -o jsonpath='{.status.phase}')
 [ "$phase" != Running ] || fail "Pods wait for the agent" "waiter is Running without an agent"
 events=$(k -n "$ns" get events --field-selector involvedObject.name=waiter -o jsonpath='{.items[*].message}')
+missing=$("$cli" status) && fail "The CLI reports missing agents" "plexus status exited 0 without agents"
+echo "$missing" | awk 'NR > 1 && $2 != "missing" { bad = 1 } END { exit bad }' ||
+    fail "The CLI reports missing agents" "$missing"
+pass "The CLI reports missing agents" "plexus status exits 1 and shows every agent as missing"
 node_msg=$(k get node "$w1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}')
 k -n kube-system patch ds plexus-agent --type json -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector"}]' >/dev/null
 agent_patched=false

@@ -1,0 +1,27 @@
+[package]
+name = "plexus-cli"
+description = "plexus, the command line for the plexus CNI: status, endpoints and routes of every node."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "plexus"
+path = "src/main.rs"
+
+[dependencies]
+plexus-api.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+futures.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

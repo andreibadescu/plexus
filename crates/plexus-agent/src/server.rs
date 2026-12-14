@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use plexus_api::{Attachment, ErrorKind, GATEWAY, MAX_MESSAGE, Request, Response};
+use plexus_api::{
+    Attachment, ErrorKind, GATEWAY, Inventory, MAX_MESSAGE, NodeRoute, Request, Response, RouteSync,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
@@ -24,6 +26,30 @@ pub struct Shared {
     pub state_file: PathBuf,
     /// Where requests and pool usage are counted.
     pub metrics: Arc<Metrics>,
+    /// What the agent reports about itself to the CLI.
+    pub about: About,
+    /// The routes as last synced, for the CLI.
+    pub routes: std::sync::Mutex<RouteState>,
+}
+
+/// Facts about the agent that don't change while it runs.
+#[derive(Debug, Clone, Default)]
+pub struct About {
+    /// The node's name.
+    pub node: String,
+    /// Whether masquerade is on.
+    pub masquerade: bool,
+    /// The pod MTU, if set.
+    pub mtu: Option<u32>,
+}
+
+/// The routes to other nodes and the outcome of the last sync.
+#[derive(Debug, Clone, Default)]
+pub struct RouteState {
+    /// The routes the agent wants.
+    pub routes: Vec<NodeRoute>,
+    /// The last sync.
+    pub last_sync: Option<RouteSync>,
 }
 
 /// Accepts connections until the listener fails.
@@ -66,6 +92,7 @@ pub async fn handle(shared: &Shared, request: Request) -> Response {
         Request::Lookup { .. } => "lookup",
         Request::Status => "status",
         Request::Gc { .. } => "gc",
+        Request::Inventory => "inventory",
     };
     let started = Instant::now();
     let response = answer(shared, request).await;
@@ -107,6 +134,20 @@ async fn answer(shared: &Shared, request: Request) -> Response {
         Request::Lookup { attachment } => Response::Found {
             ip: pool.lookup(&attachment),
         },
+        Request::Inventory => {
+            let routes = shared.routes.lock().map_or_default(|r| r.clone());
+            Response::Inventory(Box::new(Inventory {
+                node: shared.about.node.clone(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                pod_cidr: pool.cidr(),
+                capacity: pool.capacity(),
+                leases: pool.leases(),
+                routes: routes.routes,
+                last_sync: routes.last_sync,
+                masquerade: shared.about.masquerade,
+                mtu: shared.about.mtu,
+            }))
+        }
         Request::Allocate { attachment, pod } => {
             if let Some(problem) = invalid(&attachment) {
                 return error(ErrorKind::Invalid, problem);
@@ -200,6 +241,12 @@ mod tests {
             pool: Mutex::new(Pool::new(cidr.parse().unwrap())),
             state_file: dir.join("ipam.json"),
             metrics: Arc::new(Metrics::register(&mut Registry::default())),
+            about: About {
+                node: "n1".into(),
+                masquerade: true,
+                mtu: None,
+            },
+            routes: std::sync::Mutex::new(RouteState::default()),
         }
     }
 
@@ -271,6 +318,28 @@ mod tests {
         };
         assert_eq!(s.metrics.requests.get_or_create(&ok("allocate")).get(), 1);
         assert_eq!(s.metrics.requests.get_or_create(&ok("status")).get(), 1);
+    }
+
+    #[tokio::test]
+    async fn inventory_reports_leases_routes_and_settings() {
+        let s = shared("inventory", "10.244.1.0/24");
+        handle(&s, allocate("a")).await;
+        *s.routes.lock().unwrap() = RouteState {
+            routes: vec![NodeRoute {
+                dst: "10.244.2.0/24".parse().unwrap(),
+                via: "172.18.0.3".parse().unwrap(),
+            }],
+            last_sync: Some(RouteSync { ok: true, at: 7 }),
+        };
+        let Response::Inventory(inventory) = handle(&s, Request::Inventory).await else {
+            panic!("no inventory")
+        };
+        assert_eq!(inventory.node, "n1");
+        assert_eq!(inventory.capacity, 253);
+        assert_eq!(inventory.leases.len(), 1);
+        assert_eq!(inventory.routes.len(), 1);
+        assert_eq!(inventory.last_sync, Some(RouteSync { ok: true, at: 7 }));
+        assert!(inventory.masquerade);
     }
 
     #[tokio::test]

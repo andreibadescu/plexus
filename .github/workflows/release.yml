@@ -1,6 +1,7 @@
 # A tag vX.Y.Z publishes: a multi-architecture image (amd64, arm64) and the Helm chart to
 # GHCR, both signed keylessly with cosign, SBOMs attested to the images, and a GitHub release
-# with the plain manifest pinned to the image digest.
+# with the plain manifest pinned to the image digest and the plexus CLI for Linux and macOS
+# (each binary signed with a cosign bundle).
 name: release
 
 on:
@@ -56,15 +57,45 @@ jobs:
           docker tag plexus.local/plexus:release "$image"
           docker push "$image"
           docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r .digest > "build/$ARCH/digest"
+          cp ".local/cli/plexus-linux-$ARCH" "build/$ARCH/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-${{ matrix.arch }}
           path: build/
           if-no-files-found: error
 
+  cli-macos:
+    name: CLI (macOS)
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read # check out the tagged commit
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build for Apple silicon and Intel
+        run: |
+          scripts/version-check "$TAG"
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          mkdir -p build/darwin
+          for arch in arm64:aarch64 amd64:x86_64; do
+            cargo build --release --locked --bin plexus --target "${arch#*:}-apple-darwin"
+            cp "target/${arch#*:}-apple-darwin/release/plexus" "build/darwin/plexus-darwin-${arch%%:*}"
+          done
+          build/darwin/plexus-darwin-arm64 version --client | grep -qx "plexus ${TAG#v}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-darwin
+          path: build/
+          if-no-files-found: error
+
   publish:
     name: Publish
-    needs: image
+    needs: [image, cli-macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

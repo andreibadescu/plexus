@@ -51,7 +51,92 @@ pub struct PodRef {
     pub uid: String,
 }
 
-/// A request from the plugin to the agent.
+/// One reserved address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    /// The pod's address.
+    pub ip: Ipv4Addr,
+    /// The attachment holding it.
+    pub attachment: Attachment,
+    /// The pod it belongs to.
+    pub pod: PodRef,
+}
+
+/// A route the agent keeps to another node's pod CIDR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRoute {
+    /// The other node's pod CIDR.
+    pub dst: Ipv4Net,
+    /// The other node's address.
+    pub via: Ipv4Addr,
+}
+
+/// The outcome of the agent's last route sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteSync {
+    /// Whether the kernel's routes matched afterwards.
+    pub ok: bool,
+    /// When it ran, in seconds since the Unix epoch.
+    pub at: u64,
+}
+
+/// Everything an agent knows about its node, for the `plexus` CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inventory {
+    /// The node's name.
+    pub node: String,
+    /// The agent's version.
+    pub version: String,
+    /// The node's pod CIDR.
+    pub pod_cidr: Ipv4Net,
+    /// Addresses the pod CIDR can hand out.
+    pub capacity: u32,
+    /// Addresses held by pods.
+    pub leases: Vec<Lease>,
+    /// Routes to the other nodes.
+    pub routes: Vec<NodeRoute>,
+    /// The last route sync, if one ran.
+    pub last_sync: Option<RouteSync>,
+    /// Whether traffic leaving the cluster is masqueraded.
+    pub masquerade: bool,
+    /// The pod MTU, if set.
+    pub mtu: Option<u32>,
+}
+
+/// Interface names for one attachment, derived from it so DEL (and people) find what ADD
+/// created without stored state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Names {
+    /// The host side of the veth pair.
+    pub host: String,
+    /// The pod side's name until it is moved into the pod and renamed.
+    pub temp: String,
+}
+
+impl Names {
+    /// Names for `attachment`: a fixed prefix and 48 bits of an FNV-1a hash, 15 characters,
+    /// the kernel's limit.
+    #[must_use]
+    pub fn new(attachment: &Attachment) -> Self {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in attachment
+            .container_id
+            .bytes()
+            .chain(*b"/")
+            .chain(attachment.ifname.bytes())
+        {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let hash = hash & 0xffff_ffff_ffff;
+        Self {
+            host: format!("plx{hash:012x}"),
+            temp: format!("plt{hash:012x}"),
+        }
+    }
+}
+
+/// A request from the plugin (or the CLI, through the agent's container) to the agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -79,6 +164,8 @@ pub enum Request {
         /// The attachments the runtime still uses.
         valid: Vec<Attachment>,
     },
+    /// Report the node's addresses, routes and settings. Changes nothing.
+    Inventory,
 }
 
 /// The agent's answer.
@@ -109,6 +196,8 @@ pub enum Response {
         /// Freed attachments.
         released: Vec<Attachment>,
     },
+    /// The node's inventory.
+    Inventory(Box<Inventory>),
     /// The request failed.
     Error {
         /// What kind of failure.
@@ -211,6 +300,56 @@ mod tests {
             let json = serde_json::to_string(&resp).unwrap();
             assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), resp);
         }
+    }
+
+    #[test]
+    fn names_are_stable_short_and_distinct() {
+        let a = Attachment {
+            container_id: "0123456789abcdef".repeat(4),
+            ifname: "eth0".into(),
+        };
+        let names = Names::new(&a);
+        assert_eq!(names, Names::new(&a));
+        assert_eq!(names.host.len(), 15);
+        assert!(names.host.starts_with("plx") && names.temp.starts_with("plt"));
+        let other = Attachment {
+            ifname: "eth1".into(),
+            ..a
+        };
+        assert_ne!(Names::new(&other).host, names.host);
+    }
+
+    #[test]
+    fn inventory_round_trips() {
+        let inventory = Inventory {
+            node: "n1".into(),
+            version: "0.2.0".into(),
+            pod_cidr: "10.244.1.0/24".parse().unwrap(),
+            capacity: 253,
+            leases: vec![Lease {
+                ip: Ipv4Addr::new(10, 244, 1, 2),
+                attachment: Attachment {
+                    container_id: "c".into(),
+                    ifname: "eth0".into(),
+                },
+                pod: PodRef::default(),
+            }],
+            routes: vec![NodeRoute {
+                dst: "10.244.2.0/24".parse().unwrap(),
+                via: Ipv4Addr::new(172, 18, 0, 3),
+            }],
+            last_sync: Some(RouteSync { ok: true, at: 1 }),
+            masquerade: true,
+            mtu: None,
+        };
+        let resp = Response::Inventory(Box::new(inventory));
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.starts_with(r#"{"result":"inventory","#), "{json}");
+        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), resp);
+        assert_eq!(
+            serde_json::to_string(&Request::Inventory).unwrap(),
+            r#"{"op":"inventory"}"#
+        );
     }
 
     #[test]

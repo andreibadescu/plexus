@@ -8,18 +8,8 @@ use std::net::Ipv4Addr;
 
 use ipnet::Ipv4Net;
 use plexus_api::{Attachment, PodRef};
-use serde::{Deserialize, Serialize};
 
-/// One reserved address.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Lease {
-    /// The pod's address.
-    pub ip: Ipv4Addr,
-    /// The attachment holding it.
-    pub attachment: Attachment,
-    /// The pod it belongs to.
-    pub pod: PodRef,
-}
+pub use plexus_api::Lease;
 
 /// No address is left.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
