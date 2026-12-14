@@ -6,6 +6,7 @@
 [![license][license-badge]](LICENSE)
 
 A Kubernetes CNI written in Rust.
+Overview: [stack.andreibadescu.com/cni](https://stack.andreibadescu.com/cni).
 
 plexus gives every pod an address, connects pods across nodes, and is growing an eBPF
 datapath for flow visibility and network policy. It is small enough to read in an
