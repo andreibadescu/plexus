@@ -4,7 +4,7 @@
 # Each check prints "PASS | scenario | observation"; the first failure stops the run.
 set -eu
 image=$1
-dir=$(cd "$(dirname "$0")/../.." && pwd)
+dir=$(cd "$(dirname "$0")/../.." && pwd) # holds plexus.yaml, the rendered chart
 ns=plexus-e2e
 agnhost=registry.k8s.io/e2e-test-images/agnhost:2.61@sha256:101f3357d1ad890c3090e78ea6c6a47dc5137cbe19836796e13d5dcb2b84d2e6
 cp=plexus-control-plane
@@ -69,7 +69,7 @@ YAML
 }
 
 echo "== Installing $image"
-sed "s|image: plexus.local/plexus:dev|image: $image|" "$dir/deploy/kubernetes/plexus.yaml" | k apply -f - >/dev/null
+k apply -f "$dir/plexus.yaml" >/dev/null
 k -n kube-system rollout status ds/plexus-agent --timeout=180s >/dev/null
 # Older plexus tags on the nodes only take space. ctr removes just the tag (crictl rmi would
 # remove the image with all its tags, including the current one if the content is the same).
@@ -140,6 +140,21 @@ for n in "$cp" "$w2"; do
 done
 echo "$routes" | grep -q "^unreachable $(node_cidr "$w1")" || fail "Routes follow nodes" "no unreachable route in: $routes"
 pass "Routes follow nodes" "$w1 routes $(node_cidr "$cp") and $(node_cidr "$w2") via their nodes; own CIDR unreachable"
+
+mtu=$(k -n "$ns" exec client-a -- cat /sys/class/net/eth0/mtu)
+[ "$mtu" = 1400 ] || fail "Settings reach the datapath" "pod MTU $mtu, expected 1400"
+log=$(k -n kube-system logs ds/plexus-agent --tail=1)
+case "$log" in "{"*) ;; *) fail "Settings reach the datapath" "agent log is not JSON: $log" ;; esac
+pass "Settings reach the datapath" "mtu=1400 gave pods MTU $mtu; logging.format=json gave JSON logs"
+
+metrics=$(docker exec "$w1" curl -sf "http://localhost:9965/metrics")
+for want in "plexus_node_routes 2" 'plexus_agent_requests_total{op="allocate",result="ok"}' \
+    "plexus_ipam_capacity_addresses 253" "plexus_build_info"; do
+    echo "$metrics" | grep -qF "$want" || fail "Metrics are exposed" "no '$want' in $w1's /metrics"
+done
+allocated=$(echo "$metrics" | awk '$1 == "plexus_ipam_allocated_addresses" { print $2 }')
+[ "${allocated:-0}" -ge 2 ] || fail "Metrics are exposed" "allocated addresses $allocated on $w1"
+pass "Metrics are exposed" "$w1 /metrics: 2 node routes, $allocated of 253 addresses allocated, request counters"
 
 docker exec "$w1" ip route add 10.244.250.0/24 via "$(node_ip "$w2")" proto 112
 stale_gone() { [ -z "$(docker exec "$w1" ip -4 route show 10.244.250.0/24)" ]; }

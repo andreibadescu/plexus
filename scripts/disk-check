@@ -1,8 +1,10 @@
 #!/bin/sh
 # Refuse to continue when the Mac has less than MIN_GB free: Colima's disks grow on demand,
 # and a full Mac disk breaks every VM with I/O errors. Usage: scripts/disk-check MIN_GB
+# CI sets PLEXUS_DISK_CHECK=off: its runners are disposable and smaller than a workstation.
 set -eu
 min_gb=${1:?Usage: scripts/disk-check MIN_GB}
+[ "${PLEXUS_DISK_CHECK:-}" != off ] || exit 0
 free_kb=$(df -Pk "$HOME" | awk 'NR == 2 { print $4 }')
 free_gb=$((free_kb / 1024 / 1024))
 if [ "$free_gb" -lt "$min_gb" ]; then

@@ -1,0 +1,35 @@
+#!/bin/sh
+# The plain manifest (kubectl apply) is rendered from the Helm chart, the single source of
+# truth. Runs where helm is, i.e. inside the dev container:
+#   scripts/manifest               rewrite deploy/kubernetes/plexus.yaml
+#   scripts/manifest --check       fail if that file differs from the chart
+#   scripts/manifest --stdout ARGS print a rendering with extra helm arguments (--set ...)
+set -eu
+cd "$(dirname "$0")/.."
+file=deploy/kubernetes/plexus.yaml
+render() {
+    echo '# plexus: generated from deploy/helm/plexus by scripts/manifest; do not edit.'
+    echo '# Install: kubectl apply -f plexus.yaml   Settings: docs/configuration.md'
+    helm template plexus deploy/helm/plexus --namespace kube-system "$@"
+}
+case "${1-}" in
+    --check)
+        expected=$(render)
+        current=$(cat "$file")
+        if [ "$expected" != "$current" ]; then
+            echo "$file is out of date with the chart; run: scripts/dev scripts/manifest" >&2
+            exit 1
+        fi
+        ;;
+    --stdout)
+        shift
+        render "$@"
+        ;;
+    '')
+        render > "$file"
+        ;;
+    *)
+        echo 'Usage: scripts/manifest [--check | --stdout HELM-ARGS...]' >&2
+        exit 2
+        ;;
+esac

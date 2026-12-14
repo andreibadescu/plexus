@@ -11,6 +11,11 @@ publish = false
 [dependencies]
 plexus-api.workspace = true
 anyhow.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+prometheus-client.workspace = true
 futures.workspace = true
 ipnet.workspace = true
 k8s-openapi.workspace = true

@@ -1,0 +1,33 @@
+# Agent settings
+
+## ADDED Requirements
+
+### Requirement: Settings with defaults
+
+Every agent setting except the cluster CIDR SHALL have a documented default, and invalid
+values SHALL stop the agent with an error naming the setting.
+
+#### Scenario: Defaults need only the cluster CIDR
+
+- **WHEN** the agent starts with only the node name and cluster CIDR set
+- **THEN** masquerade is on, the MTU is the kernel default, metrics are on port 9965, logs
+  are text at info and routes resync every 30 seconds
+
+#### Scenario: Invalid settings stop the agent
+
+- **WHEN** a setting has an invalid value, such as an MTU of 100 or a log format of xml
+- **THEN** reading the settings fails with an error that names the variable
+
+#### Scenario: Settings reach the datapath
+
+- **WHEN** plexus is installed with an MTU of 1400 and JSON logs
+- **THEN** pod interfaces have MTU 1400 and the agent writes JSON log lines
+
+### Requirement: Chart values
+
+The Helm chart SHALL validate values against a schema before rendering anything.
+
+#### Scenario: The chart rejects invalid values
+
+- **WHEN** the chart is rendered with an MTU of 100
+- **THEN** rendering fails with a schema error for `mtu`

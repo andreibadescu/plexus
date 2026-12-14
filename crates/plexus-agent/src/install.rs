@@ -12,13 +12,18 @@ pub const CONFLIST: &str = "05-plexus.conflist";
 /// File name of the plugin in the CNI binary directory; it is the `type` in the configuration.
 pub const PLUGIN: &str = "plexus";
 
-/// The CNI network configuration list.
+/// The CNI network configuration list. `mtu` is left out when unset, so the kernel default
+/// applies.
 #[must_use]
-pub fn conflist(socket: &Path) -> String {
+pub fn conflist(socket: &Path, mtu: Option<u32>) -> String {
+    let mut plugin = serde_json::json!({ "type": PLUGIN, "socket": socket });
+    if let Some(mtu) = mtu {
+        plugin["mtu"] = mtu.into();
+    }
     let conf = serde_json::json!({
         "cniVersion": "1.1.0",
         "name": "plexus",
-        "plugins": [{ "type": PLUGIN, "socket": socket }],
+        "plugins": [plugin],
     });
     format!("{conf:#}\n")
 }
@@ -44,8 +49,12 @@ pub fn plugin(source: &Path, bin_dir: &Path) -> io::Result<bool> {
 /// # Errors
 ///
 /// Fails when the file cannot be written.
-pub fn config(conf_dir: &Path, socket: &Path) -> io::Result<()> {
-    write_atomic(&conf_dir.join(CONFLIST), conflist(socket).as_bytes(), 0o644)
+pub fn config(conf_dir: &Path, socket: &Path, mtu: Option<u32>) -> io::Result<()> {
+    write_atomic(
+        &conf_dir.join(CONFLIST),
+        conflist(socket, mtu).as_bytes(),
+        0o644,
+    )
 }
 
 /// Writes next to the target and renames, so readers never see a partial file. Replacing a
@@ -77,10 +86,15 @@ mod tests {
     #[test]
     fn conflist_names_the_plugin_and_socket() {
         let conf: serde_json::Value =
-            serde_json::from_str(&conflist(Path::new("/var/run/plexus/plexus.sock"))).unwrap();
+            serde_json::from_str(&conflist(Path::new("/var/run/plexus/plexus.sock"), None))
+                .unwrap();
         assert_eq!(conf["cniVersion"], "1.1.0");
         assert_eq!(conf["plugins"][0]["type"], "plexus");
         assert_eq!(conf["plugins"][0]["socket"], "/var/run/plexus/plexus.sock");
+        assert!(conf["plugins"][0].get("mtu").is_none());
+        let conf: serde_json::Value =
+            serde_json::from_str(&conflist(Path::new("/s.sock"), Some(1450))).unwrap();
+        assert_eq!(conf["plugins"][0]["mtu"], 1450);
     }
 
     #[test]
@@ -102,7 +116,7 @@ mod tests {
     #[test]
     fn config_is_written_whole() {
         let d = dir("config");
-        config(&d, Path::new("/s.sock")).unwrap();
+        config(&d, Path::new("/s.sock"), None).unwrap();
         let names: Vec<_> = fs::read_dir(&d)
             .unwrap()
             .map(|e| e.unwrap().file_name())

@@ -1,0 +1,72 @@
+# plexus settings. Every value has a working default except clusterCIDR, which must match
+# the cluster's pod network (kube-controller-manager --cluster-cidr).
+
+# The CIDR every node's pod CIDR comes from. Pod traffic leaving it is masqueraded.
+clusterCIDR: 10.244.0.0/16
+
+# Masquerade pod traffic leaving clusterCIDR with the node's address. Turn it off only
+# when the network outside the cluster routes pod addresses back to the nodes.
+masquerade: true
+
+# MTU of pod interfaces. 0 keeps the kernel default (1500). Lower it when the node network
+# has a smaller MTU, for example 1450 on some cloud networks.
+mtu: 0
+
+# How often, in seconds, routes and masquerade rules are re-applied even without changes,
+# to repair anything changed behind the agent's back. At least 5.
+resyncSeconds: 30
+
+logging:
+  # Log filter: a level (error, warn, info, debug, trace) or per-module directives such as
+  # "plexus_agent=debug,info".
+  level: info
+  # "text" for people, "json" for log pipelines (one object per line).
+  format: text
+
+metrics:
+  # Serve Prometheus metrics at http://<node>:<port>/metrics (and /healthz).
+  enabled: true
+  port: 9965
+  serviceMonitor:
+    # Create a ServiceMonitor so the Prometheus Operator scrapes every agent.
+    enabled: false
+    interval: 30s
+    # Extra labels, for example the label your Prometheus selects ServiceMonitors by.
+    labels: {}
+
+image:
+  repository: ghcr.io/andreibadescu/plexus
+  # Defaults to the chart's appVersion.
+  tag: ""
+  # Set to a digest (sha256:...) for reproducible installs; it takes precedence over the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Directories on the node where the runtime looks for CNI plugins and configuration.
+cni:
+  binDir: /opt/cni/bin
+  confDir: /etc/cni/net.d
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 128Mi
+
+# The agent must run on every node that runs pods.
+priorityClassName: system-node-critical
+nodeSelector:
+  kubernetes.io/os: linux
+tolerations:
+  - operator: Exists
+
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+
+podAnnotations: {}
+podLabels: {}

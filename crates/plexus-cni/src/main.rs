@@ -6,6 +6,15 @@ use std::process::ExitCode;
 use plexus_cni::{CniError, Env, ErrorCode};
 
 fn main() -> ExitCode {
+    // Runtimes pass everything through the environment; an argument means a person ran it.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        let _ = writeln!(
+            std::io::stdout(),
+            "plexus-cni {}",
+            env!("CARGO_PKG_VERSION")
+        );
+        return ExitCode::SUCCESS;
+    }
     let env = Env::from_lookup(|key| std::env::var(key).ok());
     let mut stdin = Vec::new();
     let result = match std::io::stdin().read_to_end(&mut stdin) {

@@ -23,6 +23,12 @@ id=$(docker image inspect -f '{{.Id}}' plexus.local/plexus:build)
 id=${id#sha256:}
 tag=plexus.local/plexus:$revision-$(printf '%.12s' "$id")
 docker tag plexus.local/plexus:build "$tag"
+# The test installs what users install: the chart's rendering, with some settings changed
+# from their defaults so the test proves they take effect.
+mkdir -p .local/e2e
+scripts/dev scripts/manifest --stdout --set image.repository=plexus.local/plexus \
+    --set "image.tag=${tag#*:}" --set image.pullPolicy=Never \
+    --set mtu=1400 --set logging.format=json > .local/e2e/plexus.yaml
 docker save --platform "$platform" -o "$archive" "$tag"
 sum=$(shasum -a 256 "$archive")
 sum=${sum%% *}
@@ -34,6 +40,6 @@ if [ "${1-}" = --fresh ]; then
 fi
 scripts/cluster up >/dev/null
 scripts/cluster load "$archive" "$sum"
-tar -cf - tests/e2e deploy/kubernetes |
+tar -cf - tests/e2e -C .local/e2e plexus.yaml |
     scripts/vm ssh sh -c 'rm -rf /tmp/plexus-e2e && mkdir -m 700 /tmp/plexus-e2e && tar -xf - -C /tmp/plexus-e2e'
 scripts/vm ssh sh /tmp/plexus-e2e/tests/e2e/run.sh "$tag"

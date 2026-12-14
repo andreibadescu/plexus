@@ -1,4 +1,4 @@
-# Deliberate exceptions, each limited to one file.
+# Deliberate exceptions, each limited to the files it names.
 misconfigurations:
   - id: DS-0002
     paths: ["deploy/image/Dockerfile"]
@@ -6,7 +6,7 @@ misconfigurations:
       The agent writes root-owned host directories (CNI binaries and configuration);
       the DaemonSet drops every capability except NET_ADMIN.
   - id: KSV-0009
-    paths: ["deploy/kubernetes/plexus.yaml"]
+    paths: ["deploy/kubernetes/plexus.yaml", "deploy/helm/plexus/templates/daemonset.yaml"]
     statement: >-
       A CNI agent wires the node's own network before pod networking exists, so it must
       use the host network.

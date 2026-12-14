@@ -1,0 +1,137 @@
+# One agent per node. It installs the CNI plugin and configuration on the node, hands out
+# pod addresses and routes between nodes.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: plexus-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plexus.labels" . | nindent 4 }}
+  annotations:
+    ignore-check.kube-linter.io/host-network: "The agent wires the node's own network before pod networking exists."
+    ignore-check.kube-linter.io/run-as-non-root: "It writes root-owned host directories; every capability but NET_ADMIN is dropped."
+    ignore-check.kube-linter.io/writable-host-mount: "It installs the CNI plugin and configuration and keeps its socket and state on the host."
+    ignore-check.kube-linter.io/no-node-affinity: "A CNI agent must run on every node."
+    ignore-check.kube-linter.io/non-isolated-pod: "NetworkPolicy does not apply to host-network pods."
+spec:
+  selector:
+    matchLabels:
+      {{- include "plexus.selector" . | nindent 6 }}
+  updateStrategy:
+    {{- toYaml .Values.updateStrategy | nindent 4 }}
+  template:
+    metadata:
+      labels:
+        {{- include "plexus.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: plexus
+      # The agent runs before pod networking exists, so it uses the node's network.
+      hostNetwork: true
+      priorityClassName: {{ .Values.priorityClassName | quote }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 10
+      restartPolicy: Always
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: {{ include "plexus.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: PLEXUS_CLUSTER_CIDR
+              value: {{ .Values.clusterCIDR | quote }}
+            - name: PLEXUS_MASQUERADE
+              value: {{ .Values.masquerade | quote }}
+            {{- if .Values.mtu }}
+            - name: PLEXUS_MTU
+              value: {{ .Values.mtu | quote }}
+            {{- end }}
+            - name: PLEXUS_RESYNC_SECONDS
+              value: {{ .Values.resyncSeconds | quote }}
+            - name: PLEXUS_LOG_LEVEL
+              value: {{ .Values.logging.level | quote }}
+            - name: PLEXUS_LOG_FORMAT
+              value: {{ .Values.logging.format | quote }}
+            - name: PLEXUS_METRICS_ADDR
+              value: {{ if .Values.metrics.enabled }}{{ printf "0.0.0.0:%d" (int .Values.metrics.port) | quote }}{{ else }}"off"{{ end }}
+          {{- if .Values.metrics.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+          {{- end }}
+          # The probes ask the agent's own socket whether it serves the CNI plugin.
+          startupProbe:
+            exec:
+              command: ["/usr/local/bin/plexus-agent", "health"]
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/plexus-agent", "health"]
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/plexus-agent", "health"]
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_ADMIN"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: cni-bin
+              mountPath: /host/opt/cni/bin
+            - name: cni-conf
+              mountPath: /host/etc/cni/net.d
+            - name: run
+              mountPath: /var/run/plexus
+            - name: state
+              mountPath: /var/lib/plexus
+      volumes:
+        - name: cni-bin
+          hostPath:
+            path: {{ .Values.cni.binDir }}
+            type: DirectoryOrCreate
+        - name: cni-conf
+          hostPath:
+            path: {{ .Values.cni.confDir }}
+            type: DirectoryOrCreate
+        - name: run
+          hostPath:
+            path: /var/run/plexus
+            type: DirectoryOrCreate
+        - name: state
+          hostPath:
+            path: /var/lib/plexus
+            type: DirectoryOrCreate

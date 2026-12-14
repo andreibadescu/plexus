@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use plexus_api::{Attachment, ErrorKind, GATEWAY, MAX_MESSAGE, Request, Response};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -12,6 +12,7 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::ipam::Pool;
+use crate::metrics::Metrics;
 use crate::state;
 
 /// State shared by all connections.
@@ -21,6 +22,8 @@ pub struct Shared {
     pub pool: Mutex<Pool>,
     /// Where the pool is saved after every change.
     pub state_file: PathBuf,
+    /// Where requests and pool usage are counted.
+    pub metrics: Arc<Metrics>,
 }
 
 /// Accepts connections until the listener fails.
@@ -55,8 +58,47 @@ async fn connection(mut stream: UnixStream, shared: &Shared) -> std::io::Result<
     stream.shutdown().await
 }
 
-/// Answers one request.
+/// Answers one request and records it in the metrics.
 pub async fn handle(shared: &Shared, request: Request) -> Response {
+    let op = match &request {
+        Request::Allocate { .. } => "allocate",
+        Request::Release { .. } => "release",
+        Request::Lookup { .. } => "lookup",
+        Request::Status => "status",
+        Request::Gc { .. } => "gc",
+    };
+    let started = Instant::now();
+    let response = answer(shared, request).await;
+    let result = match &response {
+        Response::Error {
+            kind: ErrorKind::Exhausted,
+            ..
+        } => "exhausted",
+        Response::Error {
+            kind: ErrorKind::Invalid,
+            ..
+        } => "invalid",
+        Response::Error {
+            kind: ErrorKind::Internal,
+            ..
+        } => "internal",
+        _ => "ok",
+    };
+    shared.metrics.request(op, result, started.elapsed());
+    observe_pool(shared, &*shared.pool.lock().await);
+    response
+}
+
+/// Updates the pool gauges.
+pub fn observe_pool(shared: &Shared, pool: &Pool) {
+    shared.metrics.ipam_capacity.set(i64::from(pool.capacity()));
+    shared
+        .metrics
+        .ipam_allocated
+        .set(i64::try_from(pool.allocated()).unwrap_or(i64::MAX));
+}
+
+async fn answer(shared: &Shared, request: Request) -> Response {
     let mut pool = shared.pool.lock().await;
     match request {
         Request::Status => Response::Ready {
@@ -148,6 +190,7 @@ fn error(kind: ErrorKind, message: impl Into<String>) -> Response {
 mod tests {
     use super::*;
     use plexus_api::PodRef;
+    use prometheus_client::registry::Registry;
 
     fn shared(name: &str, cidr: &str) -> Shared {
         let dir = std::env::temp_dir().join(format!("plexus-server-{name}-{}", std::process::id()));
@@ -156,6 +199,7 @@ mod tests {
         Shared {
             pool: Mutex::new(Pool::new(cidr.parse().unwrap())),
             state_file: dir.join("ipam.json"),
+            metrics: Arc::new(Metrics::register(&mut Registry::default())),
         }
     }
 
@@ -212,6 +256,21 @@ mod tests {
             .await,
             Response::Released
         );
+    }
+
+    #[tokio::test]
+    async fn requests_and_pool_usage_are_counted() {
+        let s = shared("metrics", "10.244.1.0/24");
+        handle(&s, allocate("a")).await;
+        handle(&s, Request::Status).await;
+        assert_eq!(s.metrics.ipam_allocated.get(), 1);
+        assert_eq!(s.metrics.ipam_capacity.get(), 253);
+        let ok = |op: &str| crate::metrics::RequestLabels {
+            op: op.into(),
+            result: "ok".into(),
+        };
+        assert_eq!(s.metrics.requests.get_or_create(&ok("allocate")).get(), 1);
+        assert_eq!(s.metrics.requests.get_or_create(&ok("status")).get(), 1);
     }
 
     #[tokio::test]

@@ -1,0 +1,14 @@
+apiVersion: v2
+name: plexus
+description: Kubernetes CNI written in Rust
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.29.0-0"
+home: https://github.com/andreibadescu/plexus
+icon: https://raw.githubusercontent.com/andreibadescu/plexus/main/docs/assets/plexus.svg
+sources:
+  - https://github.com/andreibadescu/plexus
+keywords: [cni, networking, kubernetes, rust]
+annotations:
+  licenses: Apache-2.0

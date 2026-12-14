@@ -137,13 +137,14 @@ pub fn setup(s: &Setup<'_>) -> Result<Wired, Error> {
 async fn pod_side(handle: Handle, s: &Setup<'_>, host_mac: [u8; 6]) -> Result<String, Error> {
     let link = need_link(&handle, &s.names.temp).await?;
     let index = link.header.index;
+    // The veth's MTU attribute set at creation covers the host end only.
+    let mut rename = LinkUnspec::new_with_index(index).name(s.ifname.to_string());
+    if let Some(mtu) = s.mtu {
+        rename = rename.mtu(mtu);
+    }
     handle
         .link()
-        .set(
-            LinkUnspec::new_with_index(index)
-                .name(s.ifname.to_string())
-                .build(),
-        )
+        .set(rename.build())
         .execute()
         .await
         .map_err(|e| Error::Netlink("renaming the pod interface", e))?;

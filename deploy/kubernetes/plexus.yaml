@@ -1,24 +1,46 @@
-# plexus: one agent per node. It installs the CNI plugin and configuration on the node,
-# hands out pod addresses and routes between nodes.
+# plexus: generated from deploy/helm/plexus by scripts/manifest; do not edit.
+# Install: kubectl apply -f plexus.yaml   Settings: docs/configuration.md
+---
+# Source: plexus/templates/serviceaccount.yaml
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: plexus
   namespace: kube-system
+  labels:
+    app.kubernetes.io/name: plexus-agent
+    app.kubernetes.io/instance: plexus
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/part-of: plexus
+
 ---
+# Source: plexus/templates/rbac.yaml
+# The agent only reads Nodes: their pod CIDRs and addresses.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: plexus
+  labels:
+    app.kubernetes.io/name: plexus-agent
+    app.kubernetes.io/instance: plexus
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/part-of: plexus
 rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
+
 ---
+# Source: plexus/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
   name: plexus
+  labels:
+    app.kubernetes.io/name: plexus-agent
+    app.kubernetes.io/instance: plexus
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/part-of: plexus
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -27,7 +49,35 @@ subjects:
   - kind: ServiceAccount
     name: plexus
     namespace: kube-system
+
 ---
+# Source: plexus/templates/metrics.yaml
+# A headless Service listing every agent's metrics endpoint, for Prometheus to discover.
+apiVersion: v1
+kind: Service
+metadata:
+  name: plexus-agent-metrics
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: plexus-agent
+    app.kubernetes.io/instance: plexus
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/part-of: plexus
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: plexus-agent
+    app.kubernetes.io/instance: plexus
+  ports:
+    - name: metrics
+      port: 9965
+      targetPort: metrics
+      protocol: TCP
+
+---
+# Source: plexus/templates/daemonset.yaml
+# One agent per node. It installs the CNI plugin and configuration on the node, hands out
+# pod addresses and routes between nodes.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -35,6 +85,9 @@ metadata:
   namespace: kube-system
   labels:
     app.kubernetes.io/name: plexus-agent
+    app.kubernetes.io/instance: plexus
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/part-of: plexus
   annotations:
     ignore-check.kube-linter.io/host-network: "The agent wires the node's own network before pod networking exists."
     ignore-check.kube-linter.io/run-as-non-root: "It writes root-owned host directories; every capability but NET_ADMIN is dropped."
@@ -45,19 +98,25 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: plexus-agent
+      app.kubernetes.io/instance: plexus
   updateStrategy:
-    type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 1
+    type: RollingUpdate
   template:
     metadata:
       labels:
         app.kubernetes.io/name: plexus-agent
+        app.kubernetes.io/instance: plexus
+        app.kubernetes.io/version: "0.1.0"
+        app.kubernetes.io/part-of: plexus
     spec:
       serviceAccountName: plexus
       # The agent runs before pod networking exists, so it uses the node's network.
       hostNetwork: true
-      priorityClassName: system-node-critical
+      priorityClassName: "system-node-critical"
+      nodeSelector:
+        kubernetes.io/os: linux
       tolerations:
         - operator: Exists
       terminationGracePeriodSeconds: 10
@@ -67,7 +126,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: agent
-          image: plexus.local/plexus:dev
+          image: "ghcr.io/andreibadescu/plexus:0.1.0"
           imagePullPolicy: IfNotPresent
           env:
             - name: NODE_NAME
@@ -75,7 +134,21 @@ spec:
                 fieldRef:
                   fieldPath: spec.nodeName
             - name: PLEXUS_CLUSTER_CIDR
-              value: 10.244.0.0/16
+              value: "10.244.0.0/16"
+            - name: PLEXUS_MASQUERADE
+              value: "true"
+            - name: PLEXUS_RESYNC_SECONDS
+              value: "30"
+            - name: PLEXUS_LOG_LEVEL
+              value: "info"
+            - name: PLEXUS_LOG_FORMAT
+              value: "text"
+            - name: PLEXUS_METRICS_ADDR
+              value: "0.0.0.0:9965"
+          ports:
+            - name: metrics
+              containerPort: 9965
+              protocol: TCP
           # The probes ask the agent's own socket whether it serves the CNI plugin.
           startupProbe:
             exec:
@@ -92,11 +165,11 @@ spec:
             periodSeconds: 20
             failureThreshold: 3
           resources:
+            limits:
+              memory: 128Mi
             requests:
               cpu: 10m
               memory: 32Mi
-            limits:
-              memory: 128Mi
           securityContext:
             runAsUser: 0
             allowPrivilegeEscalation: false

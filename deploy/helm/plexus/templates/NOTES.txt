@@ -1,0 +1,11 @@
+plexus {{ .Chart.AppVersion }} is installed in {{ .Release.Namespace }}.
+
+Nodes become Ready once their agent runs:
+
+  kubectl get nodes
+  kubectl -n {{ .Release.Namespace }} rollout status ds/plexus-agent
+
+Pods get addresses from each node's pod CIDR inside {{ .Values.clusterCIDR }}.
+{{- if .Values.metrics.enabled }}
+Metrics: http://<node-ip>:{{ .Values.metrics.port }}/metrics on every node.
+{{- end }}

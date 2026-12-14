@@ -3,7 +3,9 @@
     "default": true,
     "MD013": { "line_length": 100, "tables": false, "code_blocks": false },
     // Starter and OpenSpec files use "####" scenarios directly under "###" requirements.
-    "MD024": { "siblings_only": true }
+    "MD024": { "siblings_only": true },
+    // The README floats the logo beside the title, which needs an <img> with align.
+    "MD033": { "allowed_elements": ["img"] }
   },
   "globs": ["**/*.md"],
   "ignores": ["target/**"]

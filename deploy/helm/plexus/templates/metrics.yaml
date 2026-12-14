@@ -1,0 +1,39 @@
+{{- if .Values.metrics.enabled }}
+# A headless Service listing every agent's metrics endpoint, for Prometheus to discover.
+apiVersion: v1
+kind: Service
+metadata:
+  name: plexus-agent-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plexus.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "plexus.selector" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+{{- if .Values.metrics.serviceMonitor.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: plexus-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "plexus.labels" . | nindent 4 }}
+    {{- with .Values.metrics.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "plexus.selector" . | nindent 6 }}
+  endpoints:
+    - port: metrics
+      interval: {{ .Values.metrics.serviceMonitor.interval }}
+{{- end }}
+{{- end }}

@@ -64,7 +64,12 @@ infrastructure skills out of public repositories.
 
 - Commands, test VM and checks: README.md. Run everything through `scripts/dev`, privileged
   work through `scripts/vm` and `scripts/cluster`. Never fall back to the Mac.
-- New crates and tools must be at least 7 days old (`scripts/crate-age`, pinned digests).
+- New crates and tools must be at least 7 days old (`scripts/crate-age --suggest` prints the
+  `cargo update --precise` fixes; tools are pinned by digest in `tools/dev/fetch.sh`).
+- The Helm chart is the source of the plain manifest: `scripts/dev scripts/manifest` after
+  chart changes. Settings live in `crates/plexus-agent/src/config.rs`, the chart's
+  `values.yaml` and schema, and `docs/configuration.md`; change all four together.
+- Releases: `scripts/version-check`, `.github/workflows/release.yml`, `scripts/release`.
 - `colima ssh` forwards stdin to the first remote command; redirect `</dev/null` on probes
   that run before a command that reads stdin.
 - `docker save --platform` for multi-arch images, or `kind load` fails on missing content.

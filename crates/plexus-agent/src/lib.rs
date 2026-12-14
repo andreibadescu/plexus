@@ -7,6 +7,7 @@ pub mod config;
 pub mod install;
 pub mod ipam;
 pub mod masq;
+pub mod metrics;
 pub mod routes;
 pub mod server;
 pub mod state;

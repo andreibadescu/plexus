@@ -12,7 +12,11 @@ strict_lint() {
     shellcheck --norc --severity=warning check flow
     shellcheck quality scripts/* tests/e2e/*.sh
     hadolint --failure-threshold style tools/dev/Dockerfile deploy/image/Dockerfile
+    helm lint --strict --quiet deploy/helm/plexus
+    scripts/manifest --check
     kube-linter lint --config .kube-linter.yaml deploy/kubernetes
+    actionlint
+    zizmor --offline --persona auditor --quiet .github/workflows
     markdownlint-cli2
 }
 strict_build() {

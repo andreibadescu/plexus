@@ -16,7 +16,13 @@ case $(dpkg --print-architecture) in
         kubelinter=linux_arm64
         kubelinter_sum=9c39d35252e0dcafb16b26197b9e93ba578e44eb402c3c6660fc94e08f94094f
         kubeconform=arm64
-        kubeconform_sum=1f53fc8e81258197a35e8603054162a5af1de8c5af13746c71ab680d9534ed87 ;;
+        kubeconform_sum=1f53fc8e81258197a35e8603054162a5af1de8c5af13746c71ab680d9534ed87
+        helm=arm64
+        helm_sum=4df87b2eb63600185b960efb3eb16524e4cc50a0165555943639fae4ca462637
+        actionlint=arm64
+        actionlint_sum=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
+        zizmor=aarch64-unknown-linux-gnu
+        zizmor_sum=aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35 ;;
     amd64)
         deny=x86_64-unknown-linux-musl
         deny_sum=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
@@ -31,7 +37,13 @@ case $(dpkg --print-architecture) in
         kubelinter=linux
         kubelinter_sum=618d299a3e2839c8ca9d86fce0db617be0fba41f0fecbbbfb7fbf1c04299fae1
         kubeconform=amd64
-        kubeconform_sum=9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883 ;;
+        kubeconform_sum=9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+        helm=amd64
+        helm_sum=6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656
+        actionlint=amd64
+        actionlint_sum=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        zizmor=x86_64-unknown-linux-gnu
+        zizmor_sum=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43 ;;
     *) echo 'Unsupported architecture' >&2; exit 1 ;;
 esac
 
@@ -56,3 +68,9 @@ get /out/bin/kube-linter "https://github.com/stackrox/kube-linter/releases/downl
 chmod 0755 /out/bin/kube-linter
 get kubeconform.tgz "https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-$kubeconform.tar.gz" "$kubeconform_sum"
 tar -xzf kubeconform.tgz -C /out/bin kubeconform
+get helm.tgz "https://get.helm.sh/helm-v4.3.3-linux-$helm.tar.gz" "$helm_sum"
+tar -xzf helm.tgz --strip-components=1 -C /out/bin "linux-$helm/helm"
+get actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_$actionlint.tar.gz" "$actionlint_sum"
+tar -xzf actionlint.tgz -C /out/bin actionlint
+get zizmor.tgz "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-$zizmor.tar.gz" "$zizmor_sum"
+tar -xzf zizmor.tgz -C /out/bin zizmor

@@ -25,12 +25,16 @@ table ip plexus {{
     )
 }
 
-/// Applies the ruleset with `nft`.
+/// Removes the `plexus` table, for when masquerading is turned off; harmless if absent.
+pub const REMOVAL: &str = "table ip plexus\ndelete table ip plexus\n";
+
+/// Applies the masquerade rules for `cluster`, or removes them when it is `None`.
 ///
 /// # Errors
 ///
-/// Fails when `nft` cannot run or rejects the ruleset.
-pub async fn apply(cluster: Ipv4Net) -> anyhow::Result<()> {
+/// Fails when `nft` cannot run or rejects the rules.
+pub async fn apply(cluster: Option<Ipv4Net>) -> anyhow::Result<()> {
+    let rules = cluster.map_or_else(|| REMOVAL.to_string(), ruleset);
     let mut child = Command::new("nft")
         .args(["-f", "-"])
         .stdin(Stdio::piped())
@@ -39,7 +43,7 @@ pub async fn apply(cluster: Ipv4Net) -> anyhow::Result<()> {
         .spawn()
         .context("running nft")?;
     let mut stdin = child.stdin.take().context("nft stdin")?;
-    stdin.write_all(ruleset(cluster).as_bytes()).await?;
+    stdin.write_all(rules.as_bytes()).await?;
     drop(stdin);
     let out = child.wait_with_output().await?;
     if !out.status.success() {
@@ -61,5 +65,6 @@ mod tests {
         assert!(rules.starts_with("table ip plexus\ndelete table ip plexus\n"));
         assert!(rules.contains("ip saddr 10.244.0.0/16 ip daddr != 10.244.0.0/16 masquerade"));
         assert!(rules.contains("type nat hook postrouting priority srcnat"));
+        assert!(rules.starts_with(REMOVAL));
     }
 }

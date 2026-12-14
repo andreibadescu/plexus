@@ -13,23 +13,25 @@ use ipnet::Ipv4Net;
 use k8s_openapi::api::core::v1::Node;
 use kube::runtime::{WatchStreamExt, reflector, watcher};
 use kube::{Api, Client};
-use plexus_agent::config::Config;
+use plexus_agent::config::{Config, LogFormat};
+use plexus_agent::metrics::{self, Metrics};
 use plexus_agent::server::{self, Shared};
 use plexus_agent::{install, masq, routes, state};
+use prometheus_client::registry::Registry;
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
-/// How often routes and masquerade rules are re-applied even without node changes, to repair
-/// anything changed behind the agent's back.
-const RESYNC: Duration = Duration::from_secs(30);
-
 fn main() -> ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("health") {
-        return health();
+    match std::env::args().nth(1).as_deref() {
+        Some("health") => health(),
+        Some("--version" | "version") => {
+            println!("plexus-agent {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        _ => agent(),
     }
-    agent()
 }
 
 /// `plexus-agent health`: exits 0 if the agent on this node answers the plugin's STATUS.
@@ -49,14 +51,27 @@ fn health() -> ExitCode {
 
 #[tokio::main(flavor = "current_thread")]
 async fn agent() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_ansi(false)
-        .init();
-    match run().await {
+    let config = Config::from_env();
+    let (level, format) = config.as_ref().map_or(("info", LogFormat::Text), |c| {
+        (c.log_level.as_str(), c.log_format)
+    });
+    let filter = tracing_subscriber::EnvFilter::try_new(level)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let logs = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false);
+    match format {
+        LogFormat::Text => logs.init(),
+        LogFormat::Json => logs.json().flatten_event(true).init(),
+    }
+    let config = match config {
+        Ok(config) => config,
+        Err(e) => {
+            error!("invalid settings: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             error!("{e:#}");
@@ -65,9 +80,27 @@ async fn agent() -> ExitCode {
     }
 }
 
-async fn run() -> anyhow::Result<()> {
-    let config = Config::from_env()?;
-    info!(node = %config.node_name, cluster_cidr = %config.cluster_cidr, "starting");
+async fn run(config: Config) -> anyhow::Result<()> {
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        node = %config.node_name,
+        cluster_cidr = %config.cluster_cidr,
+        masquerade = config.masquerade,
+        mtu = ?config.mtu,
+        "starting"
+    );
+    let mut registry = Registry::default();
+    let metrics = Arc::new(Metrics::register(&mut registry));
+    if let Some(addr) = config.metrics_addr {
+        let registry = Arc::new(registry);
+        tokio::spawn(async move {
+            if let Err(e) = metrics::serve(addr, registry).await {
+                error!(error = %e, %addr, "metrics server stopped");
+            }
+        });
+        info!(%addr, "serving /metrics and /healthz");
+    }
+
     let client = Client::try_default()
         .await
         .context("connecting to the Kubernetes API")?;
@@ -90,25 +123,45 @@ async fn run() -> anyhow::Result<()> {
     let shared = Arc::new(Shared {
         pool: Mutex::new(pool),
         state_file,
+        metrics: Arc::clone(&metrics),
     });
+    server::observe_pool(&shared, &*shared.pool.lock().await);
 
-    masq::apply(config.cluster_cidr).await?;
+    let masquerade = config.masquerade.then_some(config.cluster_cidr);
+    masq::apply(masquerade).await?;
+    Metrics::sync(&metrics.masquerade_syncs, true);
     let listener = bind(&config.socket)?;
     let server = tokio::spawn(server::serve(listener, Arc::clone(&shared)));
 
     if install::plugin(&config.plugin, &config.cni_bin_dir).context("installing the CNI plugin")? {
         info!(dir = %config.cni_bin_dir.display(), "installed the CNI plugin");
     }
-    install::config(&config.cni_conf_dir, &config.socket)
+    install::config(&config.cni_conf_dir, &config.socket, config.mtu)
         .context("writing the CNI configuration")?;
     info!(socket = %config.socket.display(), "ready");
 
+    let stopped = follow_nodes(&config, nodes, pod_cidr, masquerade, &metrics).await;
+    server.abort();
+    let _ = std::fs::remove_file(&config.socket);
+    info!("stopped");
+    stopped
+}
+
+/// Keeps routes in line with the cluster's nodes and re-applies the masquerade rules, until
+/// the agent is told to stop.
+async fn follow_nodes(
+    config: &Config,
+    nodes: Api<Node>,
+    pod_cidr: Ipv4Net,
+    masquerade: Option<Ipv4Net>,
+    metrics: &Metrics,
+) -> anyhow::Result<()> {
     let (connection, handle, _) = rtnetlink::new_connection().context("opening netlink")?;
     tokio::spawn(connection);
     let (reader, writer) = reflector::store::<Node>();
     let events = reflector(writer, watcher(nodes, watcher::Config::default())).default_backoff();
     let mut events = std::pin::pin!(events);
-    let mut resync = tokio::time::interval(RESYNC);
+    let mut resync = tokio::time::interval(config.resync);
     let mut term = signal(SignalKind::terminate())?;
     // The node cache is complete once the watch reports InitDone. Only the stream fills the
     // cache, so readiness is tracked here rather than awaited outside the select.
@@ -122,7 +175,9 @@ async fn run() -> anyhow::Result<()> {
                 None => anyhow::bail!("node watch ended"),
             },
             _ = resync.tick() => {
-                if let Err(e) = masq::apply(config.cluster_cidr).await {
+                let result = masq::apply(masquerade).await;
+                Metrics::sync(&metrics.masquerade_syncs, result.is_ok());
+                if let Err(e) = result {
                     warn!("{e:#}");
                 }
             }
@@ -134,20 +189,25 @@ async fn run() -> anyhow::Result<()> {
         }
         let nodes = reader.state();
         let desired = routes::desired(&config.node_name, nodes.iter().map(AsRef::as_ref));
-        match routes::reconcile(&handle, pod_cidr, &desired).await {
-            Ok((0, 0)) => {}
-            Ok((added, removed)) => info!(
-                added,
-                removed,
-                routes = desired.len(),
-                "routes to other nodes updated"
-            ),
+        let result = routes::reconcile(&handle, pod_cidr, &desired).await;
+        Metrics::sync(&metrics.route_syncs, result.is_ok());
+        match result {
+            Ok((added, removed)) => {
+                metrics
+                    .node_routes
+                    .set(i64::try_from(desired.len()).unwrap_or(i64::MAX));
+                if added + removed > 0 {
+                    info!(
+                        added,
+                        removed,
+                        routes = desired.len(),
+                        "routes to other nodes updated"
+                    );
+                }
+            }
             Err(e) => warn!(error = %e, "updating routes failed; retrying on the next event"),
         }
     }
-    server.abort();
-    let _ = std::fs::remove_file(&config.socket);
-    info!("stopped");
     Ok(())
 }
 
@@ -179,6 +239,8 @@ fn check_forwarding() {
 fn bind(socket: &Path) -> anyhow::Result<UnixListener> {
     if let Some(dir) = socket.parent() {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        // A hostPath volume may have created the directory already, with a wider mode.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     match std::fs::remove_file(socket) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),

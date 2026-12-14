@@ -1,0 +1,251 @@
+//! Prometheus metrics. Prometheus pulls: it fetches `/metrics` from every agent on a
+//! schedule, and the agent only keeps counters and gauges in memory and renders them as text
+//! on request (`OpenMetrics` format). `/healthz` answers for simple probes and load balancers.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
+use prometheus_client::registry::Registry;
+use tokio::net::TcpListener;
+use tracing::debug;
+
+/// Labels of a plugin request.
+#[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct RequestLabels {
+    /// `allocate`, `release`, `lookup`, `status` or `gc`.
+    pub op: String,
+    /// `ok`, or the error kind (`exhausted`, `invalid`, `internal`).
+    pub result: String,
+}
+
+/// Labels naming one operation.
+#[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct OpLabels {
+    /// The operation.
+    pub op: String,
+}
+
+/// Labels of a background sync.
+#[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ResultLabels {
+    /// `ok` or `error`.
+    pub result: String,
+}
+
+/// Labels of the build information metric.
+#[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct BuildLabels {
+    /// The plexus version.
+    pub version: String,
+}
+
+type HistogramFamily = Family<OpLabels, Histogram, fn() -> Histogram>;
+
+/// Every metric the agent exports.
+#[derive(Debug)]
+pub struct Metrics {
+    /// Plugin requests by operation and result.
+    pub requests: Family<RequestLabels, Counter>,
+    /// Time to answer plugin requests, by operation.
+    pub request_seconds: HistogramFamily,
+    /// Addresses the node's pod CIDR can hand out.
+    pub ipam_capacity: Gauge,
+    /// Addresses held by pods.
+    pub ipam_allocated: Gauge,
+    /// Routes to other nodes' pod CIDRs.
+    pub node_routes: Gauge,
+    /// Route syncs by result.
+    pub route_syncs: Family<ResultLabels, Counter>,
+    /// Masquerade rule syncs by result.
+    pub masquerade_syncs: Family<ResultLabels, Counter>,
+}
+
+impl Metrics {
+    /// Creates the metrics and registers them under the `plexus` prefix.
+    pub fn register(registry: &mut Registry) -> Self {
+        let metrics = Self {
+            requests: Family::default(),
+            request_seconds: Family::new_with_constructor(|| {
+                Histogram::new(exponential_buckets(0.0005, 2.0, 14))
+            }),
+            ipam_capacity: Gauge::default(),
+            ipam_allocated: Gauge::default(),
+            node_routes: Gauge::default(),
+            route_syncs: Family::default(),
+            masquerade_syncs: Family::default(),
+        };
+        let build = Family::<BuildLabels, Gauge>::default();
+        build
+            .get_or_create(&BuildLabels {
+                version: env!("CARGO_PKG_VERSION").into(),
+            })
+            .set(1);
+        let r = registry.sub_registry_with_prefix("plexus");
+        r.register("build_info", "plexus version (always 1)", build);
+        r.register(
+            "agent_requests",
+            "Plugin requests by operation and result",
+            metrics.requests.clone(),
+        );
+        r.register(
+            "agent_request_duration_seconds",
+            "Time to answer plugin requests",
+            metrics.request_seconds.clone(),
+        );
+        r.register(
+            "ipam_capacity_addresses",
+            "Addresses the node's pod CIDR can hand out",
+            metrics.ipam_capacity.clone(),
+        );
+        r.register(
+            "ipam_allocated_addresses",
+            "Addresses held by pods",
+            metrics.ipam_allocated.clone(),
+        );
+        r.register(
+            "node_routes",
+            "Routes to other nodes' pod CIDRs",
+            metrics.node_routes.clone(),
+        );
+        r.register(
+            "route_syncs",
+            "Route syncs by result",
+            metrics.route_syncs.clone(),
+        );
+        r.register(
+            "masquerade_syncs",
+            "Masquerade rule syncs by result",
+            metrics.masquerade_syncs.clone(),
+        );
+        metrics
+    }
+
+    /// Records one plugin request.
+    pub fn request(&self, op: &str, result: &str, took: Duration) {
+        self.requests
+            .get_or_create(&RequestLabels {
+                op: op.into(),
+                result: result.into(),
+            })
+            .inc();
+        self.request_seconds
+            .get_or_create(&OpLabels { op: op.into() })
+            .observe(took.as_secs_f64());
+    }
+
+    /// Records one background sync.
+    pub fn sync(family: &Family<ResultLabels, Counter>, ok: bool) {
+        family
+            .get_or_create(&ResultLabels {
+                result: if ok { "ok" } else { "error" }.into(),
+            })
+            .inc();
+    }
+}
+
+/// Renders the registry in the `OpenMetrics` text format.
+#[must_use]
+pub fn render(registry: &Registry) -> String {
+    let mut out = String::new();
+    // Writing into a String cannot fail.
+    let _ = prometheus_client::encoding::text::encode(&mut out, registry);
+    out
+}
+
+/// Serves `/metrics` and `/healthz` on `addr` until the listener fails.
+///
+/// # Errors
+///
+/// Returns the bind or accept error that stopped the server.
+pub async fn serve(addr: SocketAddr, registry: Arc<Registry>) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let registry = Arc::clone(&registry);
+        tokio::spawn(async move {
+            let service = service_fn(move |request: Request<Incoming>| {
+                let response = respond(&request, &registry);
+                async move { Ok::<_, Infallible>(response) }
+            });
+            if let Err(e) = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+            {
+                debug!(error = %e, "metrics connection ended");
+            }
+        });
+    }
+}
+
+fn respond(request: &Request<Incoming>, registry: &Registry) -> Response<Full<Bytes>> {
+    let (status, content_type, body) = match (request.method(), request.uri().path()) {
+        (&Method::GET, "/metrics") => (
+            StatusCode::OK,
+            "application/openmetrics-text; version=1.0.0; charset=utf-8",
+            render(registry),
+        ),
+        (&Method::GET, "/healthz") => (StatusCode::OK, "text/plain", "ok\n".into()),
+        _ => (StatusCode::NOT_FOUND, "text/plain", "not found\n".into()),
+    };
+    let mut response = Response::new(Full::new(Bytes::from(body)));
+    *response.status_mut() = status;
+    if let Ok(value) = content_type.parse() {
+        response
+            .headers_mut()
+            .insert(hyper::header::CONTENT_TYPE, value);
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_render_with_the_plexus_prefix() {
+        let mut registry = Registry::default();
+        let metrics = Metrics::register(&mut registry);
+        metrics.request("allocate", "ok", Duration::from_millis(3));
+        metrics.ipam_capacity.set(253);
+        Metrics::sync(&metrics.route_syncs, false);
+        let text = render(&registry);
+        assert!(
+            text.contains(r#"plexus_agent_requests_total{op="allocate",result="ok"} 1"#),
+            "{text}"
+        );
+        assert!(
+            text.contains("plexus_ipam_capacity_addresses 253"),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"plexus_route_syncs_total{result="error"} 1"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                r#"plexus_build_info{{version="{}"}} 1"#,
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("plexus_agent_request_duration_seconds_bucket"),
+            "{text}"
+        );
+        assert!(text.ends_with("# EOF\n"));
+    }
+}

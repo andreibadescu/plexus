@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="t">
+  <title id="t">plexus</title>
+  <rect width="128" height="128" rx="28" fill="#0f172a"/>
+  <g stroke="#38bdf8" stroke-width="6" stroke-linecap="round">
+    <line x1="34" y1="38" x2="94" y2="38"/>
+    <line x1="34" y1="38" x2="64" y2="90"/>
+    <line x1="94" y1="38" x2="64" y2="90"/>
+    <line x1="64" y1="64" x2="34" y2="38"/>
+    <line x1="64" y1="64" x2="94" y2="38"/>
+    <line x1="64" y1="64" x2="64" y2="90"/>
+  </g>
+  <g fill="#f8fafc" stroke="#38bdf8" stroke-width="5">
+    <circle cx="34" cy="38" r="10"/>
+    <circle cx="94" cy="38" r="10"/>
+    <circle cx="64" cy="90" r="10"/>
+    <circle cx="64" cy="64" r="8" fill="#38bdf8"/>
+  </g>
+</svg>

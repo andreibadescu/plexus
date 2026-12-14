@@ -2,12 +2,18 @@
 # The disposable test VM for privileged work (kind clusters): scripts/vm up | down | delete | ssh [COMMAND...]
 # It has no shared folders, SSH config or port forwarding and never becomes the active
 # Docker context. Only image archives and test inputs go in, streamed and checked.
+# In CI, PLEXUS_TEST_HOST=local runs everything on the runner itself, which is already a
+# disposable VM.
 set -eu
+local_host=false
+[ "${PLEXUS_TEST_HOST:-}" != local ] || local_host=true
 profile=plexus
 kind_version=v0.33.0
 kubectl_version=v1.37.0
 
-in_vm() { colima ssh -p "$profile" -- "$@"; }
+in_vm() {
+    if [ "$local_host" = true ]; then "$@"; else colima ssh -p "$profile" -- "$@"; fi
+}
 
 provision() {
     # shellcheck disable=SC2016 # The script expands inside the VM.
@@ -35,6 +41,7 @@ install_tool kubectl "https://dl.k8s.io/release/$2/bin/linux/$arch/kubectl" "$ku
 }
 
 check_isolation() {
+    [ "$local_host" = false ] || return 0
     # </dev/null keeps the caller's stdin for the command that follows.
     shares=$(in_vm sh -c 'findmnt -rn -o FSTYPE,SOURCE,TARGET -t virtiofs,9p,fuse.sshfs,sshfs || true
 [ ! -e /Users ] || echo "/Users exists"' </dev/null)
@@ -52,6 +59,11 @@ check_isolation() {
 case "${1-}" in
     up)
         "$(dirname "$0")/disk-check" 15
+        if [ "$local_host" = true ]; then
+            provision
+            echo "Test host is this machine."
+            exit 0
+        fi
         if ! colima status -p "$profile" >/dev/null 2>&1; then
             colima start -p "$profile" --cpu 4 --memory 8 --disk 40 --mount none \
                 --activate=false --ssh-config=false --port-forwarder none
@@ -64,7 +76,7 @@ case "${1-}" in
     delete) colima delete -p "$profile" --force ;;
     ssh)
         shift
-        if ! colima status -p "$profile" >/dev/null 2>&1; then
+        if [ "$local_host" = false ] && ! colima status -p "$profile" >/dev/null 2>&1; then
             echo "Test VM $profile is not running; run: scripts/vm up" >&2
             exit 1
         fi

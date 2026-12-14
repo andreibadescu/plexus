@@ -1,15 +1,35 @@
 # plexus
 
+<img src="docs/assets/plexus.svg" width="80" alt="plexus logo" align="right">
+
+[![verify][verify-badge]][verify] [![release][release-badge]][releases]
+[![license][license-badge]](LICENSE)
+
 A Kubernetes CNI written in Rust.
 
-plexus gives every pod an IP address, connects pods across nodes and, in later milestones,
-moves the datapath into eBPF for network policy, service load balancing and flow visibility.
-It is a portfolio project: built in public, tested on real multi-node clusters, and meant to
-be read as well as run.
+plexus gives every pod an address, connects pods across nodes, and is growing an eBPF
+datapath for flow visibility and network policy. It is small enough to read in an
+evening: about 3,500 lines of Rust with its tests, and every design choice written down with
+its trade-offs.
 
-> **Status:** pod networking works. On a three-node cluster pods get addresses, reach each
-> other on the same node and across nodes, use Services and DNS, and reach the outside world.
-> eBPF flow visibility is the next milestone.
+```sh
+kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/download/plexus.yaml
+```
+
+## Highlights
+
+- **Routed pod networking.** A veth pair per pod, no bridge. Each node routes every other
+  node's pod CIDR via that node. Pods see each other's real addresses. Traffic leaving the
+  cluster is masqueraded.
+- **Safe by construction.** One agent per node owns its addresses and saves them atomically.
+  It refuses to start on state it can't trust. Failed operations roll back. Nodes report
+  `NotReady` while the agent is down instead of starting pods without a network.
+- **Operable.** Prometheus metrics, JSON logs, health probes, a Helm chart with a validated
+  schema and documented defaults.
+- **Supply chain.** Multi-architecture images (amd64, arm64) from static binaries, scanned
+  with Trivy, signed with cosign, with SBOMs. Dependencies are pinned and at least 7 days old.
+- **Tested for real.** Every push runs the end-to-end test on a three-node cluster: 15
+  checks, from "pods on different nodes connect" to "pods wait for the agent".
 
 ## How it works
 
@@ -21,90 +41,62 @@ be read as well as run.
                              nftables: masquerade pod traffic leaving 10.244.0.0/16
 ```
 
-- **`plexus-cni`**, the plugin the container runtime runs for each pod: creates a veth
-  pair, gives the pod side a /32 address and a link-local gateway whose neighbour entry is
-  the host side's MAC, and routes the address into the host side. No bridge.
-- **`plexus-agent`**, a DaemonSet: owns each node's pod addresses (kept on disk), answers the
-  plugin over a unix socket, routes every other node's pod CIDR via that node, masquerades
-  traffic leaving the cluster, and installs the plugin and its CNI configuration.
-- **`plexus-api`**: the small JSON protocol between them.
+| Part | Role |
+| --- | --- |
+| `plexus-cni` | The plugin the container runtime runs for each pod: creates the veth pair, the pod's /32 address, its link-local gateway and the node's route to it. Stateless. |
+| `plexus-agent` | A DaemonSet: owns each node's pod addresses, answers the plugin over a unix socket, routes between nodes, masquerades, exports metrics, installs the plugin. |
+| `plexus-api` | The small JSON protocol between them. |
 
-Design and trade-offs:
-[openspec/changes/archive/](openspec/changes/archive/).
+More: [architecture](docs/architecture.md), including packet walks and a comparison with Cilium.
 
-## Try it
+## Install
 
 ```sh
-scripts/vm up           # test VM without host shares (Colima, 4 CPUs, 8 GiB)
-scripts/e2e --fresh     # new 3-node kind cluster, build and install plexus, run every check
-scripts/cluster kubectl get pods -A -o wide
+# kubectl (cluster CIDR 10.244.0.0/16)
+kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/download/plexus.yaml
+
+# Helm, any cluster CIDR
+helm install plexus oci://ghcr.io/andreibadescu/charts/plexus \
+  --namespace kube-system --set clusterCIDR=10.244.0.0/16
 ```
 
-`scripts/e2e` prints one `PASS` line per scenario, from "Pods on different nodes connect"
-to "Pods wait for the agent".
+Requirements, a kind quick start, signature verification and uninstalling:
+[installation](docs/installation.md). Settings and defaults:
+[configuration](docs/configuration.md).
+
+## Documentation
+
+| | |
+| --- | --- |
+| [Installation](docs/installation.md) | Requirements, kubectl, Helm, kind, verifying signatures, upgrades |
+| [Configuration](docs/configuration.md) | Every setting with its default |
+| [Architecture](docs/architecture.md) | Datapath, addresses, failure handling, security, Cilium comparison |
+| [Observability](docs/observability.md) | Metrics, scraping, queries, logs |
+| [Troubleshooting](docs/troubleshooting.md) | NotReady nodes, stuck pods, CNI error codes, inspecting a node |
+| [Development](docs/development.md) | Building, checks, the test cluster, releasing |
 
 ## Roadmap
 
-| Milestone | What it adds |
+| Milestone | Status |
 | --- | --- |
-| Bootstrap (done) | Pinned dev container, strict checks, share-free test VM with a kind cluster |
-| Pod networking (done) | CNI plugin and node agent: IPAM from each node's pod CIDR, routed veth pairs, routes between nodes, masquerade |
-| Flow visibility | eBPF programs on each pod's interface report flows to the agent and a small CLI |
-| Network policy | Kubernetes NetworkPolicy enforced in eBPF by pod identity |
-| kube-proxy replacement | Services load-balanced in eBPF at connect time, NodePort |
-| Overlay and encryption | VXLAN or Geneve tunnels between nodes, WireGuard |
-| BGP | Pod CIDRs announced to routers |
+| Pod networking: IPAM, routed veths, routes between nodes, masquerade | done |
+| Distribution: Helm, manifest, signed multi-arch images, metrics, settings, docs | done |
+| `plexus` CLI: status, endpoints, routes | next |
+| Flow observer (eBPF, Hubble-like): `plexus observe` | planned |
+| NetworkPolicy in eBPF with label identities | planned |
+| kube-proxy replacement in eBPF | planned |
+| Overlay (VXLAN/Geneve) and WireGuard encryption | planned |
+| BGP | planned |
 
-Plans live in [`openspec/`](openspec/): each milestone is one change with a proposal,
-specs with scenarios, tasks and the evidence that each scenario passed.
-
-## Develop
-
-Nothing is installed on the Mac beyond Git and Colima with the Docker CLI. Everything runs
-in containers or in the test VM.
-
-```sh
-scripts/dev --net cargo fetch --locked   # download crates (the only step with network)
-scripts/dev ./check                      # format, lint, build, test, plan validation
-scripts/dev cargo test -p plexus-cni     # a focused test
-scripts/dev                              # a shell in the dev container
-```
-
-`scripts/dev` builds the image from `tools/dev/` the first time (pinned by digest and
-checksum) and runs as a non-root user with no network unless `--net` is given. The checkout
-is writable, its `.git` read-only.
-
-### Test cluster
-
-A CNI needs privileged containers, so clusters run in a separate Colima VM, `plexus`
-(4 CPUs, 8 GiB), with no folders shared from the Mac.
-
-```sh
-scripts/vm up                                  # create or start the VM, install kind and kubectl
-scripts/cluster up                             # three-node kind cluster without a CNI
-scripts/cluster kubectl get nodes              # kubectl inside the VM
-scripts/cluster load IMAGE.tar SHA256          # load an image archive into every node
-scripts/cluster down && scripts/vm down        # stop
-```
-
-Nodes stay `NotReady` until a CNI is installed. `scripts/image TAG` builds the plexus image:
-the binaries compile in the dev container (cached between builds) and only they are
-packaged. Heavy steps check for free disk space first (`scripts/disk-check`), because
-Colima's disks grow on demand and a full Mac disk breaks every VM.
-
-## Verify
-
-Every check runs inside the dev container (`runner=workspace` in `check`).
-
-| When | Command |
-| --- | --- |
-| Formatting and lint during development | `scripts/dev ./check style` |
-| Ordinary change | `scripts/dev ./check` |
-| Dependencies, release age, manifest schemas and scanners | `scripts/dev --net ./check security` |
-| Pod networking on a real cluster | `scripts/e2e` |
-| A planned change before merging | `scripts/dev ./flow NAME ready REVIEWED_SHA` |
+Plans and their evidence live in [`openspec/`](openspec/).
 
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE). eBPF programs, when they arrive, will be dual-licensed
 MIT OR GPL-2.0 so the kernel accepts them.
+
+[verify]: https://github.com/andreibadescu/plexus/actions/workflows/verify.yml
+[verify-badge]: https://github.com/andreibadescu/plexus/actions/workflows/verify.yml/badge.svg
+[releases]: https://github.com/andreibadescu/plexus/releases/latest
+[release-badge]: https://img.shields.io/github/v/release/andreibadescu/plexus
+[license-badge]: https://img.shields.io/badge/license-Apache--2.0-blue

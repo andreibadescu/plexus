@@ -78,6 +78,19 @@ impl Pool {
         self.cidr
     }
 
+    /// How many addresses the pool can hand out in total.
+    #[must_use]
+    pub fn capacity(&self) -> u32 {
+        let (first, last) = usable(self.cidr);
+        if first > last { 0 } else { last - first + 1 }
+    }
+
+    /// How many addresses are held.
+    #[must_use]
+    pub fn allocated(&self) -> usize {
+        self.leases.len()
+    }
+
     /// Reserves an address for `attachment`, or returns the one it already holds.
     ///
     /// # Errors
@@ -219,6 +232,12 @@ mod tests {
         let a = p.allocate(&att("a"), &PodRef::default()).unwrap();
         p.release(&att("a"));
         assert_ne!(p.allocate(&att("b"), &PodRef::default()).unwrap(), a);
+    }
+
+    #[test]
+    fn capacity_excludes_reserved_addresses() {
+        assert_eq!(pool("10.244.1.0/24").capacity(), 253);
+        assert_eq!(pool("10.0.0.0/31").capacity(), 0);
     }
 
     #[test]

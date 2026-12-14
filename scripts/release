@@ -1,0 +1,49 @@
+#!/bin/sh
+# Publish a release from the per-architecture images CI pushed (.github/workflows/release.yml).
+# Runs on a GitHub runner with docker buildx, helm, cosign, gh and jq; signs keylessly with
+# the workflow's OIDC identity. Usage: scripts/release VERSION BUILDS_DIR
+# BUILDS_DIR holds one directory per architecture with "digest" and "sbom.cdx.json".
+set -eu
+cd "$(dirname "$0")/.."
+version=${1:?Usage: scripts/release VERSION BUILDS_DIR}
+builds=${2:?Usage: scripts/release VERSION BUILDS_DIR}
+owner=$(echo "${GITHUB_REPOSITORY_OWNER:?}" | tr '[:upper:]' '[:lower:]')
+image=ghcr.io/$owner/plexus
+charts=ghcr.io/$owner/charts
+dist=dist
+rm -rf "$dist"
+mkdir -p "$dist"
+
+printf '%s' "${GITHUB_TOKEN:?}" | docker login ghcr.io -u "${GITHUB_ACTOR:?}" --password-stdin
+printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+# One multi-architecture image from the per-architecture images, signed by digest.
+set --
+for build in "$builds"/*/; do
+    arch=$(basename "$build")
+    digest=$(cat "$build/digest")
+    set -- "$@" "$image@$digest"
+    cp "$build/sbom.cdx.json" "$dist/plexus-$version-$arch.cdx.json"
+    # The SBOM is attached to the image it describes as a signed attestation.
+    cosign attest --yes --type cyclonedx --predicate "$build/sbom.cdx.json" "$image@$digest"
+done
+docker buildx imagetools create -t "$image:$version" -t "$image:${version%.*}" -t "$image:latest" "$@"
+index=$(docker buildx imagetools inspect "$image:$version" --format '{{json .Manifest}}' | jq -r .digest)
+cosign sign --yes "$image@$index"
+
+# The Helm chart as an OCI artifact, signed.
+helm package deploy/helm/plexus --version "$version" --app-version "$version" -d "$dist" >/dev/null
+chart_digest=$(helm push "$dist/plexus-$version.tgz" "oci://$charts" 2>&1 | awk '/^Digest:/ { print $2 }')
+[ -n "$chart_digest" ] || { echo 'helm push printed no digest' >&2; exit 1; }
+cosign sign --yes "$charts/plexus@$chart_digest"
+
+# The plain manifest, pinned to the image digest.
+scripts/manifest --stdout --set "image.tag=$version" --set "image.digest=$index" > "$dist/plexus.yaml"
+(cd "$dist" && sha256sum -- * > SHA256SUMS)
+
+sed -e "s|@VERSION@|$version|g" -e "s|@IMAGE@|$image|g" -e "s|@DIGEST@|$index|g" \
+    -e "s|@CHARTS@|$charts|g" -e "s|@REPOSITORY@|${GITHUB_REPOSITORY:?}|g" \
+    docs/release-notes.md > "$dist/NOTES.md"
+gh release create "v$version" --verify-tag --title "plexus $version" --notes-file "$dist/NOTES.md" \
+    "$dist/plexus.yaml" "$dist/plexus-$version.tgz" "$dist"/*.cdx.json "$dist/SHA256SUMS"
+echo "Released $image:$version ($index) and $charts/plexus:$version ($chart_digest)"

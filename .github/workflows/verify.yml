@@ -1,0 +1,51 @@
+# Every push and pull request: all checks, the security checks, and the end-to-end test on a
+# kind cluster on the runner (itself a disposable VM).
+name: verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PLEXUS_DISK_CHECK: "off"
+
+jobs:
+  check:
+    name: Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read # check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The dev container runs as uid 1000; the runner's checkout belongs to another user.
+      - run: chmod -R a+rwX .
+      - run: scripts/dev --net cargo fetch --locked
+      - run: scripts/dev ./check
+      - run: scripts/dev --net ./check security
+
+  e2e:
+    name: End-to-end test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read # check out the code
+    env:
+      PLEXUS_TEST_HOST: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: chmod -R a+rwX .
+      - run: scripts/dev --net cargo fetch --locked
+      - run: scripts/vm up
+      - run: scripts/e2e --fresh
