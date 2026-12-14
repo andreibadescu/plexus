@@ -42,7 +42,7 @@ plexus-control-plane  10.244.1.0/24  172.18.0.4
 
 | Command | Shows |
 | --- | --- |
-| `plexus status` | Every node's agent. Exits 1 if any node has no ready agent or its last route sync failed, so scripts and CI can use it. |
+| `plexus status` | Every node's agent. Exits 1 if any node has no ready agent or its routes haven't synced successfully, so scripts and CI can use it. |
 | `plexus endpoints [NAMESPACE]` | Pods with their address, node and the host side of their veth (`ip link show <interface>` on the node). |
 | `plexus routes` | The routes each node keeps to the other nodes' pod CIDRs. |
 | `plexus version` | The CLI's version and every agent's (`--client` for the CLI's only). |

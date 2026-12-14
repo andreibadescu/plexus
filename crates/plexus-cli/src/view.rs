@@ -37,11 +37,12 @@ impl NodeAgent {
         }
     }
 
-    /// Whether the node is fully served: agent ready and its last route sync succeeded.
+    /// Whether the node is fully served: agent ready and its routes synced successfully.
     #[must_use]
     pub(crate) fn healthy(&self) -> bool {
         self.inventory()
-            .is_some_and(|i| i.last_sync.is_none_or(|s| s.ok))
+            .and_then(|i| i.last_sync)
+            .is_some_and(|s| s.ok)
     }
 }
 
@@ -355,6 +356,14 @@ mod tests {
         assert_eq!(
             nodes.iter().map(NodeAgent::healthy).collect::<Vec<_>>(),
             [true, false, false]
+        );
+        let mut unsynced = nodes[0].clone();
+        if let Agent::Ready(inventory) = &mut unsynced.agent {
+            inventory.last_sync = None;
+        }
+        assert!(
+            !unsynced.healthy(),
+            "an agent that never synced routes is not fully serving"
         );
         let text = status_table(&rows);
         assert!(text.starts_with("NODE  AGENT"), "{text}");

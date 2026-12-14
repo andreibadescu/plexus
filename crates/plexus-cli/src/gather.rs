@@ -15,6 +15,9 @@ use crate::view::{Agent, NodeAgent};
 /// The label every agent pod carries.
 const SELECTOR: &str = "app.kubernetes.io/name=plexus-agent";
 
+/// How long one agent may take to answer, so one stuck node can't hang the CLI.
+const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Every node with its agent's state, sorted by node name.
 ///
 /// # Errors
@@ -33,27 +36,30 @@ pub(crate) async fn cluster(client: &Client, namespace: &str) -> anyhow::Result<
 
     let mut result = join_all(nodes.items.iter().map(|node| {
         let name = node.metadata.name.clone().unwrap_or_default();
-        let pod = agents
+        // During a rollout a node can briefly have two agent pods: prefer the ready one.
+        let on_node: Vec<&Pod> = agents
             .items
             .iter()
-            .find(|p| p.spec.as_ref().and_then(|s| s.node_name.as_deref()) == Some(name.as_str()));
+            .filter(|p| p.spec.as_ref().and_then(|s| s.node_name.as_deref()) == Some(name.as_str()))
+            .collect();
+        let pod = on_node
+            .iter()
+            .find(|p| not_ready(p).is_none())
+            .or_else(|| on_node.first())
+            .copied();
         let pod_cidr = node.spec.as_ref().and_then(|s| s.pod_cidr.clone());
         let pods = pods.clone();
         let pod = pod.cloned();
         async move {
             let agent = match pod {
                 None => Agent::Missing,
-                Some(pod) => match not_ready(&pod) {
-                    Some(why) => Agent::NotReady(why),
-                    None => {
-                        match inventory(&pods, pod.metadata.name.as_deref().unwrap_or_default())
-                            .await
-                        {
-                            Ok(inventory) => Agent::Ready(Box::new(inventory)),
-                            Err(e) => Agent::Unreachable(format!("{e:#}")),
-                        }
+                Some(pod) => {
+                    if let Some(why) = not_ready(&pod) {
+                        Agent::NotReady(why)
+                    } else {
+                        ask(&pods, pod.metadata.name.as_deref().unwrap_or_default()).await
                     }
-                },
+                }
             };
             NodeAgent {
                 node: name,
@@ -69,7 +75,9 @@ pub(crate) async fn cluster(client: &Client, namespace: &str) -> anyhow::Result<
 
 /// Why the pod is not ready, or `None` when it is.
 fn not_ready(pod: &Pod) -> Option<String> {
-    let status = pod.status.as_ref()?;
+    let Some(status) = pod.status.as_ref() else {
+        return Some("pending".into());
+    };
     let phase = status.phase.clone().unwrap_or_else(|| "Unknown".into());
     if phase != "Running" {
         return Some(phase.to_lowercase());
@@ -80,6 +88,15 @@ fn not_ready(pod: &Pod) -> Option<String> {
         .flatten()
         .any(|c| c.type_ == "Ready" && c.status == "True");
     (!ready).then(|| "running, not ready".into())
+}
+
+/// Asks one agent, within [`EXEC_TIMEOUT`].
+async fn ask(pods: &Api<Pod>, pod: &str) -> Agent {
+    match tokio::time::timeout(EXEC_TIMEOUT, inventory(pods, pod)).await {
+        Ok(Ok(inventory)) => Agent::Ready(Box::new(inventory)),
+        Ok(Err(e)) => Agent::Unreachable(format!("{e:#}")),
+        Err(_) => Agent::Unreachable(format!("no answer within {}s", EXEC_TIMEOUT.as_secs())),
+    }
 }
 
 async fn inventory(pods: &Api<Pod>, pod: &str) -> anyhow::Result<Inventory> {
