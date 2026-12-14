@@ -39,10 +39,13 @@ COPY node/package.json node/package-lock.json /opt/node-tools/
 WORKDIR /opt/node-tools
 RUN npm ci --ignore-scripts --no-audit --no-fund --loglevel=error \
     && npm cache clean --force
+# The cache directories are writable by any user: on Linux hosts scripts/dev runs the
+# container as the calling user so files in the checkout keep their owner.
 RUN git config --system --add safe.directory /workspace \
     && useradd --create-home --uid 1000 --shell /bin/sh dev \
     && mkdir -p /home/dev/.cargo/registry /home/dev/target /home/dev/.cache \
-    && chown -R dev:dev /home/dev
+    && chown -R dev:dev /home/dev \
+    && chmod 0777 /home/dev /home/dev/.cargo /home/dev/.cargo/registry /home/dev/target /home/dev/.cache
 ENV CARGO_HOME=/home/dev/.cargo \
     CARGO_TARGET_DIR=/home/dev/target \
     TRIVY_CACHE_DIR=/home/dev/.cache/trivy \

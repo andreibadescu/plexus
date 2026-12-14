@@ -27,8 +27,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The dev container runs as uid 1000; the runner's checkout belongs to another user.
-      - run: chmod -R a+rwX .
       - run: scripts/dev --net cargo fetch --locked
       - run: scripts/dev ./check
       - run: scripts/dev --net ./check security
@@ -45,7 +43,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: chmod -R a+rwX .
       - run: scripts/dev --net cargo fetch --locked
       - run: scripts/vm up
       - run: scripts/e2e --fresh

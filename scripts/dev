@@ -38,9 +38,18 @@ if [ -n "$prefs" ] && [ -f "$prefs" ]; then
     set -- --mount "type=bind,src=$prefs,dst=/run/project-starter/PREFERENCES.md,readonly" "$@"
 fi
 if [ -t 0 ] && [ -t 1 ]; then set -- -it "$@"; fi
+# On Linux (CI) files keep their numeric owner, so the container runs as the calling user to
+# read and write the checkout; macOS file sharing maps ownership, so the image's dev user works.
+user=dev
+os=$(uname -s)
+if [ "$os" = Linux ]; then
+    uid=$(id -u)
+    gid=$(id -g)
+    user=$uid:$gid
+fi
 
 exec docker run --rm --label change=plexus/dev \
-    --network "$network" --user dev --cap-drop ALL --security-opt no-new-privileges \
+    --network "$network" --user "$user" --env HOME=/home/dev --cap-drop ALL --security-opt no-new-privileges \
     --cpus 2 --pids-limit 4096 \
     --env STARTER_WORKSPACE=1 --env CARGO_NET_OFFLINE="$offline" --workdir /workspace \
     --mount "type=bind,src=$root,dst=/workspace" \

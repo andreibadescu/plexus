@@ -27,7 +27,7 @@ case "${1-}" in
             echo 'Usage: scripts/cluster load ARCHIVE.tar SHA256' >&2
             exit 2
         fi
-        sum=$(shasum -a 256 "$2")
+        sum=$(sha256sum "$2" 2>/dev/null || shasum -a 256 "$2")
         sum=${sum%% *}
         if [ "$sum" != "$3" ]; then
             echo "Archive $2 has sha256 $sum, expected $3; not loading it." >&2
