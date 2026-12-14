@@ -1,0 +1,15 @@
+schema: spec-driven
+# Under openspec/changes/NAME/ write proposal.md, specs/<capability>/spec.md
+# and tasks.md. Add design.md for consequential choices. Use lowercase slug names.
+rules:
+  proposal:
+    - State who benefits, the observable outcome and what is out of scope.
+  specs:
+    - 'Cover success and failure with distinct "#### Scenario: Title" headings. Reserve R1 and R2 for repairs.'
+  design:
+    - Explain consequential choices and recovery if state can be lost.
+  tasks:
+    - 'Order small tasks by dependency. Start with "- [ ]" and use "- [x]" after verification.'
+    - 'List implementation and verification tasks. Keep final review and ./flow outside the checklist. Ticking them would invalidate the reviewed commit.'
+    - 'For confirmed review blockers add a task like "- [ ] R1 Handle unreadable files". Name the second batch R2.'
+    - 'Under ## Evidence write one row per exact scenario title or repair ID, e.g. "- PASS | Missing file | tried unknown path | exit 1, empty stdout". Reserve " | " for separators. Use FAIL or BLOCKED until resolved.'

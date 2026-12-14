@@ -1,0 +1,76 @@
+#!/bin/sh
+# The disposable test VM for privileged work (kind clusters): scripts/vm up | down | delete | ssh [COMMAND...]
+# It has no shared folders, SSH config or port forwarding and never becomes the active
+# Docker context. Only image archives and test inputs go in, streamed and checked.
+set -eu
+profile=plexus
+kind_version=v0.33.0
+kubectl_version=v1.37.0
+
+in_vm() { colima ssh -p "$profile" -- "$@"; }
+
+provision() {
+    # shellcheck disable=SC2016 # The script expands inside the VM.
+    in_vm sudo sh -euc '
+arch=$(dpkg --print-architecture)
+case $arch in
+    arm64) kind_sum=20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2
+           kubectl_sum=922df28df248cc00a9e025f947704f1d1482de64ece54cfe57e61f19eaf1eef3 ;;
+    amd64) kind_sum=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+           kubectl_sum=6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f ;;
+    *) echo "Unsupported architecture $arch" >&2; exit 1 ;;
+esac
+install_tool() {
+    if [ -x "/usr/local/bin/$1" ] && printf "%s  %s\n" "$3" "/usr/local/bin/$1" | sha256sum -c --quiet - 2>/dev/null; then
+        return 0
+    fi
+    curl -fsSL --proto "=https" -o "/tmp/$1" "$2"
+    printf "%s  %s\n" "$3" "/tmp/$1" | sha256sum -c --quiet -
+    install -m 0755 "/tmp/$1" "/usr/local/bin/$1"
+    rm -f "/tmp/$1"
+}
+install_tool kind "https://github.com/kubernetes-sigs/kind/releases/download/$1/kind-linux-$arch" "$kind_sum"
+install_tool kubectl "https://dl.k8s.io/release/$2/bin/linux/$arch/kubectl" "$kubectl_sum"
+' sh "$kind_version" "$kubectl_version"
+}
+
+check_isolation() {
+    # </dev/null keeps the caller's stdin for the command that follows.
+    shares=$(in_vm sh -c 'findmnt -rn -o FSTYPE,SOURCE,TARGET -t virtiofs,9p,fuse.sshfs,sshfs || true' </dev/null)
+    if [ -n "$shares" ]; then
+        printf 'The test VM has host shares; refusing to use it:\n%s\n' "$shares" >&2
+        exit 1
+    fi
+    current=$(docker context show)
+    if [ "$current" = "colima-$profile" ]; then
+        echo "The test VM became the active Docker context; run: docker context use colima" >&2
+        exit 1
+    fi
+}
+
+case "${1-}" in
+    up)
+        if ! colima status -p "$profile" >/dev/null 2>&1; then
+            colima start -p "$profile" --cpu 4 --memory 8 --disk 40 --mount none \
+                --activate=false --ssh-config=false --port-forwarder none
+        fi
+        check_isolation
+        provision
+        echo "Test VM $profile is ready."
+        ;;
+    down) colima stop -p "$profile" ;;
+    delete) colima delete -p "$profile" --force ;;
+    ssh)
+        shift
+        if ! colima status -p "$profile" >/dev/null 2>&1; then
+            echo "Test VM $profile is not running; run: scripts/vm up" >&2
+            exit 1
+        fi
+        check_isolation
+        in_vm "$@"
+        ;;
+    *)
+        echo 'Usage: scripts/vm up | down | delete | ssh [COMMAND...]' >&2
+        exit 2
+        ;;
+esac

@@ -1,0 +1,37 @@
+#!/bin/sh
+# Fail if any crates.io package in Cargo.lock was published less than MIN_AGE_DAYS (7) ago.
+# Needs network. Publish dates never change, so they are cached.
+set -eu
+min_days=${MIN_AGE_DAYS:-7}
+now=$(date +%s)
+cutoff=$((now - min_days * 86400))
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/crate-age
+mkdir -p "$cache"
+list=$(mktemp)
+trap 'rm -f "$list"' EXIT
+awk '
+/^\[\[package\]\]/ { name = ""; version = "" }
+/^name = / { name = $3 }
+/^version = / { version = $3 }
+/^source = "registry\+https:\/\/github.com\/rust-lang\/crates.io-index"/ {
+    gsub(/"/, "", name); gsub(/"/, "", version); print name, version
+}' Cargo.lock > "$list"
+young=0
+while read -r name version; do
+    file=$cache/$name-$version
+    if [ ! -s "$file" ]; then
+        sleep 1 # crates.io crawler policy: at most one request per second.
+        curl -fsS --proto '=https' -H 'User-Agent: plexus-crate-age (github.com/andreibadescu/plexus)' \
+            "https://crates.io/api/v1/crates/$name/$version" | jq -er .version.created_at > "$file.tmp"
+        mv "$file.tmp" "$file"
+    fi
+    published=$(cat "$file")
+    published_at=$(date -d "$published" +%s)
+    if [ "$published_at" -gt "$cutoff" ]; then
+        echo "$name $version was published $published, less than $min_days days ago." >&2
+        young=1
+    fi
+done < "$list"
+[ "$young" = 0 ] || exit 1
+count=$(wc -l < "$list")
+echo "All $((count)) crates are at least $min_days days old."

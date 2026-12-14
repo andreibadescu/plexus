@@ -1,0 +1,53 @@
+#!/bin/sh
+# The kind cluster in the test VM: scripts/cluster up | down | load ARCHIVE SHA256 | kubectl ARGS...
+# The cluster has no CNI of its own (tests/kind/cluster.yaml).
+set -eu
+root=$(cd -P "$(dirname "$0")/.." && pwd -P)
+name=plexus
+node_image=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+vm() { "$root/scripts/vm" ssh "$@"; }
+
+case "${1-}" in
+    up)
+        clusters=$(vm kind get clusters </dev/null 2>/dev/null)
+        if printf '%s\n' "$clusters" | grep -qx "$name"; then
+            echo "Cluster $name already exists."
+        else
+            vm sh -c 'cat > /tmp/plexus-kind.yaml' < "$root/tests/kind/cluster.yaml"
+            vm kind create cluster --name "$name" --image "$node_image" --config /tmp/plexus-kind.yaml
+        fi
+        vm kubectl --context "kind-$name" get nodes -o wide
+        ;;
+    down)
+        vm kind delete cluster --name "$name"
+        ;;
+    load)
+        # SHA256 comes from the build record, so a swapped or changed archive is refused.
+        if [ "$#" != 3 ] || [ ! -f "$2" ]; then
+            echo 'Usage: scripts/cluster load ARCHIVE.tar SHA256' >&2
+            exit 2
+        fi
+        sum=$(shasum -a 256 "$2")
+        sum=${sum%% *}
+        if [ "$sum" != "$3" ]; then
+            echo "Archive $2 has sha256 $sum, expected $3; not loading it." >&2
+            exit 1
+        fi
+        vm sh -c 'umask 077; cat > /tmp/plexus-image.tar' < "$2"
+        # shellcheck disable=SC2016 # The script expands inside the VM.
+        vm sh -euc '
+trap "rm -f /tmp/plexus-image.tar" EXIT
+printf "%s  /tmp/plexus-image.tar\n" "$1" | sha256sum -c --quiet - ||
+    { echo "Image archive changed in transit; not loading it." >&2; exit 1; }
+kind load image-archive /tmp/plexus-image.tar --name "$2"' sh "$sum" "$name"
+        echo "Loaded $2 (sha256 $sum) into $name."
+        ;;
+    kubectl)
+        shift
+        vm kubectl --context "kind-$name" "$@"
+        ;;
+    *)
+        echo 'Usage: scripts/cluster up | down | load ARCHIVE SHA256 | kubectl ARGS...' >&2
+        exit 2
+        ;;
+esac

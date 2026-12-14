@@ -1,0 +1,33 @@
+#!/bin/sh
+# Run project commands directly in the configured environment (scripts/dev).
+set -eu
+fail() { printf '%s\n' "$*" >&2; exit 2; }
+
+strict_lint() {
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --locked --quiet -- -D warnings
+    cargo deny --offline --log-level error check bans licenses sources
+    # check and flow come verbatim from project-starter, which tests them; its A && B || C
+    # idiom is deliberate, so they get warnings and errors only.
+    shellcheck --norc --severity=warning check flow
+    shellcheck quality scripts/*
+    hadolint --failure-threshold style tools/dev/Dockerfile
+    markdownlint-cli2
+}
+strict_build() {
+    cargo build --workspace --all-targets --locked --quiet
+}
+project_tests() {
+    cargo test --workspace --locked --quiet
+}
+# Security mode needs network: scripts/dev --net ./check security
+security_checks() {
+    scripts/crate-age
+    cargo deny --log-level error check advisories
+}
+
+(strict_lint)
+[ "$1" != style ] || exit 0
+(strict_build)
+(project_tests)
+[ "$1" != security ] || (security_checks)

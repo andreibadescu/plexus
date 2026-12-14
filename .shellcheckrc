@@ -1,0 +1,4 @@
+# Every optional check except require-variable-braces (SC2250): braces on every
+# reference add noise without catching bugs, and the starter's scripts omit them.
+enable=all
+disable=SC2250

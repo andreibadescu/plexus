@@ -1,0 +1,96 @@
+#!/bin/sh
+# Verify one reviewed change. Planning and progress stay in OpenSpec.
+set -eu
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+usage() {
+    echo 'Usage: ./flow NAME ready REVIEWED_SHA [security | image IMAGE.tar]' >&2
+    echo 'Start in README.md. For progress and repairs use the change in openspec/changes/.' >&2
+    exit 2
+}
+case "${1-}" in ''|archive|-*|*[!a-z0-9-]*) usage ;; esac
+[ "${2-}" = ready ] && [ -n "${3-}" ] || usage
+dir=openspec/changes/$1
+tasks=$dir/tasks.md
+reviewed=$3
+shift 3
+case "${1-}:$#" in
+    :0|security:1) ;;
+    image:2) case "$2" in /*) ;; *) set -- image "$PWD/$2" ;; esac ;;
+    *) usage ;;
+esac
+cd -P "$(dirname "$0")"
+
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+[ "$(git rev-parse --show-toplevel)" = "$PWD" ] || fail 'Run from a project with its own Git repository.'
+clean_head() {
+    head=$(git rev-parse --verify HEAD) || fail 'Commit the change before review.'
+    dirty=$(git status --porcelain -unormal) || fail 'Cannot read Git status.'
+    [ -z "$dirty" ] || fail 'Review requires a clean worktree. Preserve unrelated edits.'
+    [ "$head" = "$reviewed" ] || fail "Review is stale. Review $head."
+}
+tracked() {
+    for f do [ -f "$f" ] && [ ! -L "$f" ] || fail "Missing or linked $f"; done
+    git --literal-pathspecs ls-files --error-unmatch -- "$@" >/dev/null || fail 'Commit the plan and verification scripts.'
+}
+
+clean_head
+tracked flow check quality .gitignore "$tasks" "$dir/proposal.md" "$dir"/specs/*/spec.md
+grep -q '[^[:space:]]' "$dir/proposal.md" || fail 'Empty proposal.md'
+
+# Ignore fenced examples. Require one passing observation per scenario and repair.
+awk '
+function error(msg) { print msg; bad=1 }
+FNR==1 { if (fence) error("Unclosed code fence"); fence="" }
+/^[[:space:]]*(```|~~~)/ {
+    mark=substr($0,match($0,/[`~]/),1)
+    if (!fence) fence=mark
+    else if (mark==fence) fence=""
+    next
+}
+fence { next }
+FILENAME!=ARGV[1] {
+    if (sub(/^[[:space:]]*####[[:space:]]+Scenario:[[:space:]]*/, "")) {
+        sub(/[[:space:]]+$/, "")
+        if (!NF || $0 in need || $0 ~ /^R[0-9]+$/) error("Use distinct scenario titles: " $0)
+        need[$0]=1; count[FILENAME]++
+    }
+    next
+}
+/^#+[[:space:]]/ { evidence=($0=="## Evidence"); if (evidence) sections++; next }
+/^[[:space:]]*[-*+][[:space:]]+\[[^]]+\]\(/ { next }
+/^[[:space:]]*([-*+]|[0-9]+[.)])[[:space:]]*\[/ {
+    # Ticking a task needs a commit, which invalidates the review it would record.
+    task=tolower($0)
+    if (task ~ /(^|[^[:alnum:]_])\.\/flow[[:space:]]+[^[:space:]]+[[:space:]]+ready([^[:alnum:]_-]|$)/ ||
+        task ~ /(^|[[:space:]])run[[:space:]]+`?(\.\/flow|adversarial-review)`?[[:space:].!]*$/ ||
+        task ~ /(^|[^[:alnum:]_])(adversarial|independent|final)[[:space:]]+review([^[:alnum:]_-]|$)/)
+        error("Review and ./flow follow AGENTS.md and are never tasks. Remove: " $0)
+    if (!sub(/^[[:space:]]*-[[:space:]]+\[[xX]\][[:space:]]+/, "") || !NF)
+        error("Unfinished or invalid task: " $0)
+    if ($0 ~ /^([0-9.]+[[:space:]]+)?R[0-9]+([:.)]|[[:space:]]|$)/) {
+        if ($1 !~ /^R[0-9]+$/) error("Start repair tasks with R1 or R2 followed by a space.")
+        if (++rounds>2 || $1!=("R" rounds) || NF<2) error("Invalid repair task: " $0)
+        need[$1]=1
+    }
+    total++; next
+}
+evidence && NF {
+    if (split($0,col," [|] ")!=4 || col[1]!="- PASS" || col[3]!~/[^[:space:]]/ || col[4]!~/[^[:space:]]/)
+        error("Expected - PASS | title | check | observation")
+    else if (++passed[col[2]]!=1) error("Duplicate evidence for " col[2])
+}
+END {
+    if (!total || fence || sections!=1) error("Check the task list, code fences and ## Evidence section.")
+    for (i=2;i<ARGC;i++) if (!count[ARGV[i]]) error("No scenarios in " ARGV[i])
+    for (key in need) if (!passed[key]) error("Missing PASS evidence for " key)
+    for (key in passed) if (!(key in need)) error("Unexpected evidence for " key)
+    if (bad) exit 1
+}' "$tasks" "$dir"/specs/*/spec.md >&2
+
+# Check committed changes starting just before the plan, including initial commits.
+base=$(git log -1 --diff-filter=A --format=%P -- "$tasks")
+[ -n "$base" ] || base=$(git hash-object -t tree /dev/null)
+git diff --check "${base%% *}" HEAD
+./check "$@"
+clean_head
+printf 'Checks passed for %s (%s). No approval, archive or deployment performed.\n' "$head" "${1-local}"

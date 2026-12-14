@@ -1,0 +1,10 @@
+{
+  "config": {
+    "default": true,
+    "MD013": { "line_length": 100, "tables": false, "code_blocks": false },
+    // Starter and OpenSpec files use "####" scenarios directly under "###" requirements.
+    "MD024": { "siblings_only": true }
+  },
+  "globs": ["**/*.md"],
+  "ignores": ["target/**"]
+}

@@ -1,0 +1,47 @@
+#!/bin/sh
+# Run a command in the pinned development container: scripts/dev [--net] [COMMAND...]
+# Without --net the container has no network; cargo then works from its cache.
+# Use --net only for downloads (cargo fetch, scanner databases).
+set -eu
+root=$(cd -P "$(dirname "$0")/.." && pwd -P)
+network=none
+offline=true
+if [ "${1-}" = --net ]; then
+    network=bridge
+    offline=false
+    shift
+fi
+[ "$#" -gt 0 ] || set -- sh
+if [ ! -d "$root/.git" ] || [ -L "$root/.git" ]; then
+    echo 'Expected a checkout with its own .git directory. Use a VM-local clone for worktrees.' >&2
+    exit 1
+fi
+
+hash=$(cat "$root/tools/dev/Dockerfile" "$root/tools/dev/fetch.sh" \
+    "$root/tools/dev/node/package.json" "$root/tools/dev/node/package-lock.json" | git hash-object --stdin)
+image=plexus-dev:$(printf '%.12s' "$hash")
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+    echo "Building $image" >&2
+    docker build -q --label change=plexus/dev -t "$image" "$root/tools/dev" >/dev/null
+fi
+
+prefs=$(git -C "$root" config --local --get starter.preferencesFile || true)
+set -- --entrypoint /bin/sh "$image" -euc '
+grep -Eq " /workspace/\.git ro(,| )" /proc/self/mountinfo ||
+    { echo "Refusing to run without a read-only .git mount." >&2; exit 1; }
+exec "$@"' sh "$@"
+if [ -n "$prefs" ] && [ -f "$prefs" ]; then
+    set -- --mount "type=bind,src=$prefs,dst=/run/project-starter/PREFERENCES.md,readonly" "$@"
+fi
+if [ -t 0 ] && [ -t 1 ]; then set -- -it "$@"; fi
+
+exec docker run --rm --label change=plexus/dev \
+    --network "$network" --user dev --cap-drop ALL --security-opt no-new-privileges \
+    --cpus 2 --pids-limit 4096 \
+    --env STARTER_WORKSPACE=1 --env CARGO_NET_OFFLINE="$offline" --workdir /workspace \
+    --mount "type=bind,src=$root,dst=/workspace" \
+    --mount "type=bind,src=$root/.git,dst=/workspace/.git,readonly" \
+    --mount type=volume,src=plexus-cargo-registry,dst=/home/dev/.cargo/registry \
+    --mount type=volume,src=plexus-target,dst=/home/dev/target \
+    --mount type=volume,src=plexus-cache,dst=/home/dev/.cache \
+    "$@"

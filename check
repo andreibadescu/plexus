@@ -1,0 +1,131 @@
+#!/bin/sh
+set -eu
+usage() {
+    echo 'Usage: ./check [fast | style | security | image IMAGE.tar | sbom INVENTORY.cdx.json]' >&2
+    exit 2
+}
+fail() { printf '%s\n' "$*" >&2; exit 2; }
+
+# Use native only for a host exception declared in the README.
+runner=workspace
+case "$runner" in
+    workspace|native) ;;
+    *) fail 'Unsupported runner. Pin the image in guest provisioning and set runner=workspace.' ;;
+esac
+
+mode=${1-fast}
+case "$mode:$#" in
+    fast:0|fast:1|style:1|security:1) ;;
+    image:2|sbom:2) ;;
+    *) usage ;;
+esac
+
+# Provision this marker in the guest only. It guards against mistakes.
+if [ "${STARTER_WORKSPACE:-}" != 1 ]; then
+    case "$mode" in
+        security|image|sbom) fail 'Run scans in the development container or VM (STARTER_WORKSPACE=1).' ;;
+    esac
+    [ "$runner" = native ] || fail 'Run inside the configured dev container or VM. Missing STARTER_WORKSPACE=1.'
+fi
+case "$mode" in
+    image|sbom)
+        case "$2" in /*) file=$2 ;; *) file=$PWD/$2 ;; esac
+        [ -f "$file" ] && [ -s "$file" ] || fail "Missing or empty input: $file" ;;
+esac
+cd -P "$(dirname "$0")"
+
+# Check only tools used by the requested mode, before starting project work.
+require() {
+    for tool do command -v "$tool" >/dev/null 2>&1 || fail "Missing $tool. Install it in the development container or VM, never on the host."; done
+}
+case "$mode" in
+    security|image) require trivy tar mktemp mkdir rm ;;
+    sbom) require trivy ;;
+esac
+if [ "$mode" = image ]; then
+    require jq mv
+    command -v sha256sum >/dev/null 2>&1 || require shasum
+    [ ! -L .artifacts ] || fail 'Refusing a linked output directory.'
+fi
+
+scan() {
+    target=$1
+    shift
+    trivy "$target" --disable-telemetry --offline-scan --skip-version-check "$@"
+}
+gate() {
+    kind=$1
+    shift
+    scan "$kind" --exit-code 1 --severity HIGH,CRITICAL "$@"
+}
+
+# A historical inventory can be reassessed independently of the current checkout.
+if [ "$mode" = sbom ]; then
+    gate sbom --scanners vuln "$file"
+    exit 0
+fi
+
+require git
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+[ "$(git rev-parse --show-toplevel)" = "$PWD" ] || fail 'Run from a project with its own Git repository.'
+[ -f quality ] && [ ! -L quality ] && grep -Eq '^[[:space:]]*[^#[:space:]]' quality ||
+    fail 'Expected project commands in a regular quality file.'
+[ -f .gitignore ] && [ ! -L .gitignore ] || fail 'Missing project .gitignore.'
+ignored=$(git ls-files --cached --ignored --exclude-per-directory=.gitignore)
+[ -z "$ignored" ] || fail "Tracked files match project ignore rules. Review before continuing:
+$ignored"
+git diff --check
+git diff --cached --check
+if [ "$mode" != style ] && { [ -d openspec/changes ] || [ -d openspec/specs ]; }; then
+    if command -v openspec >/dev/null 2>&1; then
+        OPENSPEC_TELEMETRY=0 openspec validate --all --strict
+    else
+        echo 'OpenSpec CLI unavailable. Review the Markdown manually and report this gap.' >&2
+    fi
+fi
+sh ./quality "$mode"
+case "$mode" in style|fast) exit 0 ;; esac
+
+# Trivy ignores .gitignore, so scan a copy of what Git would publish. Ignored private
+# inputs such as .local/ and .env stay out. Lock files are tracked, so vulnerability
+# scans still see dependencies without node_modules or virtual environments.
+src=$(mktemp -d)
+trap 'rm -rf "$src"' EXIT
+trap 'exit 1' HUP INT TERM
+git ls-files -z --cached --others --exclude-standard -- . ':(exclude).artifacts' > "$src/files"
+COPYFILE_DISABLE=1 tar -cf "$src/sources.tar" --no-recursion --null -T "$src/files" ||
+    fail 'Could not copy sources. Check missing tracked files and stage intended deletions.'
+mkdir "$src/tree"
+tar -xf "$src/sources.tar" -C "$src/tree"
+# Check secrets at every severity. Apply the severity threshold only to the other findings.
+scan fs --scanners secret --exit-code 1 "$src/tree"
+gate fs --scanners vuln,misconfig "$src/tree"
+[ "$mode" = image ] || exit 0
+
+# Bind the inventory to the exact archive used for the scans, never a moving tag.
+digest() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sum=$(sha256sum < "$file") || return 1
+    else
+        sum=$(shasum -a 256 < "$file") || return 1
+    fi
+    printf '%s\n' "${sum%% *}"
+}
+hash=$(digest) || fail 'Cannot hash archive. Install sha256sum or shasum and check file access.'
+scan image --input "$file" --scanners secret --image-config-scanners secret --exit-code 1
+gate image --input "$file" --scanners vuln --image-config-scanners misconfig
+umask 077
+[ ! -L .artifacts ] || fail 'Refusing a linked output directory.'
+mkdir -p .artifacts
+out=.artifacts/$hash.cdx.json
+tmp=$(mktemp .artifacts/sbom.XXXXXXXX)
+trap 'rm -rf "$src"; rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+scan image --input "$file" --format cyclonedx --output "$tmp"
+jq -es 'length == 1 and (.[0] | .bomFormat == "CycloneDX" and
+    (.specVersion | type == "string" and length > 0) and (.version | type == "number" and . >= 1))' \
+    "$tmp" >/dev/null || fail 'Expected one CycloneDX JSON inventory.'
+[ "$(digest)" = "$hash" ] || fail 'Image changed during the scan. Rerun on a stable archive.'
+[ ! -d "$out" ] || fail 'Expected an SBOM file, found a directory.'
+mv -f "$tmp" "$out"
+printf 'Image archive SHA-256 %s\nCycloneDX SBOM %s\n' "$hash" "$out"
