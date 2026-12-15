@@ -102,10 +102,11 @@ forwarded (they come with NetworkPolicy). Flows live in memory, so an agent rest
 with none, and the next packets of existing connections show up as new flows.
 
 When events arrive faster than the agent reads them, the ring buffer fills and the kernel
-drops the excess. The agent adds them to `plexus_flow_events_lost_total` within a second and
-logs `the flow ring buffer was full` at the first loss, then at most every 30 seconds with
-the count since the last warning. A follower that cannot take a line for 10 seconds, such as
-a suspended `plexus observe --follow`, loses its stream so it cannot hold the agent.
+drops the excess. The agent reads that count every second and adds it to
+`plexus_flow_events_lost_total` within 2 seconds. It logs `the flow ring buffer was full` at
+the first loss, then at most every 30 seconds with the count since the last warning. A
+follower that cannot take a line for 10 seconds, such as a suspended
+`plexus observe --follow`, loses its stream so it cannot hold the agent.
 
 The observer needs Linux 6.6 or later and the agent's `BPF` capability. When it is off
 (`flows.enabled=false`) or cannot load, pods are unaffected, `plexus_flow_observer_up` is 0
