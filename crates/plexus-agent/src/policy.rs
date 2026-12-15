@@ -392,8 +392,9 @@ pub struct Service {
 
 impl Service {
     /// A Service from its object and its endpoint slices, with the backends kube-proxy would
-    /// use: the ready ones, or the serving terminating ones when none is ready. `None` for
-    /// Services without an IPv4 cluster IP.
+    /// use: the ready ones, or the serving terminating ones when none is ready. Like
+    /// kube-proxy, it ignores slice ports without a name or a number, or numbered 0. `None`
+    /// for Services without an IPv4 cluster IP.
     #[must_use]
     pub fn from_k8s(service: &core::Service, slices: &[&EndpointSlice]) -> Option<Self> {
         let spec = service.spec.as_ref()?;
@@ -414,14 +415,13 @@ impl Service {
                 let mut serving = Vec::new();
                 for slice in slices.iter().filter(|s| s.address_type == "IPv4") {
                     let Some(number) = slice.ports.iter().flatten().find_map(|p| {
-                        (p.name.as_deref().unwrap_or_default() == name
+                        (p.name.as_deref() == Some(name.as_str())
                             && protocol(p.protocol.as_deref()) == Some(proto))
                         .then_some(p.port)
                         .flatten()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|&n| n != 0)
                     }) else {
-                        continue;
-                    };
-                    let Ok(number) = u16::try_from(number) else {
                         continue;
                     };
                     for endpoint in &slice.endpoints {
@@ -1479,6 +1479,91 @@ mod tests {
         assert!(to([10, 96, 0, 12]), "the pod itself");
         assert!(!to([10, 96, 0, 13]), "no backends");
         assert!(!to([10, 96, 0, 14]), "a port the rule does not allow");
+    }
+
+    #[test]
+    fn endpoint_slice_ports_without_a_number_give_no_backends() {
+        let service: core::Service = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": "ns", "name": "web"},
+            "spec": {"clusterIP": "10.96.0.10", "ports": [{"name": "http", "port": 80}]}
+        }))
+        .unwrap();
+        let unnamed: core::Service = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": "ns", "name": "plain"},
+            "spec": {"clusterIP": "10.96.0.11", "ports": [{"port": 80}]}
+        }))
+        .unwrap();
+        let slice = |port: serde_json::Value, addr: &str| -> EndpointSlice {
+            serde_json::from_value(serde_json::json!({
+                "metadata": {"namespace": "ns", "name": "web-1"},
+                "addressType": "IPv4",
+                "ports": [port],
+                "endpoints": [{"addresses": [addr], "conditions": {"ready": true}}]
+            }))
+            .unwrap()
+        };
+        let no_number = slice(
+            serde_json::json!({"name": "http", "protocol": "TCP"}),
+            "10.244.1.4",
+        );
+        let zero = slice(
+            serde_json::json!({"name": "http", "port": 0, "protocol": "TCP"}),
+            "10.244.1.4",
+        );
+        let no_name = slice(
+            serde_json::json!({"port": 8080, "protocol": "TCP"}),
+            "10.244.1.4",
+        );
+        let usable = slice(
+            serde_json::json!({"name": "http", "port": 8080, "protocol": "TCP"}),
+            "10.244.2.4",
+        );
+        let backends = |service: &core::Service, slices: &[&EndpointSlice]| {
+            Service::from_k8s(service, slices).unwrap().ports[0]
+                .backends
+                .clone()
+        };
+        assert_eq!(backends(&service, &[&no_number, &zero]), Vec::new());
+        assert_eq!(
+            backends(&unnamed, &[&no_name]),
+            Vec::new(),
+            "a missing name is not the empty name"
+        );
+        assert_eq!(
+            backends(&service, &[&no_number, &zero, &usable]),
+            vec![(Ipv4Addr::new(10, 244, 2, 4), 8080)]
+        );
+        // A client whose egress rules allow every pod still cannot use a port without backends.
+        let client = pod("ns", "client", [10, 244, 1, 3], &[("app", "client")]);
+        let web = pod("ns", "web", [10, 244, 1, 4], &[("app", "web")]);
+        let mut p = policy("ns", Selector::labels(&[("app", "client")]));
+        p.egress = Some(vec![Rule {
+            peers: Some(vec![Peer::Pods {
+                namespaces: None,
+                pods: Some(Selector::default()),
+            }]),
+            ports: Vec::new(),
+        }]);
+        let cluster = Cluster {
+            pods: vec![client.clone(), web],
+            policies: vec![p],
+            services: vec![
+                Service::from_k8s(&service, &[&no_number, &zero]).unwrap(),
+                Service::from_k8s(&unnamed, &[&no_name]).unwrap(),
+            ],
+            ..Cluster::default()
+        };
+        let state = compute(
+            &cluster,
+            &[local(3, &client)],
+            &[],
+            &mut Numbering::above(0),
+        );
+        let to =
+            |addr: [u8; 4]| allows(&state, 3, Direction::Egress, Ipv4Addr::from(addr), TCP, 80);
+        assert!(to([10, 244, 1, 4]), "the backend's own address is allowed");
+        assert!(!to([10, 96, 0, 10]), "no backends without a number");
+        assert!(!to([10, 96, 0, 11]), "no backends without a name");
     }
 
     #[test]
