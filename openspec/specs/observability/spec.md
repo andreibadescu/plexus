@@ -3,7 +3,7 @@
 ## Purpose
 
 What plexus tells operators about itself: Prometheus metrics for requests, address pools,
-routes and syncs, and its logs.
+routes, syncs and the flow observer, and its logs.
 
 ## Requirements
 
@@ -22,3 +22,14 @@ pool capacity and usage, routes to other nodes, sync results and its version.
 
 - **WHEN** the agent answers an allocation and a status request
 - **THEN** the request counters for both increase and the allocated-address gauge is 1
+
+### Requirement: Flow observer metrics
+
+Every agent SHALL export whether its flow observer runs, how many interfaces it observes, the
+flow events it reported and the events lost because the ring buffer was full.
+
+#### Scenario: Flow metrics are exposed
+
+- **WHEN** the observer runs on a node with pods
+- **THEN** its `/metrics` shows the observer up, one observed interface per pod interface and
+  a non-zero event count

@@ -44,3 +44,21 @@ routes` SHALL list each node's routes to the other nodes.
 
 - **WHEN** `plexus endpoints web --namespace plexus` is parsed
 - **THEN** pods are filtered to `web` and agents are looked up in `plexus`
+
+### Requirement: Flows
+
+`plexus observe` SHALL show recent flows from every node, newest last, with pod names for
+the addresses plexus assigned, and SHALL exit 1 if a node's flows could not be read.
+`--follow` SHALL print new flows as they arrive until interrupted. Filters SHALL select flows
+by a namespace or pod at either end, a protocol and a port.
+
+#### Scenario: Following shows new flows
+
+- **WHEN** `plexus observe --follow` runs and a pod then connects to another pod
+- **THEN** the new flow is printed while the command runs
+
+#### Scenario: Filters select flows
+
+- **WHEN** flows are filtered by a pod, a protocol and a port
+- **THEN** only flows with that pod at either end, that protocol and that port at either end
+  are shown
