@@ -15,11 +15,12 @@ metadata:
 
 ---
 # Source: plexus/templates/rbac.yaml
-# The agent reads: Nodes for their pod CIDRs and addresses, with policy.enabled what network
-# policies select and allow, and with policy.enabled or services.enabled Services and their
-# endpoint slices. With routing.mode=wireguard it also annotates its node with its public key
-# through nodes/status, which takes metadata but not the node's spec. RBAC cannot limit that
-# to the agent's own node; the admission policy (admission.yaml) does.
+# The agent reads: Nodes for their pod CIDRs, addresses and labels, with policy.enabled what
+# network policies select and allow, and with policy.enabled, services.enabled or
+# bgp.serviceIPs Services and their endpoint slices. With routing.mode=wireguard it also
+# annotates its node with its public key through nodes/status, which takes metadata but not
+# the node's spec. RBAC cannot limit that to the agent's own node; the admission policy
+# (admission.yaml) does.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -268,7 +269,8 @@ spec:
       - apiGroups: [""]
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE", "DELETE"]
-        resources: ["nodes", "nodes/status"]
+        # Every subresource, so a later grant (nodes/proxy, say) cannot bypass the policy.
+        resources: ["nodes", "nodes/*"]
   matchConditions:
     - name: plexus-agent
       expression: request.userInfo.username == 'system:serviceaccount:kube-system:plexus'

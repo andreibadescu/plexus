@@ -33,6 +33,7 @@ mtu_changed=false
 paused_w2=
 router_on=false
 bgp_on=false
+bgp_labels=false
 node_writes=false
 
 k() { kubectl --context kind-plexus "$@"; }
@@ -48,7 +49,10 @@ cleanup() {
     docker rm -f plexus-e2e-echo >/dev/null 2>&1 || true
     [ "$router_on" = false ] || docker rm -f plexus-e2e-router >/dev/null 2>&1 || true
     if [ "$bgp_on" = true ]; then
-        k -n kube-system set env ds/plexus-agent -c agent PLEXUS_BGP_ASN- PLEXUS_BGP_PEERS- >/dev/null 2>&1 || true
+        k -n kube-system set env ds/plexus-agent -c agent PLEXUS_BGP_ASN- PLEXUS_BGP_PEERS- PLEXUS_BGP_SERVICE_IPS- >/dev/null 2>&1 || true
+    fi
+    if [ "$bgp_labels" = true ]; then
+        k label node --all plexus.dev/e2e-bgp- >/dev/null 2>&1 || true
     fi
     docker exec "$w1" ip netns del plexus-e2e-ghost >/dev/null 2>&1 || true
     docker exec "$w1" ip netns del plexus-e2e-unnamed >/dev/null 2>&1 || true
@@ -1362,12 +1366,16 @@ log stdout
 router bgp 64512
  no bgp ebgp-requires-policy
  bgp graceful-restart
+ bgp bestpath as-path multipath-relax
  neighbor nodes peer-group
  neighbor nodes remote-as 64513
  neighbor nodes passive
  neighbor $(node_ip "$cp") peer-group nodes
  neighbor $(node_ip "$w1") peer-group nodes
  neighbor $(node_ip "$w2") peer-group nodes
+ address-family ipv4 unicast
+  maximum-paths 8
+ exit-address-family
 !
 FRR
 docker rm -f "$router" >/dev/null 2>&1 || true
@@ -1460,6 +1468,134 @@ if [ "$probes_failed" != 0 ] || [ "$probes_ok" -lt 40 ]; then
 fi
 pass "Routes stay while the agent restarts" "$w1's agent pod deleted while the router requested web-1 ($web1) every 0.5 s for 40 s: $probes_ok answered, $probes_failed not; the router's session with $w1 came back (up for $up_for s; seen down: $went_down, stale route seen: $saw_stale), and the route is no longer stale"
 
+echo "== BGP: Service addresses, peers per node"
+# Peers chosen by a node label, and Service addresses in 198.51.100.0/24: solo's external IP
+# (cluster policy, its only backend server-b on w2), a load-balancer IP with a local policy
+# and one outside the block. Nothing assigns load-balancer IPs in kind: the test writes them
+# into the Services' status, as a load-balancer IP allocator would.
+selector=plexus.dev/e2e-bgp
+lb_ip=198.51.100.81
+out_ip=203.0.113.81
+bgp_labels=true
+k label node "$cp" "$w1" "$w2" "$selector=on" --overwrite >/dev/null
+k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Service
+metadata: {name: lb-local, namespace: $ns}
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector: {app: server-b}
+  ports: [{port: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: lb-outside, namespace: $ns}
+spec:
+  type: LoadBalancer
+  selector: {app: server-b}
+  ports: [{port: 8080}]
+YAML
+lb_status() { k -n "$ns" patch service "$1" --subresource status --type merge -p "{\"status\":{\"loadBalancer\":{\"ingress\":$2}}}" >/dev/null; }
+lb_status lb-local "[{\"ip\":\"$lb_ip\"}]"
+lb_status lb-outside "[{\"ip\":\"$out_ip\"}]"
+k -n kube-system set env ds/plexus-agent -c agent "PLEXUS_BGP_PEERS=64512@$router_ip;$selector=on" PLEXUS_BGP_SERVICE_IPS=198.51.100.0/24 >/dev/null
+k -n kube-system rollout status ds/plexus-agent --timeout=240s >/dev/null
+k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
+# hops CIDR: the router's next hops for CIDR, sorted.
+hops() { bgp_route "$1" | grep -o 'via [0-9.]*' | awk '{ print $2 }' | sort | paste -sd, -; }
+all_ips=$(for n in "$cp" "$w1" "$w2"; do node_ip "$n"; echo; done | sort | paste -sd, -)
+w2_only=$(node_ip "$w2")
+service_routes() { all_routes && [ "$(hops "$ext_ip/32")" = "$all_ips" ] && [ "$(hops "$lb_ip/32")" = "$w2_only" ]; }
+retry 90 service_routes || fail "Routers reach external IPs through every node" "established: $(established); $ext_ip via $(hops "$ext_ip/32"), $lb_ip via $(hops "$lb_ip/32"); routes: $(docker exec "$router" ip -4 route show proto bgp | tr '\n' ';')"
+got=$(from_router "http://$ext_ip:8080/hostname")
+[ "$got" = server-b ] || fail "Routers reach external IPs through every node" "the router -> $ext_ip:8080: $got"
+pass "Routers reach external IPs through every node" "PLEXUS_BGP_SERVICE_IPS=198.51.100.0/24: the router's route to solo's external IP $ext_ip/32 has the next hops $all_ips (all three nodes, server-b only on $w2) and $ext_ip:8080 answered $got"
+
+got=$(from_router "http://$lb_ip:8080/clientip")
+[ "${got%:*}" = "$router_ip" ] || fail "Load-balancer IPs with a local policy are announced by their backends' nodes" "the router -> $lb_ip:8080/clientip: $got"
+per_node=$("$cli" bgp -o json | python3 -c '
+import json, sys
+for r in sorted(json.load(sys.stdin), key=lambda r: r["node"]):
+    print(r["node"] + "=" + "+".join(a for a in r["announced"] if a.startswith("198.51.100.")))' | paste -sd' ' -)
+case "$per_node" in
+    "$cp=$ext_ip/32 $w1=$ext_ip/32 $w2=$ext_ip/32+$lb_ip/32") ;;
+    *) fail "Load-balancer IPs with a local policy are announced by their backends' nodes" "plexus bgp, Service addresses per node: $per_node" ;;
+esac
+pass "Load-balancer IPs with a local policy are announced by their backends' nodes" "lb-local (externalTrafficPolicy Local, server-b on $w2) with $lb_ip in its status: the router's route goes only via $w2_only, $lb_ip:8080 answered and server-b saw ${got%:*}, the router's own address; plexus bgp: $per_node"
+
+outside_cli=$("$cli" bgp -o json | grep -c "$out_ip" || true)
+outside_route=$(docker exec "$router" ip -4 route show "$out_ip/32")
+if [ "$outside_cli" != 0 ] || [ -n "$outside_route" ]; then
+    fail "Addresses outside the blocks are not announced" "lb-outside $out_ip: in plexus bgp $outside_cli times; router route: $outside_route"
+fi
+pass "Addresses outside the blocks are not announced" "lb-outside with $out_ip in its status, outside 198.51.100.0/24: no session announces it and the router has no route to it, while it routes $ext_ip and $lb_ip"
+
+# The Service routes stay while w2's agent restarts.
+w2_agent=$(agent_pod "$w2")
+docker exec "$router" sh -c "ok=0; failed=0; end=\$((\$(date +%s) + 40)); while [ \$(date +%s) -lt \$end ]; do if wget -qO- -T 2 http://$lb_ip:8080/hostname >/dev/null 2>&1; then ok=\$((ok + 1)); else failed=\$((failed + 1)); fi; sleep 0.5; done; echo \$ok \$failed" > "$dir/probe-lb.txt" &
+probing=$!
+sleep 3
+k -n kube-system delete pod "$w2_agent" --wait=false >/dev/null
+lb_stale=false
+deleted_at=$(date +%s)
+w2_replaced() { [ "$(agent_pod "$w2")" != "$w2_agent" ] && k -n kube-system wait --for=condition=Ready "pod/$(agent_pod "$w2")" --timeout=5s >/dev/null 2>&1; }
+watch_lb_restart() {
+    vtysh "show bgp ipv4 unicast $lb_ip/32 json" 2>/dev/null | grep -q '"stale":true' && lb_stale=true
+    up_for=$(peer_up "$w2_ip")
+    w2_replaced && [ "$(established)" = 3 ] && [ "$up_for" -ge 0 ] && [ "$up_for" -le $(($(date +%s) - deleted_at)) ]
+}
+retry 60 watch_lb_restart || fail "Service routes stay while the agent restarts" "w2's agent replaced: $(w2_replaced && echo yes || echo no); established: $(established); the session with $w2 up for $(peer_up "$w2_ip") s"
+wait "$probing"
+read -r lb_ok lb_failed < "$dir/probe-lb.txt"
+lb_fresh() { [ "$(hops "$lb_ip/32")" = "$w2_only" ] && ! vtysh "show bgp ipv4 unicast $lb_ip/32 json" | grep -q '"stale":true'; }
+retry 30 lb_fresh || fail "Service routes stay while the agent restarts" "$lb_ip via $(hops "$lb_ip/32") at the router, stale: $(vtysh "show bgp ipv4 unicast $lb_ip/32 json" | grep -c '"stale":true')"
+if [ "$lb_failed" != 0 ] || [ "$lb_ok" -lt 40 ]; then
+    fail "Service routes stay while the agent restarts" "the router's requests to $lb_ip during the restart: $lb_ok answered, $lb_failed not"
+fi
+pass "Service routes stay while the agent restarts" "$w2's agent pod deleted while the router requested $lb_ip every 0.5 s for 40 s: $lb_ok answered, $lb_failed not; the session with $w2 came back (up for $up_for s; stale route seen: $lb_stale), and $lb_ip is again routed via $w2_only, not stale"
+
+lb_status lb-local '[]'
+withdrawn_at=$(date +%s)
+lb_gone() { [ -z "$(docker exec "$router" ip -4 route show "$lb_ip/32")" ]; }
+retry 30 lb_gone || fail "A Service address is withdrawn when it is no longer served" "the router still routes $lb_ip via $(hops "$lb_ip/32")"
+took=$(($(date +%s) - withdrawn_at))
+listed_lb=$("$cli" bgp -o json | grep -c "$lb_ip" || true)
+[ "$listed_lb" = 0 ] || fail "A Service address is withdrawn when it is no longer served" "plexus bgp still lists $lb_ip"
+[ "$(established)" = 3 ] || fail "A Service address is withdrawn when it is no longer served" "$(established) sessions established after the withdrawal"
+pass "A Service address is withdrawn when it is no longer served" "lb-local's status emptied: the router's route to $lb_ip went within $took s, its 3 sessions stayed established, and plexus bgp no longer lists $lb_ip"
+
+# The control plane loses the label: its session ends with a cease and its route goes at once.
+cp_ip=$(node_ip "$cp")
+cp_cidr=$(node_cidr "$cp")
+cp_session_up() { docker exec "$cp" curl -sf http://localhost:9965/metrics | grep -c '^plexus_bgp_session_up' || true; }
+k label node "$cp" "$selector-" >/dev/null
+unlabelled_at=$(date +%s)
+workers_ips=$(printf '%s\n%s\n' "$(node_ip "$w1")" "$(node_ip "$w2")" | sort | paste -sd, -)
+cp_left() { [ "$(established)" = 2 ] && [ -z "$(bgp_route "$cp_cidr")" ] && [ "$(hops "$ext_ip/32")" = "$workers_ips" ]; }
+retry 30 cp_left || fail "Peers are chosen per node" "established: $(established); $cp_cidr: $(bgp_route "$cp_cidr"); $ext_ip via $(hops "$ext_ip/32")"
+left_after=$(($(date +%s) - unlabelled_at))
+# The router's record of why the session ended: a NOTIFICATION it received, 6/3 (cease, peer
+# de-configured) where it records the code.
+cp_reset=$(vtysh "show bgp neighbors $cp_ip json" | python3 -c '
+import json, sys
+n = next(iter(json.load(sys.stdin).values()))
+reset, code = n.get("lastResetDueTo", ""), n.get("lastErrorCodeSubcode")
+ok = "Notification received" in reset and code in (None, "0603")
+print(("ok " if ok else "bad ") + " / ".join(x for x in (reset, n.get("lastNotificationReason"), code) if x))')
+case "$cp_reset" in "ok "*) cp_reset=${cp_reset#ok } ;; *) fail "Peers are chosen per node" "the router's last reset for $cp: $cp_reset" ;; esac
+rows_without=$("$cli" bgp -o json | python3 -c 'import json, sys; print(",".join(sorted(r["node"] for r in json.load(sys.stdin))))')
+[ "$rows_without" = "$w1,$w2" ] || fail "Peers are chosen per node" "plexus bgp rows without the label on $cp: $rows_without"
+series_without=$(cp_session_up)
+[ "$series_without" = 0 ] || fail "Metrics of peers no longer chosen are removed" "$cp /metrics still has $series_without plexus_bgp_session_up series"
+k label node "$cp" "$selector=on" >/dev/null
+cp_back() { all_routes && [ "$(hops "$ext_ip/32")" = "$all_ips" ]; }
+retry 60 cp_back || fail "Peers are chosen per node" "after the label came back: established $(established); $cp_cidr: $(bgp_route "$cp_cidr")"
+series_back=$(metric "$cp" "plexus_bgp_session_up{peer=\"$router_ip:179\"}")
+[ "$series_back" = 1 ] || fail "Metrics of peers no longer chosen are removed" "$cp: plexus_bgp_session_up for the router is '$series_back' with the label back"
+pass "Peers are chosen per node" "the only peer entry selects $selector=on: with all 3 nodes labelled the router had 3 sessions; $cp unlabelled: within $left_after s the router had 2 sessions, last reset for $cp '$cp_reset', no route to $cp_cidr (not kept stale) and $ext_ip via $w1 and $w2 only, plexus bgp listed $rows_without; labelled again: 3 sessions and $cp_cidr routed via $cp_ip"
+pass "Metrics of peers no longer chosen are removed" "$cp /metrics: $series_without plexus_bgp_session_up series while unlabelled, the router's series at $series_back once labelled again"
+
 # A session the router refuses: the agents speak as an AS it does not expect.
 k -n kube-system set env ds/plexus-agent -c agent PLEXUS_BGP_ASN=64999 >/dev/null
 k -n kube-system rollout status ds/plexus-agent --timeout=240s >/dev/null
@@ -1489,10 +1625,12 @@ pass "A refused session is reported and the node stays Ready" "PLEXUS_BGP_ASN=64
 [ "$up_before" = 1 ] || fail "BGP metrics are exposed" "$w1: $session_up $up_before with the session established"
 pass "BGP metrics are exposed" "$w1 /metrics: $session_up $up_before while established, $up_refused while the router refuses the session"
 
-k -n kube-system set env ds/plexus-agent -c agent PLEXUS_BGP_ASN- PLEXUS_BGP_PEERS- >/dev/null
+k -n kube-system set env ds/plexus-agent -c agent PLEXUS_BGP_ASN- PLEXUS_BGP_PEERS- PLEXUS_BGP_SERVICE_IPS- >/dev/null
 k -n kube-system rollout status ds/plexus-agent --timeout=240s >/dev/null
 k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
 bgp_on=false
+k label node --all "$selector-" >/dev/null
+bgp_labels=false
 no_bgp=$("$cli" bgp) || fail "The CLI lists BGP sessions" "plexus bgp exited 1 without BGP: $no_bgp"
 [ "$no_bgp" = "No agent speaks BGP." ] || fail "The CLI lists BGP sessions" "plexus bgp without BGP: $no_bgp"
 pass "The CLI lists BGP sessions" "plexus bgp: 3 rows with $router_ip:179, AS 64512, established, announcing $announced, exit 0; with the sessions refused it showed their state and last error and exited 1; without BGP: '$no_bgp', exit 0"

@@ -8,11 +8,11 @@
 A Kubernetes CNI written in Rust.
 Overview: [stack.andreibadescu.com/cni](https://stack.andreibadescu.com/cni).
 
-plexus gives every pod an address, connects pods across nodes, can announce them to your
-routers over BGP, and enforces NetworkPolicy, balances Services and shows the flows pods make
-through eBPF programs. It is small enough to read in a weekend: about 15,500 lines of Rust
-with its tests and 1,100 lines of eBPF C, and every design choice written down with its
-trade-offs.
+plexus gives every pod an address, connects pods across nodes, can announce pods and
+Services to your routers over BGP, and enforces NetworkPolicy, balances Services and shows
+the flows pods make through eBPF programs. It is small enough to read in a weekend: about
+17,000 lines of Rust with its tests and 1,100 lines of eBPF C, and every design choice
+written down with its trade-offs.
 
 ```sh
 kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/download/plexus.yaml
@@ -24,8 +24,10 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
   node's pod CIDR via that node, through a Geneve overlay when the network between the
   nodes doesn't carry pod addresses, or encrypted in WireGuard. Pods see each other's real
   addresses. Traffic leaving the cluster is masqueraded.
-- **Pod addresses on your network.** With BGP on, each node announces its pod CIDR to your
-  routers, so machines outside the cluster reach pods by their addresses. The agent only
+- **Pod and Service addresses on your network.** With BGP on, each node announces its pod
+  CIDR to your routers, so machines outside the cluster reach pods by their addresses, and
+  the Service external and load-balancer IPs it serves, from every node or only those with a
+  local backend. Node labels choose each node's routers, such as its rack's. The agent only
   announces and listens on no port, and graceful restart keeps the routes while it restarts.
 - **Safe by construction.** One agent per node owns its addresses and saves them atomically.
   It refuses to start on state it can't trust. Failed operations roll back. Nodes report
@@ -49,10 +51,10 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
 - **Supply chain.** Multi-architecture images (amd64, arm64) from static binaries, scanned
   with Trivy, signed with cosign, with SBOMs. Dependencies are pinned and at least 7 days old.
 - **Tested for real.** Every push runs the end-to-end test on a three-node cluster without
-  kube-proxy: 93 checks, from "pods on different nodes connect" to "policy holds while the
+  kube-proxy: 105 checks, from "pods on different nodes connect" to "policy holds while the
   agent is away" and pods across a network that drops their addresses, over Geneve and
-  WireGuard, with nothing readable on the wire, and pods reached from an FRR router that
-  learned their routes over BGP.
+  WireGuard, with nothing readable on the wire, and pods and Services reached from an FRR
+  router that learned their routes over BGP.
 
 ## How it works
 
@@ -67,7 +69,7 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
 | Part | Role |
 | --- | --- |
 | `plexus-cni` | The plugin the container runtime runs for each pod: creates the veth pair, the pod's /32 address, its link-local gateway and the node's route to it. Stateless. |
-| `plexus-agent` | A DaemonSet: owns each node's pod addresses, answers the plugin over a unix socket, routes between nodes, announces its pod CIDR over BGP, masquerades, enforces network policies, observes flows and balances Services with eBPF, exports metrics, installs the plugin. |
+| `plexus-agent` | A DaemonSet: owns each node's pod addresses, answers the plugin over a unix socket, routes between nodes, announces its pod CIDR and Service addresses over BGP, masquerades, enforces network policies, observes flows and balances Services with eBPF, exports metrics, installs the plugin. |
 | `plexus-api` | The small JSON protocol between them. |
 | `plexus` | The CLI: reads every agent through the Kubernetes API. |
 
@@ -125,8 +127,8 @@ plexus-worker         ready  0.2.0    10.244.1.0/24  2/253      2       ok, 12s 
 | WireGuard encryption | done |
 | BGP: each node announces its pod CIDR | done |
 | Agents limited to their own node's key annotation (admission policy) | done |
-| BGP: Service load-balancer and external IPs, peers chosen per node | next |
-| IPv6 and dual stack | planned |
+| BGP: Service load-balancer and external IPs, peers chosen per node | done |
+| IPv6 and dual stack | next |
 | Services: session affinity and health-check node ports | planned |
 | WireGuard key rotation on a schedule | planned |
 

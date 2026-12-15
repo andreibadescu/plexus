@@ -22,5 +22,6 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "plexus.bgpPeers" -}}
 {{- range $i, $p := .Values.bgp.peers -}}
 {{- if $i }},{{ end }}{{ int64 $p.asn }}@{{ $p.address }}{{ with $p.port }}:{{ int . }}{{ end }}
+{{- range $key, $value := $p.nodeSelector }};{{ $key }}={{ $value }}{{ end }}
 {{- end -}}
 {{- end -}}

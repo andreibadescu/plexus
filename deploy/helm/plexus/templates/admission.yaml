@@ -17,7 +17,8 @@ spec:
       - apiGroups: [""]
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE", "DELETE"]
-        resources: ["nodes", "nodes/status"]
+        # Every subresource, so a later grant (nodes/proxy, say) cannot bypass the policy.
+        resources: ["nodes", "nodes/*"]
   matchConditions:
     - name: plexus-agent
       expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:plexus'

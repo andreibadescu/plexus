@@ -82,6 +82,10 @@ spec:
               value: {{ int64 .Values.bgp.asn | quote }}
             - name: PLEXUS_BGP_PEERS
               value: {{ include "plexus.bgpPeers" . | quote }}
+            {{- with .Values.bgp.serviceIPs }}
+            - name: PLEXUS_BGP_SERVICE_IPS
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- end }}
             - name: PLEXUS_RESYNC_SECONDS
               value: {{ .Values.resyncSeconds | quote }}

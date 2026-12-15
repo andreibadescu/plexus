@@ -16,9 +16,9 @@ outside the blocks.
   inside and outside the blocks, with cluster and local policies, backends on this node, on
   another node, only terminating or none, `ipMode: Proxy`, `loadBalancerSourceRanges`, a
   NodePort on the node's address, and two Services claiming one address
-- **THEN** the node announces the addresses inside the blocks that have a backend on its
-  terms, including the one with only a serving terminating backend, and none of the others,
-  and the node's own addresses never
+- **THEN** each node announces the addresses inside the blocks that have a backend on its
+  terms, including the one with only a serving terminating backend, and none of the others;
+  NodePorts add no address
 
 #### Scenario: Routers reach external IPs through every node
 

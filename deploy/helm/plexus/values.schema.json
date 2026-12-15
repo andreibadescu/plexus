@@ -40,8 +40,27 @@
                 "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"
               },
               "asn": { "$ref": "#/$defs/asn" },
-              "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "nodeSelector": {
+                "type": "object",
+                "propertyNames": {
+                  "maxLength": 317,
+                  "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$"
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$"
+                }
+              }
             }
+          }
+        },
+        "serviceIPs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$"
           }
         }
       },

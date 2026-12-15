@@ -11,9 +11,10 @@ the same variables with their defaults. Only `clusterCIDR` must match your clust
 | `routing.mode` | `PLEXUS_ROUTING` | `native` | How pod traffic reaches other nodes: `native` routes each node's pod CIDR via its `InternalIP` (nodes on one L2 network, or routers that know the pod CIDRs); `geneve` carries it in Geneve between the nodes' `InternalIP`s, for networks that do not carry pod addresses ([architecture](architecture.md#the-geneve-overlay)); `wireguard` carries it encrypted in WireGuard between the nodes' `InternalIP`s, on any network ([architecture](architecture.md#wireguard-encryption)). Geneve and WireGuard need the kernel's `geneve` or `wireguard` module and the port open between nodes; an agent that cannot create its device exits, so its node stays `NotReady`. With `wireguard` the chart lets the agent patch `nodes/status`, to publish its public key as the annotation `plexus.andreibadescu.com/wireguard-public-key`. |
 | `routing.genevePort` | `PLEXUS_GENEVE_PORT` | `6081` | The Geneve overlay's UDP port, 1 to 65535. Only the cluster's nodes may send to it, over IPv4. |
 | `routing.wireguardPort` | `PLEXUS_WIREGUARD_PORT` | `51871` | The UDP port WireGuard listens on, 1 to 65535, the same on every node. Not WireGuard's customary 51820, so a tunnel of your own on the node does not collide. |
-| `bgp.enabled` | | `false` | Announce each node's pod CIDR to routers over BGP, so machines outside the cluster reach pods by their addresses ([architecture](architecture.md#bgp)). The agent connects to every peer from its node, listens on no port and installs nothing the peers send. The node's readiness never depends on BGP. |
+| `bgp.enabled` | | `false` | Announce each node's pod CIDR, and with `bgp.serviceIPs` the Service addresses it serves, to routers over BGP, so machines outside the cluster reach pods and Services by their addresses ([architecture](architecture.md#bgp)). The agent connects to its peers from its node, listens on no port and installs nothing the peers send. The node's readiness never depends on BGP. |
 | `bgp.asn` | `PLEXUS_BGP_ASN` | `64512` | The AS every node speaks as, 1 to 4294967295 except 23456. A peer in the same AS is iBGP, one in another AS eBGP. Passed only with `bgp.enabled`. |
-| `bgp.peers` | `PLEXUS_BGP_PEERS` | `[]` | The routers every node peers with: `address` (IPv4), `asn` and optionally `port` (179). The agent reads them as `ASN@ADDRESS[:PORT]`, comma-separated, and speaks BGP when the variable lists any. At least one with `bgp.enabled`. |
+| `bgp.peers` | `PLEXUS_BGP_PEERS` | `[]` | The routers nodes peer with: `address` (IPv4), `asn`, optionally `port` (179) and optionally `nodeSelector`, a map of labels and values a node must all carry to peer with the router; without one every node does. A node follows its labels: adding or removing them starts or ends its sessions, and an ended session sends a cease so the router withdraws the node's routes at once. The agent reads them as `ASN@ADDRESS[:PORT][;KEY=VALUE...]`, comma-separated, and speaks BGP when the variable lists any. At least one with `bgp.enabled`; an address only once. |
+| `bgp.serviceIPs` | `PLEXUS_BGP_SERVICE_IPS` | `[]` | Blocks (IPv4 CIDRs) of Service external IPs and load-balancer IPs the nodes announce as /32 routes: every node while the Service has a backend, or with `externalTrafficPolicy: Local` only the nodes with a backend of their own ([architecture](architecture.md#service-addresses)). Empty announces none, since anyone who may create a Service may set its external IPs. Must not overlap `clusterCIDR`. The agent then watches Services and endpoint slices, also with `services.enabled=false`. Passed only with `bgp.enabled`. |
 | `resyncSeconds` | `PLEXUS_RESYNC_SECONDS` | `30` | How often routes and masquerade rules are re-applied without changes, to repair drift. At least 5. |
 | `admissionPolicy.enabled` | | `true` | Install the ValidatingAdmissionPolicy `plexus-agent-nodes` and its binding, which let each agent change only its own node, and on it only its WireGuard key annotation, never its addresses ([security](architecture.md#security)). RBAC alone lets every agent patch every node's status. Needs Kubernetes 1.30 or newer with node names in pod-bound tokens (on by default, GA in 1.32); turn it off only where tokens carry none, as the agents could not publish their keys. |
 | `flows.enabled` | `PLEXUS_FLOWS` | `true` | Observe the pods' flows with eBPF for `plexus observe`. Needs Linux 6.6 or later; with `policy.enabled=false`, an agent that cannot load it reports the observer unavailable and pods are unaffected. |
@@ -61,6 +62,14 @@ helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \
   --set bgp.enabled=true --set bgp.asn=64513 \
   --set bgp.peers[0].address=192.0.2.1 --set bgp.peers[0].asn=64512 \
   --set bgp.peers[1].address=192.0.2.2 --set bgp.peers[1].asn=64512
+
+# The same, and the Service addresses in 198.51.100.0/24, each node to its rack's router.
+helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \
+  --set bgp.enabled=true --set bgp.asn=64513 --set 'bgp.serviceIPs={198.51.100.0/24}' \
+  --set bgp.peers[0].address=192.0.2.1 --set bgp.peers[0].asn=64512 \
+  --set bgp.peers[0].nodeSelector.rack=a \
+  --set bgp.peers[1].address=192.0.2.65 --set bgp.peers[1].asn=64512 \
+  --set bgp.peers[1].nodeSelector.rack=b
 
 # Scraped by kube-prometheus-stack:
 helm upgrade plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system --reuse-values \

@@ -336,11 +336,44 @@ pub(crate) fn bgp(nodes: &[NodeAgent], now: u64) -> Vec<BgpRow> {
     rows
 }
 
-/// The BGP table, or a line saying no agent speaks BGP.
+/// Whether any agent speaks BGP.
 #[must_use]
-pub(crate) fn bgp_table(rows: &[BgpRow]) -> String {
+pub(crate) fn speaks_bgp(nodes: &[NodeAgent]) -> bool {
+    nodes
+        .iter()
+        .any(|n| n.inventory().is_some_and(|i| i.bgp.is_some()))
+}
+
+/// How many prefixes a row of the BGP table shows; JSON shows all of them.
+const SHOWN_PREFIXES: usize = 3;
+
+/// The prefixes of a row as the table shows them: the first few and how many more.
+fn shown_prefixes(announced: &[String]) -> String {
+    if announced.is_empty() {
+        return "-".into();
+    }
+    let shown = announced
+        .iter()
+        .take(SHOWN_PREFIXES)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(",");
+    match announced.len().saturating_sub(SHOWN_PREFIXES) {
+        0 => shown,
+        more => format!("{shown} +{more} more"),
+    }
+}
+
+/// The BGP table, or a line saying that no agent speaks BGP or, when `speaking`, that no node
+/// has a peer chosen.
+#[must_use]
+pub(crate) fn bgp_table(rows: &[BgpRow], speaking: bool) -> String {
     if rows.is_empty() {
-        return "No agent speaks BGP.\n".into();
+        return if speaking {
+            "No BGP peer is chosen for any node.\n".into()
+        } else {
+            "No agent speaks BGP.\n".into()
+        };
     }
     let dash = || "-".to_string();
     table(
@@ -362,11 +395,7 @@ pub(crate) fn bgp_table(rows: &[BgpRow]) -> String {
                     r.asn.to_string(),
                     r.state.clone(),
                     age(r.seconds),
-                    if r.announced.is_empty() {
-                        dash()
-                    } else {
-                        r.announced.join(",")
-                    },
+                    shown_prefixes(&r.announced),
                     r.last_error.clone().unwrap_or_else(dash),
                 ]
             })
@@ -531,7 +560,8 @@ pub(crate) mod tests {
         let mut nodes = cluster();
         // No agent speaks BGP, or predates it.
         assert_eq!(bgp(&nodes, 100), Vec::new());
-        assert_eq!(bgp_table(&[]), "No agent speaks BGP.\n");
+        assert!(!speaks_bgp(&nodes));
+        assert_eq!(bgp_table(&[], false), "No agent speaks BGP.\n");
         let session = |state, announced: &[&str], error: Option<&str>| plexus_api::BgpSession {
             peer: "172.18.0.9:179".parse().unwrap(),
             asn: 64512,
@@ -554,7 +584,7 @@ pub(crate) mod tests {
         assert!(rows.iter().all(BgpRow::established));
         assert_eq!(rows[0].announced, ["10.244.1.0/24"]);
         assert_eq!(rows[0].seconds, 60);
-        let text = bgp_table(&rows);
+        let text = bgp_table(&rows, true);
         assert!(
             text.starts_with(
                 "NODE  PEER            ASN    STATE        FOR  ANNOUNCED      LAST ERROR\n"
@@ -576,10 +606,63 @@ pub(crate) mod tests {
         }
         let rows = bgp(&nodes, 100);
         assert!(!rows[1].established());
-        let text = bgp_table(&rows);
+        let text = bgp_table(&rows, true);
         assert!(
             text.contains("connect      1m   -              received NOTIFICATION 2/2"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn long_announcements_are_shortened_in_the_table() {
+        let mut nodes = cluster();
+        let announced = [
+            "10.244.1.0/24",
+            "198.51.100.80/32",
+            "198.51.100.81/32",
+            "198.51.100.82/32",
+            "198.51.100.83/32",
+            "198.51.100.84/32",
+        ]
+        .iter()
+        .map(|a| a.parse().unwrap())
+        .collect::<Vec<_>>();
+        if let Agent::Ready(inventory) = &mut nodes[0].agent {
+            inventory.bgp = Some(plexus_api::Bgp {
+                asn: 64513,
+                router_id: "172.18.0.2".parse().unwrap(),
+                sessions: vec![plexus_api::BgpSession {
+                    peer: "172.18.0.9:179".parse().unwrap(),
+                    asn: 64512,
+                    state: plexus_api::BgpState::Established,
+                    since: 40,
+                    announced,
+                    last_error: None,
+                }],
+            });
+        }
+        let rows = bgp(&nodes, 100);
+        assert_eq!(rows[0].announced.len(), 6, "JSON lists every prefix");
+        let json = serde_json::to_value(&rows).unwrap();
+        assert_eq!(json[0]["announced"].as_array().unwrap().len(), 6);
+        let text = bgp_table(&rows, speaks_bgp(&nodes));
+        assert!(
+            text.contains(
+                "established  1m   10.244.1.0/24,198.51.100.80/32,198.51.100.81/32 +3 more  -\n"
+            ),
+            "{text}"
+        );
+        // Agents speak BGP, but no node has a peer chosen.
+        if let Agent::Ready(inventory) = &mut nodes[0].agent
+            && let Some(b) = &mut inventory.bgp
+        {
+            b.sessions.clear();
+        }
+        let rows = bgp(&nodes, 100);
+        assert!(rows.is_empty() && speaks_bgp(&nodes));
+        assert_eq!(
+            bgp_table(&rows, speaks_bgp(&nodes)),
+            "No BGP peer is chosen for any node.\n"
         );
     }
 }

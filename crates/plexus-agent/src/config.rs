@@ -1,6 +1,7 @@
 //! Agent settings, read from the environment the `DaemonSet` sets. Every setting has a
 //! default except the cluster CIDR; docs/configuration.md lists them.
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -63,22 +64,37 @@ pub const GENEVE_PORT: u16 = 6081;
 /// on the node does not collide with the CNI's.
 pub const WIREGUARD_PORT: u16 = 51871;
 
-/// A BGP peer: where to connect and the AS it must speak as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A BGP peer: where to connect, the AS it must speak as and the nodes that peer with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BgpPeer {
     /// Its address and TCP port (179 unless set).
     pub addr: SocketAddrV4,
     /// Its AS number.
     pub asn: u32,
+    /// The labels a node needs, with these values, to peer with it; empty: every node.
+    pub node_selector: BTreeMap<String, String>,
 }
 
-/// BGP settings: the node announces its pod CIDR to these peers.
+impl BgpPeer {
+    /// Whether a node with `labels` peers with this router: it has every label of the
+    /// selector with the same value.
+    #[must_use]
+    pub fn selects(&self, labels: &BTreeMap<String, String>) -> bool {
+        self.node_selector
+            .iter()
+            .all(|(key, value)| labels.get(key) == Some(value))
+    }
+}
+
+/// BGP settings: the node announces its pod CIDR and Service addresses to these peers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bgp {
     /// The AS every node speaks as.
     pub asn: u32,
-    /// The routers every node peers with.
+    /// The routers nodes peer with, each for the nodes its selector chooses.
     pub peers: Vec<BgpPeer>,
+    /// The blocks whose Service external and load-balancer IPs nodes announce; empty: none.
+    pub service_ips: Vec<Ipv4Net>,
 }
 
 /// The BGP port.
@@ -95,13 +111,71 @@ fn asn(text: &str) -> Option<u32> {
         .filter(|a| *a != 0 && *a != AS_TRANS)
 }
 
-/// Parses `ASN@ADDRESS[:PORT]`, comma-separated.
+/// Whether `text` is the name part of a label key, or a non-empty label value: at most 63
+/// letters, digits, `-`, `_` and `.`, starting and ending with a letter or digit.
+fn label_name(text: &str) -> bool {
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    text.len() <= 63
+        && edge(text.chars().next())
+        && edge(text.chars().last())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Whether `text` is a label key: a name, optionally after a DNS subdomain prefix and `/`.
+fn label_key(text: &str) -> bool {
+    match text.split_once('/') {
+        None => label_name(text),
+        Some((prefix, name)) => {
+            label_name(name)
+                && prefix.len() <= 253
+                && prefix.split('.').all(|part| {
+                    label_name(part)
+                        && part
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                })
+        }
+    }
+}
+
+/// Parses a peer's node selector: `KEY=VALUE` terms, each after a `;`.
+fn node_selector<'a>(
+    item: &str,
+    terms: impl Iterator<Item = &'a str>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut selector = BTreeMap::new();
+    for term in terms.map(str::trim) {
+        let (key, value) = term
+            .split_once('=')
+            .ok_or_else(|| format!("{item:?}: {term:?} is not KEY=VALUE"))?;
+        if !label_key(key) {
+            return Err(format!("{item:?}: {key:?} is not a label key"));
+        }
+        if !value.is_empty() && !label_name(value) {
+            return Err(format!("{item:?}: {value:?} is not a label value"));
+        }
+        if selector
+            .insert(key.to_string(), value.to_string())
+            .is_some()
+        {
+            return Err(format!("{item:?}: the label {key} is listed twice"));
+        }
+    }
+    Ok(selector)
+}
+
+/// Parses `ASN@ADDRESS[:PORT][;KEY=VALUE...]`, comma-separated.
 fn bgp_peers(text: &str) -> Result<Vec<BgpPeer>, String> {
     let mut peers: Vec<BgpPeer> = Vec::new();
     for item in text.split(',').map(str::trim).filter(|i| !i.is_empty()) {
-        let (number, address) = item
+        let mut parts = item.split(';');
+        let peer = parts.next().unwrap_or_default().trim();
+        let node_selector = node_selector(item, parts)?;
+        let (number, address) = peer
             .split_once('@')
-            .ok_or_else(|| format!("{item:?} is not ASN@ADDRESS[:PORT]"))?;
+            .ok_or_else(|| format!("{item:?} is not ASN@ADDRESS[:PORT][;KEY=VALUE...]"))?;
         let asn = asn(number).ok_or_else(|| {
             format!("{item:?}: the AS must be a number from 1 to 4294967295 other than 23456")
         })?;
@@ -122,23 +196,66 @@ fn bgp_peers(text: &str) -> Result<Vec<BgpPeer>, String> {
         if peers.iter().any(|p| p.addr == addr) {
             return Err(format!("{addr} is listed twice"));
         }
-        peers.push(BgpPeer { addr, asn });
+        peers.push(BgpPeer {
+            addr,
+            asn,
+            node_selector,
+        });
     }
     Ok(peers)
 }
 
+/// Parses the Service address blocks: IPv4 CIDRs, comma-separated, without host bits and
+/// outside the cluster CIDR, whose addresses are pods'.
+fn service_ips(text: &str, cluster: Ipv4Net) -> Result<Vec<Ipv4Net>, String> {
+    let mut blocks: Vec<Ipv4Net> = Vec::new();
+    for item in text.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        let block: Ipv4Net = item
+            .parse()
+            .map_err(|_| format!("{item:?} is not an IPv4 CIDR"))?;
+        if block.trunc() != block {
+            return Err(format!("{item:?} has host bits set"));
+        }
+        if block.contains(&cluster.network()) || cluster.contains(&block.network()) {
+            return Err(format!(
+                "{block} overlaps the cluster CIDR {cluster}, whose addresses are pods'"
+            ));
+        }
+        if !blocks.contains(&block) {
+            blocks.push(block);
+        }
+    }
+    Ok(blocks)
+}
+
 /// The BGP settings: on when `PLEXUS_BGP_PEERS` lists peers, which need `PLEXUS_BGP_ASN`.
-fn bgp(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Bgp>> {
-    let Some(text) = get("PLEXUS_BGP_PEERS") else {
+fn bgp(get: &impl Fn(&str) -> Option<String>, cluster: Ipv4Net) -> anyhow::Result<Option<Bgp>> {
+    let blocks = get("PLEXUS_BGP_SERVICE_IPS")
+        .map(|text| {
+            service_ips(&text, cluster).map_err(|e| anyhow::anyhow!("PLEXUS_BGP_SERVICE_IPS: {e}"))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let peers = get("PLEXUS_BGP_PEERS")
+        .map(|text| bgp_peers(&text).map_err(|e| anyhow::anyhow!("PLEXUS_BGP_PEERS: {e}")))
+        .transpose()?
+        .unwrap_or_default();
+    if peers.is_empty() {
+        if !blocks.is_empty() {
+            bail!("PLEXUS_BGP_SERVICE_IPS needs PLEXUS_BGP_PEERS: there is no one to announce to");
+        }
         return Ok(None);
-    };
-    let peers = bgp_peers(&text).map_err(|e| anyhow::anyhow!("PLEXUS_BGP_PEERS: {e}"))?;
+    }
     let local = get("PLEXUS_BGP_ASN")
         .context("PLEXUS_BGP_ASN is not set; BGP peers need the AS the nodes speak as")?;
     let asn = asn(&local).with_context(|| {
         format!("PLEXUS_BGP_ASN {local:?} must be a number from 1 to 4294967295 other than 23456")
     })?;
-    Ok((!peers.is_empty()).then_some(Bgp { asn, peers }))
+    Ok(Some(Bgp {
+        asn,
+        peers,
+        service_ips: blocks,
+    }))
 }
 
 /// Agent settings.
@@ -186,8 +303,9 @@ pub struct Config {
     pub service_proxy: ServiceProxy,
     /// The root of the node's cgroup v2 hierarchy, as mounted (`PLEXUS_CGROUP_DIR`).
     pub cgroup_dir: PathBuf,
-    /// BGP, on when `PLEXUS_BGP_PEERS` lists peers (`ASN@ADDRESS[:PORT]`, comma-separated),
-    /// spoken as AS `PLEXUS_BGP_ASN`.
+    /// BGP, on when `PLEXUS_BGP_PEERS` lists peers (`ASN@ADDRESS[:PORT][;KEY=VALUE...]`,
+    /// comma-separated), spoken as AS `PLEXUS_BGP_ASN`, announcing the Service addresses
+    /// inside `PLEXUS_BGP_SERVICE_IPS` (CIDRs, comma-separated).
     pub bgp: Option<Bgp>,
 }
 
@@ -314,7 +432,7 @@ impl Config {
             policy,
             service_proxy,
             cgroup_dir: path("PLEXUS_CGROUP_DIR", "/host/sys/fs/cgroup"),
-            bgp: bgp(&get)?,
+            bgp: bgp(&get, cluster_cidr)?,
         })
     }
 }
@@ -454,22 +572,33 @@ mod tests {
             ),
         ]))
         .unwrap();
+        let peer = |addr: &str, asn, selector: &[(&str, &str)]| BgpPeer {
+            addr: addr.parse().unwrap(),
+            asn,
+            node_selector: selector
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        };
         assert_eq!(
             c.bgp,
             Some(Bgp {
                 asn: 64513,
                 peers: vec![
-                    BgpPeer {
-                        addr: "192.0.2.1:179".parse().unwrap(),
-                        asn: 64512
-                    },
-                    BgpPeer {
-                        addr: "192.0.2.2:1179".parse().unwrap(),
-                        asn: 4_200_000_000
-                    },
+                    peer("192.0.2.1:179", 64512, &[]),
+                    peer("192.0.2.2:1179", 4_200_000_000, &[]),
                 ],
+                service_ips: Vec::new(),
             })
         );
+        let bgp = c.bgp.unwrap();
+        let labels = BTreeMap::from([("rack".to_string(), "a".to_string())]);
+        assert!(
+            bgp.peers
+                .iter()
+                .all(|p| p.selects(&BTreeMap::new()) && p.selects(&labels))
+        );
+
         for (asn, peers) in [
             ("", "64512@192.0.2.1"),
             ("0", "64512@192.0.2.1"),
@@ -482,6 +611,16 @@ mod tests {
             ("64513", "64512@192.0.2.1:0"),
             ("64513", "64512@0.0.0.0"),
             ("64513", "64512@192.0.2.1,64500@192.0.2.1:179"),
+            ("64513", "64512@192.0.2.1,64500@192.0.2.1;rack=b"),
+            ("64513", "64512@192.0.2.1;rack"),
+            ("64513", "64512@192.0.2.1;=a"),
+            ("64513", "64512@192.0.2.1;-rack=a"),
+            ("64513", "64512@192.0.2.1;Example.com/rack=a"),
+            ("64513", "64512@192.0.2.1;example.com/=a"),
+            ("64513", "64512@192.0.2.1;rack=a b"),
+            ("64513", "64512@192.0.2.1;rack=a=b"),
+            ("64513", "64512@192.0.2.1;rack=a;rack=b"),
+            ("64513", "64512@192.0.2.1;rack=a-"),
         ] {
             let err = Config::from_lookup(lookup(&[
                 ("PLEXUS_BGP_ASN", asn),
@@ -495,5 +634,108 @@ mod tests {
             };
             assert!(err.to_string().contains(which), "{asn} {peers}: {err}");
         }
+    }
+
+    #[test]
+    fn bgp_peers_have_node_selectors() {
+        let peer = |addr: &str, asn, selector: &[(&str, &str)]| BgpPeer {
+            addr: addr.parse().unwrap(),
+            asn,
+            node_selector: selector
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        };
+        // Node selectors: labels with prefixes, an empty value, spaces around terms.
+        let c = Config::from_lookup(lookup(&[
+            ("PLEXUS_BGP_ASN", "64513"),
+            (
+                "PLEXUS_BGP_PEERS",
+                "64512@192.0.2.1;topology.kubernetes.io/zone=z1; rack=a,64512@192.0.2.2:1179;edge=",
+            ),
+        ]))
+        .unwrap();
+        let peers = c.bgp.unwrap().peers;
+        assert_eq!(
+            peers,
+            vec![
+                peer(
+                    "192.0.2.1:179",
+                    64512,
+                    &[("rack", "a"), ("topology.kubernetes.io/zone", "z1")]
+                ),
+                peer("192.0.2.2:1179", 64512, &[("edge", "")]),
+            ]
+        );
+        let node = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert!(!peers[0].selects(&node(&[("rack", "a")])));
+        assert!(!peers[0].selects(&node(&[
+            ("rack", "b"),
+            ("topology.kubernetes.io/zone", "z1")
+        ])));
+        assert!(peers[0].selects(&node(&[
+            ("rack", "a"),
+            ("topology.kubernetes.io/zone", "z1"),
+            ("other", "x")
+        ])));
+        assert!(peers[1].selects(&node(&[("edge", "")])));
+        assert!(!peers[1].selects(&node(&[("edge", "yes")])));
+        assert!(!peers[1].selects(&node(&[])));
+    }
+
+    #[test]
+    fn service_address_blocks_are_checked() {
+        let peers = ("PLEXUS_BGP_PEERS", "64512@192.0.2.1");
+        let asn = ("PLEXUS_BGP_ASN", "64513");
+        let c = Config::from_lookup(lookup(&[asn, peers])).unwrap();
+        assert_eq!(c.bgp.unwrap().service_ips, Vec::<Ipv4Net>::new());
+        let c = Config::from_lookup(lookup(&[
+            asn,
+            peers,
+            (
+                "PLEXUS_BGP_SERVICE_IPS",
+                "198.51.100.0/24, 203.0.113.0/28,198.51.100.0/24",
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(
+            c.bgp.unwrap().service_ips,
+            vec![
+                "198.51.100.0/24".parse::<Ipv4Net>().unwrap(),
+                "203.0.113.0/28".parse().unwrap()
+            ]
+        );
+        for blocks in [
+            "198.51.100.0",
+            "198.51.100.1/24",
+            "10.244.0.0/16",
+            "10.244.7.0/24",
+            "10.0.0.0/8",
+            "0.0.0.0/0",
+            "fd00::/64",
+        ] {
+            let err =
+                Config::from_lookup(lookup(&[asn, peers, ("PLEXUS_BGP_SERVICE_IPS", blocks)]))
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("PLEXUS_BGP_SERVICE_IPS"),
+                "{blocks}: {err}"
+            );
+        }
+        let err = Config::from_lookup(lookup(&[
+            asn,
+            ("PLEXUS_BGP_SERVICE_IPS", "198.51.100.0/24"),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("PLEXUS_BGP_SERVICE_IPS needs PLEXUS_BGP_PEERS"),
+            "{err}"
+        );
     }
 }

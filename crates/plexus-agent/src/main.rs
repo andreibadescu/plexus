@@ -1,5 +1,6 @@
 //! Entry point of the plexus agent.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::DirBuilder;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -17,11 +18,11 @@ use kube::runtime::{WatchStreamExt, reflector, watcher};
 use kube::{Api, Client};
 use plexus_agent::balancer::{self, Balancer};
 use plexus_agent::cluster::Caches;
-use plexus_agent::config::{Bgp, Config, LogFormat, Routing};
+use plexus_agent::config::{Config, LogFormat, Routing};
 use plexus_agent::datapath::{self, Datapath, Options};
 use plexus_agent::flows::FlowLog;
 use plexus_agent::masq::Rules;
-use plexus_agent::metrics::{self, Metrics, PeerLabels};
+use plexus_agent::metrics::{self, Metrics};
 use plexus_agent::overlay::{self, Tunnel};
 use plexus_agent::routes::Path as RoutePath;
 use plexus_agent::server::{self, About, RouteState, Shared};
@@ -149,7 +150,8 @@ async fn agent() -> ExitCode {
     }
 }
 
-async fn run(config: Config) -> anyhow::Result<()> {
+/// Logs the settings the agent starts with.
+fn log_start(config: &Config) {
     info!(
         version = env!("CARGO_PKG_VERSION"),
         node = %config.node_name,
@@ -163,6 +165,10 @@ async fn run(config: Config) -> anyhow::Result<()> {
         bgp = config.bgp.is_some(),
         "starting"
     );
+}
+
+async fn run(config: Config) -> anyhow::Result<()> {
+    log_start(&config);
     let metrics = serve_metrics(&config);
 
     let client = Client::try_default()
@@ -183,14 +189,15 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .map_or(config.mtu, |o| Some(config.mtu.unwrap_or(o.mtu)));
 
     let (attach, attach_requests) = mpsc::channel(64);
-    let shared = new_shared(&config, &metrics, pod_cidr, pod_mtu, attach, internal_ip)?;
+    let (speaking, peers, announcer) = start_bgp(&config, internal_ip, pod_cidr, &metrics);
+    let shared = new_shared(&config, &metrics, pod_cidr, pod_mtu, attach, speaking)?;
     server::observe_pool(&shared, &*shared.pool.lock().await);
     let loaded = load_datapath(&config, &shared)?;
     let balancer = load_balancer(&config)?;
-    // With policy or Services on, the caches fill while the agent starts; the datapath and
-    // the balancer wait for them.
-    let caches =
-        (config.policy || config.services()).then(|| Caches::start(&client, config.policy));
+    // With policy, Services or BGP Service addresses on, the caches fill while the agent
+    // starts; the datapath, the balancer and the announcements wait for them.
+    let caches = (config.policy || config.services() || announcer.is_some())
+        .then(|| Caches::start(&client, config.policy));
 
     // The overlay starts with the nodes the API lists now, so traffic between nodes keeps
     // flowing while this agent replaces an earlier one's table.
@@ -224,6 +231,14 @@ async fn run(config: Config) -> anyhow::Result<()> {
             config.resync,
         ))
     });
+    let announcer = announcer.zip(caches.clone()).map(|(announcer, caches)| {
+        tokio::spawn(announce(
+            announcer,
+            Arc::clone(&shared),
+            caches,
+            config.resync,
+        ))
+    });
     let datapath = loaded.map(|(datapath, events)| {
         tokio::spawn(controller::run(
             Arc::clone(&shared),
@@ -246,51 +261,121 @@ async fn run(config: Config) -> anyhow::Result<()> {
                 client,
                 skipped: Vec::new(),
             }),
+            peers,
         },
         &shared,
     ));
     let following = with_balancer(balancing, following);
     let stopped = supervise(datapath, config.policy, &shared, following).await;
+    if let Some(task) = announcer {
+        task.abort();
+    }
     server.abort();
     let _ = std::fs::remove_file(&config.socket);
     info!("stopped");
     stopped
 }
 
-/// Starts a BGP session with every peer, announcing the node's pod CIDR with its
-/// `InternalIP` as router ID. Sessions run on their own; the node's readiness never waits for
-/// them.
-fn start_bgp(
-    bgp: &Bgp,
-    router_id: Ipv4Addr,
+/// Where the node's prefixes are published, with what goes into them.
+struct Announcer {
+    prefixes: tokio::sync::watch::Sender<Option<BTreeSet<Ipv4Net>>>,
     pod_cidr: Ipv4Net,
-    metrics: &Metrics,
-) -> server::Speaking {
-    let speaker = bgp::Speaker::new(bgp.asn, router_id, vec![pod_cidr]);
-    let sessions = bgp::start(&speaker, &bgp.peers, |peer| {
-        metrics
-            .bgp_session_up
-            .get_or_create(&PeerLabels {
-                peer: peer.addr.to_string(),
-            })
-            .clone()
-    });
-    info!(asn = bgp.asn, %router_id, peers = bgp.peers.len(), %pod_cidr, "BGP speaker started");
-    server::Speaking {
-        asn: bgp.asn,
-        router_id,
-        sessions,
-    }
+    blocks: Vec<Ipv4Net>,
+    node: String,
 }
 
-/// Loads the saved addresses, starts BGP if it is on, and builds the state the tasks share.
+/// How long the sessions wait for the Service addresses before announcing the pod CIDR alone.
+const SERVICES_WAIT: Duration = Duration::from_secs(30);
+
+/// With BGP on, sets up the speaker with the node's `InternalIP` as router ID: what the
+/// inventory shows, the peers, and with Service addresses to announce where their
+/// announcements are published. Sessions start once the node's labels choose their peers (in
+/// `follow_nodes`) and, with Service addresses, once those are known. They run on their own;
+/// the node's readiness never waits for them.
+fn start_bgp(
+    config: &Config,
+    internal_ip: Option<Ipv4Addr>,
+    pod_cidr: Ipv4Net,
+    metrics: &Metrics,
+) -> (
+    Option<server::Speaking>,
+    Option<bgp::Peers>,
+    Option<Announcer>,
+) {
+    // BGP needs the InternalIP as router ID, which the agent waited for.
+    let Some((bgp, router_id)) = config.bgp.as_ref().zip(internal_ip) else {
+        return (None, None, None);
+    };
+    let speaker = bgp::Speaker::new(bgp.asn, router_id);
+    let first = bgp
+        .service_ips
+        .is_empty()
+        .then(|| BTreeSet::from([pod_cidr]));
+    let (sender, prefixes) = tokio::sync::watch::channel(first);
+    let peers = bgp::Peers::new(
+        speaker,
+        bgp.peers.clone(),
+        prefixes,
+        metrics.bgp_session_up.clone(),
+    );
+    info!(
+        asn = bgp.asn,
+        %router_id,
+        peers = bgp.peers.len(),
+        %pod_cidr,
+        service_ips = ?bgp.service_ips,
+        "BGP speaker started"
+    );
+    let speaking = server::Speaking {
+        asn: bgp.asn,
+        router_id,
+        sessions: peers.sessions(),
+    };
+    let announcer = (!bgp.service_ips.is_empty()).then(|| Announcer {
+        prefixes: sender,
+        pod_cidr,
+        blocks: bgp.service_ips.clone(),
+        node: config.node_name.clone(),
+    });
+    (Some(speaking), Some(peers), announcer)
+}
+
+/// Publishes the node's prefixes: its pod CIDR and the Service addresses it serves inside
+/// the blocks. They count as known once the caches are complete and, with Services on, the
+/// balancer has written its maps, so no route arrives before the node can serve it.
+async fn announce(announcer: Announcer, shared: Arc<Shared>, caches: Caches, resync: Duration) {
+    let changed = Arc::clone(&caches.announcements_changed);
+    let Announcer {
+        prefixes,
+        pod_cidr,
+        blocks,
+        node,
+    } = announcer;
+    bgp::announce(
+        prefixes,
+        pod_cidr,
+        SERVICES_WAIT,
+        resync,
+        changed,
+        move || {
+            (caches.synced()
+                && shared
+                    .services_ready
+                    .load(std::sync::atomic::Ordering::Acquire))
+            .then(|| plexus_agent::services::announced(&caches.balanced_services(), &node, &blocks))
+        },
+    )
+    .await;
+}
+
+/// Loads the saved addresses and builds the state the tasks share.
 fn new_shared(
     config: &Config,
     metrics: &Arc<Metrics>,
     pod_cidr: Ipv4Net,
     pod_mtu: Option<u32>,
     attach: mpsc::Sender<controller::AttachRequest>,
-    internal_ip: Option<Ipv4Addr>,
+    bgp: Option<server::Speaking>,
 ) -> anyhow::Result<Arc<Shared>> {
     DirBuilder::new()
         .recursive(true)
@@ -303,9 +388,6 @@ fn new_shared(
         warn!(ip = %lease.ip, container = %lease.attachment.container_id, "dropped an invalid saved lease");
     }
     info!(leases = pool.leases().len(), "IPAM state loaded");
-    // BGP needs the InternalIP as router ID, which the agent waited for.
-    let bgp = (config.bgp.as_ref().zip(internal_ip))
-        .map(|(bgp, router_id)| start_bgp(bgp, router_id, pod_cidr, metrics));
     Ok(Arc::new(Shared {
         pool: Mutex::new(pool),
         state_file,
@@ -642,6 +724,8 @@ struct Following {
     handle: rtnetlink::Handle,
     /// With WireGuard.
     wireguard: Option<Encryption>,
+    /// With BGP: the sessions, chosen by the node's labels.
+    peers: Option<bgp::Peers>,
 }
 
 /// Keeps routes, the overlay device and the overlay's peers in line with the cluster's nodes
@@ -661,6 +745,7 @@ async fn follow_nodes(
         overlay,
         handle,
         mut wireguard,
+        mut peers,
     } = following;
     let api = nodes.clone();
     let (reader, writer) = reflector::store::<Node>();
@@ -697,6 +782,9 @@ async fn follow_nodes(
         let own = nodes
             .iter()
             .find(|n| n.metadata.name.as_deref() == Some(config.node_name.as_str()));
+        if let (Some(peers), Some(node)) = (peers.as_mut(), own) {
+            peers.choose(node.metadata.labels.as_ref().unwrap_or(&BTreeMap::new()));
+        }
         if let Some(o) = &overlay {
             let ip = own.and_then(|n| routes::internal_ip(n));
             if let Some(why) = overlay::drift(o.local, o.underlay, ip, None) {
@@ -772,7 +860,7 @@ async fn keep_key(api: &Api<Node>, name: &str, own: Option<&Node>, public: &wire
 /// Records a route sync for the inventory and the metrics, and logs it.
 fn record_routes(
     shared: &Shared,
-    desired: &std::collections::BTreeMap<Ipv4Net, Ipv4Addr>,
+    desired: &BTreeMap<Ipv4Net, Ipv4Addr>,
     result: anyhow::Result<(usize, usize)>,
 ) {
     let metrics = &shared.metrics;
@@ -846,7 +934,7 @@ struct Peering<'a> {
 async fn apply_routes(
     handle: &rtnetlink::Handle,
     pod_cidr: Ipv4Net,
-    desired: &std::collections::BTreeMap<Ipv4Net, Ipv4Addr>,
+    desired: &BTreeMap<Ipv4Net, Ipv4Addr>,
     overlay: Option<&Overlay>,
     wireguard: Option<&mut Encryption>,
     peering: Peering<'_>,

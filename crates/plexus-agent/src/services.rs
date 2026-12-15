@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
 
+use ipnet::Ipv4Net;
 use k8s_openapi::api::core::v1 as core;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 
@@ -256,6 +257,25 @@ pub fn compute(
         }
     }
     out
+}
+
+/// The Service addresses node `node` announces over BGP: the external and load-balancer IPs
+/// inside `blocks` that the node serves to traffic from outside with at least one backend, as
+/// [`compute`] chooses them. With `externalTrafficPolicy: Cluster` any backend counts, with
+/// `Local` only one on the node, so routers never send a node traffic it would drop.
+#[must_use]
+pub fn announced(services: &[Service], node: &str, blocks: &[Ipv4Net]) -> BTreeSet<Ipv4Addr> {
+    // Without node addresses, the frontends for traffic from outside are the Services'
+    // external and load-balancer IPs.
+    compute(services, node, &[])
+        .into_iter()
+        .filter(|(frontend, backends)| {
+            frontend.scope == Scope::External
+                && !backends.is_empty()
+                && blocks.iter().any(|b| b.contains(&frontend.addr))
+        })
+        .map(|(frontend, _)| frontend.addr)
+        .collect()
 }
 
 /// What the balancer's maps hold.
@@ -713,6 +733,123 @@ mod tests {
         ] {
             assert_eq!(Service::from_k8s(&k8s_service(ignored), &[]), None);
         }
+    }
+
+    /// Two Services with load-balancer IPs, one with `ipMode: Proxy`, and their backend on
+    /// n2: one plain, one with `loadBalancerSourceRanges`.
+    fn load_balancers() -> (Service, Service) {
+        let lb = k8s_service(serde_json::json!({
+            "metadata": {"namespace": "ns", "name": "lb"},
+            "spec": {"type": "LoadBalancer", "clusterIP": "10.96.0.31",
+                "ports": [{"name": "http", "port": 80, "nodePort": 30081}]},
+            "status": {"loadBalancer": {"ingress": [
+                {"ip": "198.51.100.15", "ipMode": "Proxy"},
+                {"ip": "198.51.100.16", "ipMode": "VIP"}
+            ]}}
+        }));
+        let slice: EndpointSlice = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": "ns", "name": "lb-1"},
+            "addressType": "IPv4",
+            "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}],
+            "endpoints": [{"addresses": ["10.244.2.9"], "nodeName": "n2", "conditions": {"ready": true}}]
+        }))
+        .unwrap();
+        let mut limited = lb.clone();
+        limited.metadata.name = Some("limited".into());
+        if let Some(spec) = limited.spec.as_mut() {
+            spec.load_balancer_source_ranges = Some(vec!["203.0.113.0/24".into()]);
+        }
+        if let Some(ingress) = limited
+            .status
+            .as_mut()
+            .and_then(|s| s.load_balancer.as_mut())
+            .and_then(|lb| lb.ingress.as_mut())
+        {
+            ingress[1].ip = Some("198.51.100.17".into());
+        }
+        (
+            Service::from_k8s(&lb, &[&slice]).unwrap(),
+            Service::from_k8s(&limited, &[&slice]).unwrap(),
+        )
+    }
+
+    #[test]
+    fn service_addresses_announced_over_bgp() {
+        let blocks: Vec<Ipv4Net> = vec!["198.51.100.0/24".parse().unwrap()];
+        let with = |name: &str, ips: &[&str], local: bool, endpoints: Vec<Endpoint>| {
+            let mut s = service(name, "10.96.0.30", endpoints);
+            s.external_ips = ips.iter().map(|ip| addr(ip)).collect();
+            s.external_local = local;
+            s
+        };
+        let mut cluster = with(
+            "cluster",
+            &["198.51.100.10", "203.0.113.10"],
+            false,
+            vec![endpoint("10.244.2.5", "n2", true, false)],
+        );
+        cluster.ports[0].node_port = Some(30080);
+        let (lb, limited) = load_balancers();
+        let services = vec![
+            cluster,
+            with(
+                "local-here",
+                &["198.51.100.11"],
+                true,
+                vec![endpoint("10.244.1.5", "n1", true, false)],
+            ),
+            with(
+                "local-away",
+                &["198.51.100.12"],
+                true,
+                vec![endpoint("10.244.2.6", "n2", true, false)],
+            ),
+            with(
+                "ending",
+                &["198.51.100.13"],
+                true,
+                vec![endpoint("10.244.1.7", "n1", false, true)],
+            ),
+            with(
+                "none",
+                &["198.51.100.14"],
+                false,
+                vec![endpoint("10.244.2.8", "n2", false, false)],
+            ),
+            lb,
+            limited,
+            // Two Services claim one address: the first by name wins, and it has no backend.
+            with("aa-first", &["198.51.100.18"], false, Vec::new()),
+            with(
+                "zz-second",
+                &["198.51.100.18"],
+                false,
+                vec![endpoint("10.244.2.9", "n2", true, false)],
+            ),
+        ];
+        let on = |node: &str| -> Vec<String> {
+            announced(&services, node, &blocks)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            on("n1"),
+            [
+                "198.51.100.10",
+                "198.51.100.11",
+                "198.51.100.13",
+                "198.51.100.16"
+            ]
+        );
+        assert_eq!(
+            on("n2"),
+            ["198.51.100.10", "198.51.100.12", "198.51.100.16"]
+        );
+        assert!(
+            announced(&services, "n1", &[]).is_empty(),
+            "no blocks: nothing"
+        );
     }
 
     /// Applies changes to a model of the maps, checking after each that every frontend

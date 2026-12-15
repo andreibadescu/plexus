@@ -15,7 +15,7 @@
   addresses. Linux nodes with nftables and IPv4 forwarding enabled.
 - IPv4 only for now.
 - **Routers that speak BGP**, only to [route pod addresses](#routing-pod-addresses-with-bgp)
-  outside the cluster (`bgp.enabled`).
+  and Service addresses outside the cluster (`bgp.enabled`).
 - **Linux 6.6 or newer and the BPF file system at `/sys/fs/bpf`** for network policy and the
   flow observer. systemd mounts it on common distributions; kind nodes need the host's (see
   below). Without them, an agent with `policy.enabled` (the default) exits and its node stays
@@ -173,6 +173,40 @@ helm install plexus oci://ghcr.io/andreibadescu/charts/plexus --namespace kube-s
 - With the routers carrying pod addresses, `masquerade=false` lets pods reach the outside
   with their own addresses.
 - `plexus bgp` shows every session. A session that is down never makes a node `NotReady`.
+
+### Service addresses and per-rack routers
+
+To have the routers carry Service external IPs and load-balancer IPs too, name the blocks
+they come from; to have each rack's nodes peer only with that rack's routers, give the peers
+a node selector:
+
+```sh
+helm upgrade plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system --reuse-values \
+  --set 'bgp.serviceIPs={198.51.100.0/24}' \
+  --set bgp.peers[0].nodeSelector.rack=a
+kubectl label node node-1 node-2 rack=a
+```
+
+- Each node announces a Service address as a /32 while it serves it with a backend: every
+  node with `externalTrafficPolicy: Cluster`, only the nodes with a backend of their own with
+  `Local`. Let the routers spread traffic over the nodes with multipath, and accept from the
+  nodes only /32s inside the same blocks. For FRR, in the neighbours' address family:
+
+  ```text
+  router bgp 64512
+   address-family ipv4 unicast
+    maximum-paths 16
+    neighbor nodes prefix-list from-nodes in
+   exit-address-family
+  !
+  ip prefix-list from-nodes permit 10.244.0.0/16 ge 24 le 24
+  ip prefix-list from-nodes permit 198.51.100.0/24 ge 32
+  ```
+
+- plexus announces load-balancer IPs but does not assign them: something else writes them
+  into the Services' `status.loadBalancer`, a load-balancer IP allocator or an operator.
+- A node that loses the labels a peer selects ends that session with a cease, and the router
+  withdraws the node's routes at once.
 
 ## Try it on kind
 

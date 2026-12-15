@@ -165,7 +165,11 @@ async fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Bgp => {
             let rows = view::bgp(&nodes, now);
-            let code = emit(cli.output, &rows, view::bgp_table(&rows));
+            let code = emit(
+                cli.output,
+                &rows,
+                view::bgp_table(&rows, view::speaks_bgp(&nodes)),
+            );
             if rows.iter().all(view::BgpRow::established) {
                 code
             } else {

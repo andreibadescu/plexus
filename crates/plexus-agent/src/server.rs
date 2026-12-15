@@ -111,7 +111,7 @@ pub struct Speaking {
     /// Its router ID.
     pub router_id: std::net::Ipv4Addr,
     /// The sessions, as their tasks report them.
-    pub sessions: Arc<std::sync::Mutex<Vec<plexus_api::BgpSession>>>,
+    pub sessions: crate::bgp::Sessions,
 }
 
 /// Facts about the agent that don't change while it runs.
@@ -380,7 +380,10 @@ async fn answer(shared: &Shared, request: Request) -> Response {
                 bgp: shared.about.bgp.as_ref().map(|b| plexus_api::Bgp {
                     asn: b.asn,
                     router_id: b.router_id,
-                    sessions: b.sessions.lock().map_or_default(|s| s.clone()),
+                    sessions: b
+                        .sessions
+                        .lock()
+                        .map_or_default(|s| s.values().cloned().collect()),
                 }),
             }))
         }

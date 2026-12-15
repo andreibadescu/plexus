@@ -31,19 +31,31 @@ routing:
 bgp:
   # Announce each node's pod CIDR to routers over BGP, so the network routes pod addresses
   # to the node that holds them and machines outside the cluster reach pods directly. Each
-  # agent connects to every peer from its node (it listens on no port) and installs nothing
+  # agent connects to its peers from its node (it listens on no port) and installs nothing
   # the peers send. Routers must accept the nodes as neighbours, for example with a
   # dynamic-neighbour range covering the node addresses.
   enabled: false
   # The AS every node speaks as. The same as a peer's AS: iBGP; another: eBGP.
   asn: 64512
-  # The routers every node peers with: an IPv4 address, its AS and optionally a port (179).
+  # The routers nodes peer with: an IPv4 address, its AS, optionally a port (179) and a
+  # nodeSelector, the labels a node needs, with these values, to peer with it. Without a
+  # selector every node peers with the router. Nodes follow their labels: changing them
+  # starts or ends the sessions.
   peers: []
   # - address: 192.0.2.1
   #   asn: 64500
   # - address: 192.0.2.2
   #   asn: 64500
   #   port: 1179
+  #   nodeSelector:
+  #     topology.kubernetes.io/zone: rack-a
+  # Blocks (IPv4 CIDRs) of Service external IPs and load-balancer IPs to announce as /32
+  # routes, from every node that serves them with a backend (with externalTrafficPolicy
+  # Local, only nodes with a backend of their own). Empty: no Service address is announced,
+  # since anyone who may create a Service may set its external IPs. Must not overlap
+  # clusterCIDR.
+  serviceIPs: []
+  # - 198.51.100.0/24
 
 # How often, in seconds, routes and masquerade rules are re-applied even without changes,
 # to repair anything changed behind the agent's back. At least 5.

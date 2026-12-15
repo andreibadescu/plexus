@@ -7,9 +7,9 @@ plexus has three parts:
   no state.
 - **`plexus-agent`**, a DaemonSet with one agent per node. It owns the node's pod addresses,
   answers the plugin over a unix socket, routes to the other nodes, can announce its pod
-  CIDR to routers over BGP, masquerades traffic leaving the cluster, installs the plugin and
-  its CNI configuration on the node, and enforces network policies, observes the pods' flows
-  and balances Services with eBPF.
+  CIDR and Service addresses to routers over BGP, masquerades traffic leaving the cluster,
+  installs the plugin and its CNI configuration on the node, and enforces network policies,
+  observes the pods' flows and balances Services with eBPF.
 - **`plexus-api`**, the JSON protocol between the two: one request and one answer per
   connection on `/var/run/plexus/plexus.sock`.
 
@@ -153,8 +153,9 @@ meanwhile; pods keep their MTU until they are recreated.
 
 ## BGP
 
-With `bgp.enabled`, each agent announces its node's pod CIDR to the routers in `bgp.peers`,
-so the network routes pod addresses to the node that holds them:
+With `bgp.enabled`, each agent announces its node's pod CIDR to the routers `bgp.peers`
+chooses for it, so the network routes pod addresses to the node that holds them, and with
+`bgp.serviceIPs` the Service addresses the node serves:
 
 ```text
  node 172.18.0.3 (AS 64513)                 router 172.18.0.9 (AS 64512)
@@ -171,10 +172,13 @@ so the network routes pod addresses to the node that holds them:
   outside the cluster that route through the peers reach pods by their addresses, and pods
   see the clients' real addresses. With masquerade off, pods' own connections leave with
   their addresses too.
-- **One prefix per node.** Each agent announces its node's pod CIDR, with the local address
-  of the connection (normally the `InternalIP`) as next hop, and the `InternalIP` as router
-  ID. For eBGP the AS path holds the node's AS; for iBGP it is empty, with local preference
-  100. 4-octet AS numbers work, and a peer without them gets `AS_TRANS` and an `AS4_PATH`.
+- **The node's prefixes.** Each agent announces its node's pod CIDR and the Service
+  addresses it serves (below), with the local address of the connection (normally the
+  `InternalIP`) as next hop, and the `InternalIP` as router ID. For eBGP the AS path holds
+  the node's AS; for iBGP it is empty, with local preference 100. 4-octet AS numbers work,
+  and a peer without them gets `AS_TRANS` and an `AS4_PATH`. When the prefixes change, the
+  session withdraws those that left and announces those that joined, without a reset, in
+  messages of at most 4,096 bytes.
 - **A speaker of its own** in `crates/plexus-agent/src/bgp.rs`: OPEN with capabilities for
   IPv4 unicast, 4-octet AS numbers and graceful restart; UPDATE and End-of-RIB; KEEPALIVE
   every third of the negotiated hold time (90 s offered); NOTIFICATION for every error it
@@ -196,9 +200,54 @@ so the network routes pod addresses to the node that holds them:
   the prefixes it announced and its last error are logged, shown by `plexus bgp` and counted
   in `plexus_bgp_session_up`.
 
-Limits: every node peers with every listed peer (no per-node peers yet); no TCP MD5 or
-TCP-AO; IPv4 only; routes from peers are not learned, so nodes on different networks still
-need Geneve or WireGuard between them; Service addresses are not announced.
+### Service addresses
+
+With `bgp.serviceIPs`, a node also announces, as /32 routes, the Service external IPs and
+load-balancer IPs inside those blocks that it serves to traffic from outside with a backend,
+exactly as the Service balancer computes them:
+
+```text
+ solo: externalIPs 198.51.100.80, cluster policy,    router:
+       one backend on node B                          198.51.100.80/32 via A, B, C (multipath)
+ lb:   status.loadBalancer 198.51.100.81, Local,     198.51.100.81/32 via B
+       one backend on node B
+```
+
+- **Cluster policy:** every node announces the address while the Service has a backend
+  anywhere, and routers with multipath spread clients over the nodes, which forward to a
+  backend. **Local policy:** only the nodes with a backend of their own announce it, so no
+  traffic reaches a node that would drop it, and the backend sees the client's address.
+- **Withdrawn when it stops being served:** the Service or the address goes, the last
+  backend goes, or a local backend moves to another node. Announcements are recomputed after
+  200 ms without Service or endpoint slice changes, and at every resync.
+- **What plexus serves, also with kube-proxy:** not load-balancer IPs with `ipMode: Proxy`,
+  nor those of Services with `loadBalancerSourceRanges`. With `services.enabled` the first
+  announcement waits until the balancer has written its maps. plexus does not assign
+  load-balancer IPs: it announces those a load-balancer IP allocator, or an operator, wrote
+  into `status.loadBalancer`.
+- **Kept while the agent restarts:** with Service addresses to announce, the sessions connect
+  only once the node knows them, so its End-of-RIB does not make a graceful-restart helper
+  drop them. If the Services are not listed within 30 s, the agent announces its pod CIDR
+  alone, warns, and adds the addresses when they come.
+- **Off by default:** anyone allowed to create a Service may set its external IPs, so only
+  addresses inside the blocks the operator names are announced, and blocks overlapping the
+  cluster CIDR are refused.
+
+### Peers per node
+
+A peer with a `nodeSelector` peers only with the nodes that carry all of its labels with
+those values, for example each rack's nodes with that rack's routers; one without a selector
+peers with every node. The agent follows its Node's labels through the node watch it already
+runs: a session starts when the node gains the labels, and ends when it loses them. A
+session ended that way sends NOTIFICATION 6/3 (cease, peer de-configured), so the router
+withdraws the node's routes at once, unlike an agent restart, which keeps them. Its row
+leaves `plexus bgp` and its `plexus_bgp_session_up` series goes. Until the agent has seen its
+Node in the watch, about a second after it starts, it has no peers.
+
+Limits: no TCP MD5 or TCP-AO; IPv4 only; routes from peers are not learned, so nodes on
+different networks still need Geneve or WireGuard between them; every chosen peer learns all
+of the node's prefixes (no route policy, communities or MED); selectors match labels
+exactly (no `In` or `NotIn`).
 
 ## Addresses
 
@@ -431,8 +480,14 @@ outside (see above).
   wider mode restricts it and warns that the key may have been read.
 - BGP sessions are plain TCP, without TCP MD5 or TCP-AO. Routers should accept sessions only
   from the node addresses, and from each node only one prefix inside the cluster CIDR of the
-  node's pod CIDR size. The agent installs nothing it learns, so a peer, or someone posing
-  as one, cannot change how a node routes.
+  node's pod CIDR size, and /32s inside `bgp.serviceIPs`. The agent installs nothing it
+  learns, so a peer, or someone posing as one, cannot change how a node routes.
+- Service addresses reach the routers only inside `bgp.serviceIPs`: anyone who may create a
+  Service may set its external IPs, and announcing any of them would let that person draw
+  traffic for addresses that are not theirs across the network. Peers chosen per node
+  depend on who may label nodes; a kubelet cannot set labels under
+  `node-restriction.kubernetes.io/` (the NodeRestriction admission plugin), so selectors on
+  those cannot be met by a compromised node.
 - The socket is mode 0600 in a 0700 directory. The plugin, run by the container runtime as
   root, is the only client.
 - Images are built from static musl binaries on Alpine, scanned with Trivy, signed with
@@ -445,7 +500,7 @@ outside (see above).
 | Pod wiring | routed veth, static gateway neighbour | routed veth, eBPF |
 | Between nodes | native routing or Geneve (kernel tunnel routes) | native routing or VXLAN/Geneve (eBPF) |
 | Encryption | WireGuard between nodes, keys in node annotations | WireGuard or IPsec, keys in its own node objects |
-| BGP | announces each node's pod CIDR to its peers, learns nothing | BGP control plane: pod CIDRs and Service addresses, peers selected per node |
+| BGP | announces pod CIDRs and Service external and load-balancer IPs, peers chosen by node labels, learns nothing | BGP control plane: pod CIDRs and Service addresses, peers selected per node, route policy |
 | Services | eBPF at the socket for cluster IPs, on node interfaces for NodePorts; or kube-proxy | eBPF kube-proxy replacement, socket or per-packet, with session affinity, Maglev and DSR |
 | NetworkPolicy | eBPF, node-local label identities, Service backends resolved before NAT | eBPF, cluster-wide identities, its own Service load balancing |
 | Visibility | Prometheus metrics, eBPF flow events with verdicts (`plexus observe`) | Hubble flows and metrics |

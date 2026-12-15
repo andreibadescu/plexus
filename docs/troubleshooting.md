@@ -141,6 +141,29 @@ kubectl -n kube-system logs <agent> | grep BGP
 The agent retries every failed session after a wait between half and all of a delay that
 doubles from 1 s to 30 s; a session that is down never makes the node `NotReady`.
 
+- **A node has no session with a router** (no row in `plexus bgp`): the peer's
+  `nodeSelector` does not match the node's labels (`kubectl get node <node> --show-labels`);
+  every label must be there with exactly that value. The agent logs "BGP peer chosen for
+  this node" and "no longer chosen" as the labels change. With no row anywhere,
+  `plexus bgp` says that no peer is chosen for any node.
+
+## A Service address is not announced
+
+```sh
+plexus bgp -o json                            # the prefixes each session announces
+kubectl -n kube-system logs <agent> | grep 'BGP announcements changed'
+```
+
+- The address must lie inside `bgp.serviceIPs`, which is empty by default.
+- It must be an external IP, or a load-balancer IP in the Service's status: plexus does not
+  assign load-balancer IPs. Load-balancer IPs with `ipMode: Proxy` and those of Services
+  with `loadBalancerSourceRanges` are not announced, as plexus does not serve them.
+- The Service needs a ready (or serving terminating) backend. With
+  `externalTrafficPolicy: Local`, only the nodes with a backend of their own announce it, so
+  a node without one is right not to.
+- Announced but not reached: the router must accept /32 routes from the nodes (an eBGP
+  router may need a policy for them) and use multipath to spread clients over the nodes.
+
 ## `plexus observe` shows no flows for a node
 
 `plexus observe` names each node it could not read. "The flow observer is unavailable" carries

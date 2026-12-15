@@ -1,7 +1,8 @@
 //! The cluster objects network policies and the Service balancer depend on, kept in caches
 //! that Kubernetes watches fill: pods, namespaces and network policies with policy on, and
 //! Services and endpoint slices. Every change wakes the datapath, which recomputes the policy
-//! maps from a snapshot; Service and endpoint slice changes also wake the balancer.
+//! maps from a snapshot; Service and endpoint slice changes also wake the balancer and the BGP
+//! announcements.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
@@ -41,6 +42,8 @@ pub struct Caches {
     pub changed: Arc<Notify>,
     /// Notified on every change to Services and endpoint slices once their watch is synced.
     pub services_changed: Arc<Notify>,
+    /// The same, for the BGP announcements.
+    pub announcements_changed: Arc<Notify>,
 }
 
 impl Debug for Caches {
@@ -60,12 +63,18 @@ impl Caches {
         let synced = Arc::new(AtomicUsize::new(0));
         let changed = Arc::new(Notify::new());
         let services_changed = Arc::new(Notify::new());
+        let announcements_changed = Arc::new(Notify::new());
         let watch = |kind, notify: Vec<&Arc<Notify>>| {
             let notify = notify.into_iter().map(Arc::clone).collect();
             (Arc::clone(&synced), notify, kind)
         };
         let policy_watch = |kind| watch(kind, vec![&changed]);
-        let service_watch = |kind| watch(kind, vec![&changed, &services_changed]);
+        let service_watch = |kind| {
+            watch(
+                kind,
+                vec![&changed, &services_changed, &announcements_changed],
+            )
+        };
         Self {
             pods: policy.then(|| spawn(Api::all(client.clone()), policy_watch("pods"))),
             namespaces: policy.then(|| spawn(Api::all(client.clone()), policy_watch("namespaces"))),
@@ -77,6 +86,7 @@ impl Caches {
             watches: if policy { 5 } else { 2 },
             changed,
             services_changed,
+            announcements_changed,
         }
     }
 

@@ -1,20 +1,24 @@
-//! BGP: each node announces its pod CIDR to the routers it peers with, so the network routes
-//! pod addresses to the node that holds them.
+//! BGP: each node announces its pod CIDR, and the Service addresses it serves, to the routers
+//! chosen for it, so the network routes those addresses to the nodes that hold them.
 //!
 //! The speaker only announces. It connects to every peer itself and listens on no port, and
 //! it installs nothing a peer sends. A session runs RFC 4271's states without Active: the
 //! agent connects and sends OPEN (`OpenSent`), checks the peer's OPEN and sends KEEPALIVE
-//! (`OpenConfirm`), and on the peer's KEEPALIVE is `Established`. It then sends one UPDATE
-//! with the pod CIDR and End-of-RIB, and keepalives every third of the hold time. Any error
-//! sends the NOTIFICATION that names it, when there is one, closes the connection and
-//! retries after a delay that grows from 1 s to 30 s, each wait drawn at random between half
-//! the step and the whole step.
+//! (`OpenConfirm`), and on the peer's KEEPALIVE is `Established`. It then announces the
+//! node's prefixes and sends End-of-RIB, and keepalives every third of the hold time. When
+//! the prefixes change, it withdraws those that left and announces those that joined, in
+//! the same session. Any error sends the NOTIFICATION that names it, when there is one,
+//! closes the connection and retries after a delay that grows from 1 s to 30 s, each wait
+//! drawn at random between half the step and the whole step.
 //!
 //! The OPEN offers graceful restart (RFC 4724) with the forwarding state kept, so a peer
-//! that supports it keeps the node's route while the agent restarts: the kernel keeps
+//! that supports it keeps the node's routes while the agent restarts: the kernel keeps
 //! forwarding meanwhile. The agent therefore stops by closing its connections without a
-//! NOTIFICATION, which would make the peer drop the route at once.
+//! NOTIFICATION, which would make the peer drop the routes at once. A peer no longer chosen
+//! for the node is different: the node leaves it on purpose, so its session ends with a
+//! cease, and the peer withdraws the routes straight away.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
@@ -23,14 +27,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::{Buf, BufMut, BytesMut};
 use ipnet::Ipv4Net;
 use plexus_api::{BgpSession, BgpState};
+use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{ReadHalf, WriteHalf};
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::config::BgpPeer;
+use crate::metrics::PeerLabels;
+
+/// The node's prefixes: its pod CIDR and the Service addresses it announces. `None` until the
+/// first set is known; sessions connect only once it is.
+pub type Prefixes = watch::Receiver<Option<BTreeSet<Ipv4Net>>>;
+
+/// The sessions as the inventory shows them, keyed by a number given to each session.
+pub type Sessions = Arc<Mutex<BTreeMap<u64, BgpSession>>>;
 
 /// `AS_TRANS` in a 2-octet field.
 const AS_TRANS_16: u16 = 23_456;
@@ -80,15 +94,13 @@ const CAP_FOUR_OCTET_AS: u8 = 65;
 /// The optional parameter that carries capabilities.
 const PARAM_CAPABILITIES: u8 = 2;
 
-/// What this node says to its peers.
+/// How this node speaks to its peers.
 #[derive(Debug, Clone)]
 pub struct Speaker {
     /// The AS the node speaks as.
     pub asn: u32,
     /// Its router ID: the node's `InternalIP`.
     pub router_id: Ipv4Addr,
-    /// The prefixes it announces: its pod CIDR.
-    pub prefixes: Vec<Ipv4Net>,
     /// The hold time it offers, in seconds.
     pub hold_time: u16,
     /// The first delay before connecting again, doubled after every failure.
@@ -100,11 +112,10 @@ pub struct Speaker {
 impl Speaker {
     /// A speaker with the default hold time and retry delays.
     #[must_use]
-    pub const fn new(asn: u32, router_id: Ipv4Addr, prefixes: Vec<Ipv4Net>) -> Self {
+    pub const fn new(asn: u32, router_id: Ipv4Addr) -> Self {
         Self {
             asn,
             router_id,
-            prefixes,
             hold_time: HOLD_TIME,
             retry: Duration::from_secs(1),
             retry_max: Duration::from_secs(30),
@@ -283,9 +294,28 @@ pub fn open(speaker: &Speaker) -> Vec<u8> {
     message(OPEN, &body)
 }
 
-/// The UPDATE announcing the speaker's prefixes with `next_hop`.
-#[must_use]
-pub fn update(speaker: &Speaker, session: Session, next_hop: Ipv4Addr) -> Vec<u8> {
+/// A prefix as UPDATE messages write it: the length, then as many octets as it needs.
+fn encode_prefix(prefix: Ipv4Net) -> Vec<u8> {
+    let len = prefix.prefix_len();
+    let mut out = vec![len];
+    out.extend_from_slice(&prefix.network().octets()[..usize::from(len.div_ceil(8))]);
+    out
+}
+
+/// Groups encoded prefixes into runs of at most `room` bytes.
+fn runs(prefixes: &[Ipv4Net], room: usize) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for encoded in prefixes.iter().map(|p| encode_prefix(*p)) {
+        match out.last_mut() {
+            Some(run) if run.len() + encoded.len() <= room => run.extend_from_slice(&encoded),
+            _ => out.push(encoded),
+        }
+    }
+    out
+}
+
+/// The path attributes of the node's announcements with `next_hop`.
+fn attributes(speaker: &Speaker, session: Session, next_hop: Ipv4Addr) -> Vec<u8> {
     let mut attrs = vec![WELL_KNOWN, ORIGIN, 1, 0]; // IGP
     match (session.internal, session.four_octet) {
         // Inside the AS the path is empty.
@@ -310,15 +340,45 @@ pub fn update(speaker: &Speaker, session: Session, next_hop: Ipv4Addr) -> Vec<u8
         attrs.extend_from_slice(&[OPTIONAL_TRANSITIVE, AS4_PATH, 6, AS_SEQUENCE, 1]);
         attrs.put_u32(speaker.asn);
     }
-    let mut body = vec![0, 0]; // nothing withdrawn
-    body.put_u16(u16::try_from(attrs.len()).unwrap_or(u16::MAX));
-    body.extend_from_slice(&attrs);
-    for prefix in &speaker.prefixes {
-        let len = prefix.prefix_len();
-        body.push(len);
-        body.extend_from_slice(&prefix.network().octets()[..usize::from(len.div_ceil(8))]);
-    }
-    message(UPDATE, &body)
+    attrs
+}
+
+/// The UPDATEs announcing `prefixes` with `next_hop`, each at most 4,096 bytes.
+#[must_use]
+pub fn updates(
+    speaker: &Speaker,
+    session: Session,
+    next_hop: Ipv4Addr,
+    prefixes: &[Ipv4Net],
+) -> Vec<Vec<u8>> {
+    let attrs = attributes(speaker, session, next_hop);
+    // The header, the empty withdrawn routes field and the attributes' length come first.
+    let room = MAX_MESSAGE - HEADER - 4 - attrs.len();
+    runs(prefixes, room)
+        .into_iter()
+        .map(|nlri| {
+            let mut body = vec![0, 0]; // nothing withdrawn
+            body.put_u16(u16::try_from(attrs.len()).unwrap_or(u16::MAX));
+            body.extend_from_slice(&attrs);
+            body.extend_from_slice(&nlri);
+            message(UPDATE, &body)
+        })
+        .collect()
+}
+
+/// The UPDATEs withdrawing `prefixes`, each at most 4,096 bytes, without path attributes.
+#[must_use]
+pub fn withdrawals(prefixes: &[Ipv4Net]) -> Vec<Vec<u8>> {
+    runs(prefixes, MAX_MESSAGE - HEADER - 4)
+        .into_iter()
+        .map(|withdrawn| {
+            let mut body = Vec::with_capacity(withdrawn.len() + 4);
+            body.put_u16(u16::try_from(withdrawn.len()).unwrap_or(u16::MAX));
+            body.extend_from_slice(&withdrawn);
+            body.put_u16(0); // no path attributes
+            message(UPDATE, &body)
+        })
+        .collect()
 }
 
 /// End-of-RIB for IPv4 unicast: an UPDATE with nothing in it.
@@ -475,6 +535,8 @@ enum End {
     Sent(Notification),
     /// The peer's OPEN did not come in time.
     NoOpen,
+    /// The peer is no longer chosen for the node.
+    Stopped,
 }
 
 impl fmt::Display for End {
@@ -486,6 +548,7 @@ impl fmt::Display for End {
             Self::Received(n) => write!(f, "received NOTIFICATION {n}"),
             Self::Sent(n) => write!(f, "sent NOTIFICATION {n}"),
             Self::NoOpen => f.write_str("the peer sent no OPEN in time"),
+            Self::Stopped => f.write_str("the peer is no longer chosen for this node"),
         }
     }
 }
@@ -496,11 +559,11 @@ impl From<std::io::Error> for End {
     }
 }
 
-/// Where a session reports its state: the shared session list and its metric.
+/// Where a session reports its state: its row in the shared sessions and its metric.
 #[derive(Debug, Clone)]
 pub struct Report {
-    sessions: Arc<Mutex<Vec<BgpSession>>>,
-    index: usize,
+    sessions: Sessions,
+    id: u64,
     up: Gauge,
 }
 
@@ -511,9 +574,11 @@ fn now() -> u64 {
 }
 
 impl Report {
+    /// Changes the session's row; nothing once the row is gone, when the peer is no longer
+    /// chosen.
     fn update(&self, f: impl FnOnce(&mut BgpSession)) {
         if let Ok(mut sessions) = self.sessions.lock()
-            && let Some(s) = sessions.get_mut(self.index)
+            && let Some(s) = sessions.get_mut(&self.id)
         {
             f(s);
         }
@@ -528,14 +593,18 @@ impl Report {
         });
     }
 
-    fn established(&self, peer: SocketAddrV4, prefixes: &[Ipv4Net]) {
+    fn established(&self, peer: SocketAddrV4, prefixes: &BTreeSet<Ipv4Net>) {
         self.update(|s| {
             s.state = BgpState::Established;
             s.since = now();
-            s.announced = prefixes.to_vec();
+            s.announced = prefixes.iter().copied().collect();
         });
         self.up.set(1);
-        info!(%peer, ?prefixes, "BGP session established");
+        info!(%peer, prefixes = prefixes.len(), "BGP session established");
+    }
+
+    fn announced(&self, prefixes: &BTreeSet<Ipv4Net>) {
+        self.update(|s| s.announced = prefixes.iter().copied().collect());
     }
 
     /// Records why the session or attempt ended; logs it as a warning when it differs from
@@ -583,52 +652,273 @@ fn random() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 
-/// Starts a session with every peer, each in its own task, and returns their shared state.
-#[must_use]
-pub fn start(
-    speaker: &Speaker,
-    peers: &[BgpPeer],
-    up: impl Fn(&BgpPeer) -> Gauge,
-) -> Arc<Mutex<Vec<BgpSession>>> {
-    let sessions = Arc::new(Mutex::new(
-        peers
-            .iter()
-            .map(|p| BgpSession {
-                peer: p.addr,
-                asn: p.asn,
-                state: BgpState::Idle,
-                since: now(),
-                announced: Vec::new(),
-                last_error: None,
-            })
-            .collect::<Vec<_>>(),
-    ));
-    let speaker = Arc::new(speaker.clone());
-    for (index, peer) in peers.iter().enumerate() {
-        let report = Report {
-            sessions: Arc::clone(&sessions),
-            index,
-            up: up(peer),
-        };
-        tokio::spawn(run(Arc::clone(&speaker), *peer, report));
-    }
-    sessions
+/// A running session's stop signal.
+#[derive(Debug)]
+struct Running {
+    id: u64,
+    stop: watch::Sender<bool>,
 }
 
-/// Keeps a session with `peer` up for as long as the task runs.
-pub async fn run(speaker: Arc<Speaker>, peer: BgpPeer, report: Report) {
+/// The node's sessions: one with every configured peer whose selector the node's labels
+/// match, started and stopped as the labels change.
+#[derive(Debug)]
+pub struct Peers {
+    speaker: Arc<Speaker>,
+    configured: Vec<BgpPeer>,
+    prefixes: Prefixes,
+    sessions: Sessions,
+    up: Family<PeerLabels, Gauge>,
+    running: BTreeMap<SocketAddrV4, Running>,
+    next_id: u64,
+}
+
+impl Peers {
+    /// No sessions yet: [`Peers::choose`] starts them. `up` gets one series per chosen peer.
+    #[must_use]
+    pub fn new(
+        speaker: Speaker,
+        configured: Vec<BgpPeer>,
+        prefixes: Prefixes,
+        up: Family<PeerLabels, Gauge>,
+    ) -> Self {
+        Self {
+            speaker: Arc::new(speaker),
+            configured,
+            prefixes,
+            sessions: Sessions::default(),
+            up,
+            running: BTreeMap::new(),
+            next_id: 0,
+        }
+    }
+
+    /// The sessions, for the inventory.
+    #[must_use]
+    pub fn sessions(&self) -> Sessions {
+        Arc::clone(&self.sessions)
+    }
+
+    /// Chooses the peers for a node with `labels`: starts a session with every peer newly
+    /// chosen and stops the sessions with peers no longer chosen.
+    pub fn choose(&mut self, labels: &BTreeMap<String, String>) {
+        let chosen: BTreeMap<SocketAddrV4, &BgpPeer> = self
+            .configured
+            .iter()
+            .filter(|p| p.selects(labels))
+            .map(|p| (p.addr, p))
+            .collect();
+        let gone: Vec<SocketAddrV4> = self
+            .running
+            .keys()
+            .filter(|addr| !chosen.contains_key(addr))
+            .copied()
+            .collect();
+        for addr in gone {
+            if let Some(running) = self.running.remove(&addr) {
+                let _ = running.stop.send(true);
+                if let Ok(mut sessions) = self.sessions.lock() {
+                    sessions.remove(&running.id);
+                }
+                self.up.remove(&PeerLabels {
+                    peer: addr.to_string(),
+                });
+                info!(peer = %addr, "BGP peer no longer chosen for this node; ending its session");
+            }
+        }
+        for (addr, peer) in chosen {
+            if self.running.contains_key(&addr) {
+                continue;
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            if let Ok(mut sessions) = self.sessions.lock() {
+                sessions.insert(
+                    id,
+                    BgpSession {
+                        peer: addr,
+                        asn: peer.asn,
+                        state: BgpState::Idle,
+                        since: now(),
+                        announced: Vec::new(),
+                        last_error: None,
+                    },
+                );
+            }
+            let report = Report {
+                sessions: Arc::clone(&self.sessions),
+                id,
+                up: self
+                    .up
+                    .get_or_create(&PeerLabels {
+                        peer: addr.to_string(),
+                    })
+                    .clone(),
+            };
+            let (stop, stopped) = watch::channel(false);
+            tokio::spawn(run(
+                Arc::clone(&self.speaker),
+                peer.clone(),
+                report,
+                self.prefixes.clone(),
+                stopped,
+            ));
+            self.running.insert(addr, Running { id, stop });
+            info!(peer = %addr, asn = peer.asn, "BGP peer chosen for this node");
+        }
+    }
+}
+
+/// How long the announcements wait for changes to stop before they are recomputed.
+const SETTLE: Duration = Duration::from_millis(200);
+
+/// How often the announcements look for the Service addresses until they are known once.
+const POLL: Duration = Duration::from_millis(500);
+
+/// Publishes the node's prefixes into `prefixes`: its pod CIDR and the Service addresses
+/// `addresses` returns, as /32s, recomputed after every notification on `changed` and every
+/// `resync`. `addresses` returns `None` while they are not known. If they are not known
+/// `wait` after the start, the pod CIDR is published alone, so the sessions announce it; the
+/// Service addresses join when they are known.
+pub async fn announce(
+    prefixes: watch::Sender<Option<BTreeSet<Ipv4Net>>>,
+    pod_cidr: Ipv4Net,
+    wait: Duration,
+    resync: Duration,
+    changed: Arc<Notify>,
+    mut addresses: impl FnMut() -> Option<BTreeSet<Ipv4Addr>> + Send,
+) {
+    let started = Instant::now();
+    let mut resync = tokio::time::interval(resync);
+    resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut settle: Option<Instant> = None;
+    let mut known = false;
+    loop {
+        let settled = async {
+            match settle {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = changed.notified() => {
+                settle.get_or_insert_with(|| Instant::now() + SETTLE);
+                continue;
+            }
+            () = settled => settle = None,
+            _ = resync.tick() => {}
+            () = tokio::time::sleep(POLL), if !known => {}
+        }
+        let set = match addresses() {
+            Some(addresses) => {
+                known = true;
+                addresses
+            }
+            None if started.elapsed() >= wait && prefixes.borrow().is_none() => {
+                warn!(
+                    waited = ?wait,
+                    "the Services are not known yet; announcing the pod CIDR alone until they are"
+                );
+                BTreeSet::new()
+            }
+            None => continue,
+        };
+        let mut next: BTreeSet<Ipv4Net> = set.into_iter().map(Ipv4Net::from).collect();
+        next.insert(pod_cidr);
+        prefixes.send_if_modified(|current| {
+            if current.as_ref() == Some(&next) {
+                return false;
+            }
+            let before = current.take().unwrap_or_default();
+            let added: Vec<String> = next.difference(&before).map(ToString::to_string).collect();
+            let withdrawn: Vec<String> =
+                before.difference(&next).map(ToString::to_string).collect();
+            info!(
+                ?added,
+                ?withdrawn,
+                prefixes = next.len(),
+                "BGP announcements changed"
+            );
+            *current = Some(next);
+            true
+        });
+    }
+}
+
+/// Waits until the session is told to stop; never when its stop signal is gone, as when the
+/// agent itself stops, so sessions then end without a cease.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    if stop.wait_for(|s| *s).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Runs `f` unless the session is told to stop first.
+async fn unless_stopped<F: Future>(stop: &mut watch::Receiver<bool>, f: F) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        () = stopped(stop) => None,
+        out = f => Some(out),
+    }
+}
+
+/// Waits until the prefixes change; never when nothing publishes them any more.
+async fn changed(prefixes: &mut Prefixes) {
+    if prefixes.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Keeps a session with `peer` up until it is told to stop. Connects only once the node's
+/// first prefix set is known.
+pub async fn run(
+    speaker: Arc<Speaker>,
+    peer: BgpPeer,
+    report: Report,
+    mut prefixes: Prefixes,
+    mut stop: watch::Receiver<bool>,
+) {
+    let known = async {
+        if prefixes.wait_for(Option::is_some).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    if unless_stopped(&mut stop, known).await.is_none() {
+        return;
+    }
     let mut delay = speaker.retry;
     loop {
         report.state(BgpState::Connect);
         let mut established = false;
-        let why = session(&speaker, peer, &report, &mut established).await;
+        let mut talking = Talking {
+            report: &report,
+            established: &mut established,
+            prefixes: &mut prefixes,
+            stop: &mut stop,
+        };
+        let why = session(&speaker, &peer, &mut talking).await;
+        if matches!(why, End::Stopped) {
+            report.up.set(0);
+            return;
+        }
         report.ended(peer.addr, &why, established);
         if established {
             delay = speaker.retry;
         }
-        tokio::time::sleep(jittered(delay, random())).await;
+        let wait = tokio::time::sleep(jittered(delay, random()));
+        if unless_stopped(&mut stop, wait).await.is_none() {
+            return;
+        }
         delay = backoff(delay, speaker.retry_max);
     }
+}
+
+/// What a session reads and reports beyond its connection.
+struct Talking<'a> {
+    report: &'a Report,
+    /// Set once the session got there.
+    established: &'a mut bool,
+    prefixes: &'a mut Prefixes,
+    stop: &'a mut watch::Receiver<bool>,
 }
 
 /// The connection's read side, with the bytes read but not yet taken as messages.
@@ -657,6 +947,17 @@ impl Reader<'_> {
             }
         }
     }
+
+    /// The next message, as [`Reader::next`], unless the session is told to stop first.
+    async fn next_or_stop(
+        &mut self,
+        deadline: Option<Instant>,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<Option<Message>, End> {
+        unless_stopped(stop, self.next(deadline))
+            .await
+            .unwrap_or(Err(End::Stopped))
+    }
 }
 
 /// Sends a NOTIFICATION for `end` when it calls for one, so the peer learns why.
@@ -668,14 +969,15 @@ async fn finish(writer: &mut WriteHalf<'_>, end: End) -> End {
     end
 }
 
-/// One connection, from connecting until it ends. Sets `established` once it got there.
-async fn session(speaker: &Speaker, peer: BgpPeer, report: &Report, established: &mut bool) -> End {
-    let mut stream =
-        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(peer.addr)).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(e)) => return End::Connect(e.to_string()),
-            Err(_) => return End::Connect("timed out".into()),
-        };
+/// One connection, from connecting until it ends.
+async fn session(speaker: &Speaker, peer: &BgpPeer, talking: &mut Talking<'_>) -> End {
+    let connect = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(peer.addr));
+    let mut stream = match unless_stopped(talking.stop, connect).await {
+        None => return End::Stopped,
+        Some(Ok(Ok(stream))) => stream,
+        Some(Ok(Err(e))) => return End::Connect(e.to_string()),
+        Some(Err(_)) => return End::Connect("timed out".into()),
+    };
     let _ = stream.set_nodelay(true);
     let next_hop = match stream.local_addr() {
         Ok(SocketAddr::V4(local)) => *local.ip(),
@@ -687,16 +989,7 @@ async fn session(speaker: &Speaker, peer: BgpPeer, report: &Report, established:
         half: read,
         buf: BytesMut::with_capacity(MAX_MESSAGE),
     };
-    let result = talk(
-        speaker,
-        peer,
-        report,
-        established,
-        next_hop,
-        &mut reader,
-        &mut writer,
-    )
-    .await;
+    let result = talk(speaker, peer, talking, next_hop, &mut reader, &mut writer).await;
     match result {
         Ok(never) => match never {},
         Err(end) => finish(&mut writer, end).await,
@@ -713,20 +1006,43 @@ async fn tick(ticks: Option<&mut tokio::time::Interval>) {
     }
 }
 
+/// Writes UPDATEs that turn the announced `before` into `after`: withdrawals first, then the
+/// new prefixes.
+async fn send_changes(
+    writer: &mut WriteHalf<'_>,
+    speaker: &Speaker,
+    agreed: Session,
+    next_hop: Ipv4Addr,
+    before: &BTreeSet<Ipv4Net>,
+    after: &BTreeSet<Ipv4Net>,
+) -> Result<(), End> {
+    let gone: Vec<Ipv4Net> = before.difference(after).copied().collect();
+    let new: Vec<Ipv4Net> = after.difference(before).copied().collect();
+    let mut out = Vec::new();
+    for msg in withdrawals(&gone)
+        .into_iter()
+        .chain(updates(speaker, agreed, next_hop, &new))
+    {
+        out.extend_from_slice(&msg);
+    }
+    writer.write_all(&out).await?;
+    Ok(())
+}
+
 /// The session's messages; returns only how it ended.
 async fn talk(
     speaker: &Speaker,
-    peer: BgpPeer,
-    report: &Report,
-    established: &mut bool,
+    peer: &BgpPeer,
+    talking: &mut Talking<'_>,
     next_hop: Ipv4Addr,
     reader: &mut Reader<'_>,
     writer: &mut WriteHalf<'_>,
 ) -> Result<std::convert::Infallible, End> {
+    let report = talking.report;
     writer.write_all(&open(speaker)).await?;
     report.state(BgpState::OpenSent);
     let wait = Instant::now() + Duration::from_secs(u64::from(HOLD_TIME));
-    let theirs = match reader.next(Some(wait)).await? {
+    let theirs = match reader.next_or_stop(Some(wait), talking.stop).await? {
         Some(Message::Open(open)) => open,
         Some(Message::Notification(n)) => return Err(End::Received(n)),
         Some(_) => return Err(End::Sent(Notification::new(5, 1))),
@@ -737,17 +1053,29 @@ async fn talk(
     report.state(BgpState::OpenConfirm);
     let hold = (agreed.hold_time > 0).then(|| Duration::from_secs(u64::from(agreed.hold_time)));
     let wait = Instant::now() + hold.unwrap_or(Duration::from_secs(u64::from(HOLD_TIME)));
-    match reader.next(Some(wait)).await? {
+    match reader.next_or_stop(Some(wait), talking.stop).await? {
         Some(Message::Keepalive) => {}
         Some(Message::Notification(n)) => return Err(End::Received(n)),
         Some(_) => return Err(End::Sent(Notification::new(5, 2))),
         None => return Err(End::Sent(Notification::new(4, 0))),
     }
-    *established = true;
-    report.established(peer.addr, &speaker.prefixes);
-    let mut out = update(speaker, agreed, next_hop);
-    out.extend_from_slice(&end_of_rib());
-    writer.write_all(&out).await?;
+    *talking.established = true;
+    let mut announced = talking
+        .prefixes
+        .borrow_and_update()
+        .clone()
+        .unwrap_or_default();
+    report.established(peer.addr, &announced);
+    send_changes(
+        writer,
+        speaker,
+        agreed,
+        next_hop,
+        &BTreeSet::new(),
+        &announced,
+    )
+    .await?;
+    writer.write_all(&end_of_rib()).await?;
 
     // Keepalives every third of the hold time; none when it is 0.
     let mut ticks = hold.map(|h| {
@@ -758,8 +1086,24 @@ async fn talk(
     let mut expires = hold.map(|h| Instant::now() + h);
     loop {
         tokio::select! {
+            biased;
+            () = stopped(talking.stop) => {
+                // The node leaves this peer on purpose: the peer should withdraw its routes
+                // now rather than keep them for a restart.
+                let _ = writer.write_all(&notification(&Notification::new(6, 3))).await;
+                let _ = writer.shutdown().await;
+                return Err(End::Stopped);
+            }
             () = tick(ticks.as_mut()) => {
                 writer.write_all(&keepalive()).await?;
+            }
+            () = changed(talking.prefixes) => {
+                let next = talking.prefixes.borrow_and_update().clone();
+                if let Some(next) = next.filter(|n| *n != announced) {
+                    send_changes(writer, speaker, agreed, next_hop, &announced, &next).await?;
+                    announced = next;
+                    report.announced(&announced);
+                }
             }
             msg = reader.next(expires) => match msg? {
                 Some(Message::Keepalive | Message::Update | Message::RouteRefresh) => {
@@ -784,12 +1128,36 @@ mod tests {
         Speaker {
             retry: Duration::from_millis(50),
             retry_max: Duration::from_millis(200),
-            ..Speaker::new(
-                asn,
-                Ipv4Addr::new(10, 0, 0, 1),
-                vec!["10.244.1.0/24".parse().unwrap()],
-            )
+            ..Speaker::new(asn, Ipv4Addr::new(10, 0, 0, 1))
         }
+    }
+
+    fn net(text: &str) -> Ipv4Net {
+        text.parse().unwrap()
+    }
+
+    /// The pod CIDR alone.
+    fn pod_cidr() -> BTreeSet<Ipv4Net> {
+        BTreeSet::from([net("10.244.1.0/24")])
+    }
+
+    fn bgp_peer(addr: SocketAddrV4, asn: u32, selector: &[(&str, &str)]) -> BgpPeer {
+        BgpPeer {
+            addr,
+            asn,
+            node_selector: selector
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        }
+    }
+
+    async fn listen() -> (TcpListener, SocketAddrV4) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        (listener, addr)
     }
 
     /// A peer's OPEN: version, 2-octet AS, hold time, router ID and optional parameters.
@@ -827,41 +1195,56 @@ mod tests {
 
     struct Harness {
         listener: TcpListener,
-        sessions: Arc<Mutex<Vec<BgpSession>>>,
+        sessions: Sessions,
         up: Gauge,
+        prefixes: watch::Sender<Option<BTreeSet<Ipv4Net>>>,
         task: tokio::task::JoinHandle<()>,
     }
 
     impl Harness {
         async fn start(speaker: Speaker, peer_asn: u32) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
-                unreachable!()
-            };
+            Self::with(speaker, peer_asn, Some(pod_cidr())).await
+        }
+
+        async fn with(
+            speaker: Speaker,
+            peer_asn: u32,
+            prefixes: Option<BTreeSet<Ipv4Net>>,
+        ) -> Self {
+            let (listener, addr) = listen().await;
             let up = Gauge::default();
-            let gauge = up.clone();
-            let peer = BgpPeer {
-                addr,
-                asn: peer_asn,
-            };
-            let sessions = Arc::new(Mutex::new(vec![BgpSession {
-                peer: addr,
-                asn: peer_asn,
-                state: BgpState::Idle,
-                since: 0,
-                announced: Vec::new(),
-                last_error: None,
-            }]));
+            let sessions = Sessions::default();
+            sessions.lock().unwrap().insert(
+                0,
+                BgpSession {
+                    peer: addr,
+                    asn: peer_asn,
+                    state: BgpState::Idle,
+                    since: 0,
+                    announced: Vec::new(),
+                    last_error: None,
+                },
+            );
             let report = Report {
                 sessions: Arc::clone(&sessions),
-                index: 0,
-                up: gauge,
+                id: 0,
+                up: up.clone(),
             };
-            let task = tokio::spawn(run(Arc::new(speaker), peer, report));
+            let (prefixes, receiver) = watch::channel(prefixes);
+            // Nothing stops these sessions: without its sender the stop signal never comes.
+            let (_, stopped) = watch::channel(false);
+            let task = tokio::spawn(run(
+                Arc::new(speaker),
+                bgp_peer(addr, peer_asn, &[]),
+                report,
+                receiver,
+                stopped,
+            ));
             Self {
                 listener,
                 sessions,
                 up,
+                prefixes,
                 task,
             }
         }
@@ -875,7 +1258,7 @@ mod tests {
         }
 
         fn session(&self) -> BgpSession {
-            self.sessions.lock().unwrap()[0].clone()
+            self.sessions.lock().unwrap()[&0].clone()
         }
 
         /// Waits until the last error is `error`.
@@ -898,6 +1281,19 @@ mod tests {
         }
     }
 
+    /// Exchanges OPENs and KEEPALIVEs as the peer on an accepted connection, and returns the
+    /// agent's OPEN and its first UPDATE, checking that End-of-RIB follows.
+    async fn handshake(conn: &mut TcpStream, theirs: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let ours = read(conn).await;
+        assert_eq!(kind(&ours), OPEN);
+        conn.write_all(theirs).await.unwrap();
+        assert_eq!(read(conn).await, keepalive());
+        conn.write_all(&keepalive()).await.unwrap();
+        let update = read(conn).await;
+        assert_eq!(read(conn).await, end_of_rib());
+        (ours, update)
+    }
+
     /// Accepts the agent's connection, exchanges OPENs and KEEPALIVEs as the peer, and returns
     /// the connection with the agent's OPEN and its UPDATE.
     async fn establish(h: &Harness, theirs: &[u8]) -> (TcpStream, Vec<u8>, Vec<u8>) {
@@ -911,6 +1307,35 @@ mod tests {
         let update = read(&mut conn).await;
         assert_eq!(read(&mut conn).await, end_of_rib());
         (conn, ours, update)
+    }
+
+    /// The prefixes in an encoded run.
+    fn decode_prefixes(mut b: &[u8]) -> Vec<Ipv4Net> {
+        let mut out = Vec::new();
+        while let Some((&len, rest)) = b.split_first() {
+            let n = usize::from(len.div_ceil(8));
+            let mut octets = [0; 4];
+            octets[..n].copy_from_slice(&rest[..n]);
+            out.push(Ipv4Net::new(Ipv4Addr::from(octets), len).unwrap());
+            b = &rest[n..];
+        }
+        out
+    }
+
+    /// An UPDATE's withdrawn routes, path attributes and announced prefixes.
+    fn decode_update(msg: &[u8]) -> (Vec<Ipv4Net>, Vec<u8>, Vec<Ipv4Net>) {
+        assert_eq!(kind(msg), UPDATE);
+        assert_eq!(
+            usize::from(u16::from_be_bytes([msg[16], msg[17]])),
+            msg.len()
+        );
+        let body = &msg[HEADER..];
+        let withdrawn_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+        let withdrawn = decode_prefixes(&body[2..2 + withdrawn_len]);
+        let rest = &body[2 + withdrawn_len..];
+        let attrs_len = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+        let attrs = rest[2..2 + attrs_len].to_vec();
+        (withdrawn, attrs, decode_prefixes(&rest[2 + attrs_len..]))
     }
 
     fn header(len: u16, kind: u8) -> Vec<u8> {
@@ -1150,8 +1575,7 @@ mod tests {
         }
         // Drawn waits for the 30 s step stay in bounds and differ.
         let step = Duration::from_secs(30);
-        let waits: std::collections::BTreeSet<Duration> =
-            (0..100).map(|_| jittered(step, random())).collect();
+        let waits: BTreeSet<Duration> = (0..100).map(|_| jittered(step, random())).collect();
         assert!(waits.iter().all(|w| (step / 2..=step).contains(w)));
         assert!(waits.len() > 90, "{} distinct waits of 100", waits.len());
     }
@@ -1159,16 +1583,19 @@ mod tests {
     #[tokio::test]
     async fn a_refused_connection_is_reported() {
         // A port nothing listens on.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
-            unreachable!()
-        };
+        let (listener, addr) = listen().await;
         drop(listener);
-        let sessions = start(&speaker(64513), &[BgpPeer { addr, asn: 64512 }], |_| {
-            Gauge::default()
-        });
+        let (_prefixes, receiver) = watch::channel(Some(pod_cidr()));
+        let mut peers = Peers::new(
+            speaker(64513),
+            vec![bgp_peer(addr, 64512, &[])],
+            receiver,
+            Family::default(),
+        );
+        peers.choose(&BTreeMap::new());
+        let sessions = peers.sessions();
         for _ in 0..100 {
-            let s = sessions.lock().unwrap()[0].clone();
+            let s = sessions.lock().unwrap().values().next().unwrap().clone();
             if let Some(error) = s.last_error {
                 assert!(
                     error.to_lowercase().contains("connection refused"),
@@ -1179,6 +1606,318 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("no error reported");
+    }
+
+    #[tokio::test]
+    async fn changed_prefixes_are_announced_and_withdrawn() {
+        let h = Harness::start(speaker(64513), 64512).await;
+        let theirs = peer_open(4, 64512, 0, ROUTER, &four_octet(64512));
+        let (mut conn, _, first) = establish(&h, &theirs).await;
+        let (_, attrs, announced) = decode_update(&first);
+        assert_eq!(announced, vec![net("10.244.1.0/24")]);
+        // Two Service addresses join.
+        let mut set = pod_cidr();
+        set.extend([net("198.51.100.80/32"), net("198.51.100.81/32")]);
+        h.prefixes.send_replace(Some(set.clone()));
+        let added = read(&mut conn).await;
+        assert_eq!(
+            decode_update(&added),
+            (
+                Vec::new(),
+                attrs.clone(),
+                vec![net("198.51.100.80/32"), net("198.51.100.81/32")]
+            )
+        );
+        // One leaves: a withdrawal without path attributes.
+        set.remove(&net("198.51.100.80/32"));
+        h.prefixes.send_replace(Some(set.clone()));
+        let gone = read(&mut conn).await;
+        let mut expected = header(28, UPDATE);
+        expected.extend_from_slice(&[0, 5, 32, 198, 51, 100, 80, 0, 0]);
+        assert_eq!(gone, expected);
+        // The same set again sends nothing; the session stays up.
+        h.prefixes.send_replace(Some(set.clone()));
+        let quiet = tokio::time::timeout(Duration::from_millis(300), read(&mut conn)).await;
+        assert!(quiet.is_err(), "the agent sent {quiet:?}");
+        let s = h.session();
+        assert_eq!(s.state, BgpState::Established);
+        assert_eq!(
+            s.announced,
+            vec![net("10.244.1.0/24"), net("198.51.100.81/32")]
+        );
+    }
+
+    #[test]
+    fn long_updates_and_withdrawals_are_split() {
+        let session = Session {
+            hold_time: 90,
+            internal: false,
+            four_octet: true,
+        };
+        let mut prefixes = vec![net("10.244.1.0/24")];
+        prefixes.extend((0..2000u32).map(|i| {
+            Ipv4Net::new(Ipv4Addr::from(0xc633_0000 + i), 32).unwrap() // 198.51.0.0 onwards
+        }));
+        let messages = updates(&speaker(64513), session, ROUTER, &prefixes);
+        assert!(messages.len() >= 3, "{} messages", messages.len());
+        let mut seen = Vec::new();
+        for msg in &messages {
+            assert!(msg.len() <= MAX_MESSAGE, "{}", msg.len());
+            let (withdrawn, attrs, nlri) = decode_update(msg);
+            assert_eq!(withdrawn, Vec::<Ipv4Net>::new());
+            assert_eq!(attrs, attributes(&speaker(64513), session, ROUTER));
+            seen.extend(nlri);
+        }
+        assert_eq!(seen, prefixes);
+        let messages = withdrawals(&prefixes[1..]);
+        let mut seen = Vec::new();
+        for msg in &messages {
+            assert!(msg.len() <= MAX_MESSAGE, "{}", msg.len());
+            let (withdrawn, attrs, nlri) = decode_update(msg);
+            assert!(attrs.is_empty() && nlri.is_empty());
+            seen.extend(withdrawn);
+        }
+        assert_eq!(seen, &prefixes[1..]);
+        assert_eq!(
+            updates(&speaker(64513), session, ROUTER, &[]),
+            Vec::<Vec<u8>>::new()
+        );
+        assert_eq!(withdrawals(&[]), Vec::<Vec<u8>>::new());
+    }
+
+    #[tokio::test]
+    async fn large_announcements_are_split() {
+        let services: BTreeSet<Ipv4Net> = (0..2000u32)
+            .map(|i| Ipv4Net::new(Ipv4Addr::from(0xc633_0000 + i), 32).unwrap())
+            .collect();
+        let mut set = pod_cidr();
+        set.extend(services.iter().copied());
+        let h = Harness::with(speaker(64513), 64512, Some(set.clone())).await;
+        let mut conn = h.accept().await;
+        read(&mut conn).await;
+        conn.write_all(&peer_open(4, 64512, 0, ROUTER, &four_octet(64512)))
+            .await
+            .unwrap();
+        assert_eq!(read(&mut conn).await, keepalive());
+        conn.write_all(&keepalive()).await.unwrap();
+        // UPDATEs until End-of-RIB, each within 4,096 bytes, announcing every prefix once.
+        let mut announced = Vec::new();
+        let mut messages = 0;
+        loop {
+            let msg = read(&mut conn).await;
+            assert!(msg.len() <= MAX_MESSAGE, "{}", msg.len());
+            if msg == end_of_rib() {
+                break;
+            }
+            messages += 1;
+            announced.extend(decode_update(&msg).2);
+        }
+        assert!(messages >= 3, "{messages} UPDATEs");
+        assert_eq!(announced.len(), set.len());
+        assert_eq!(announced.into_iter().collect::<BTreeSet<_>>(), set);
+        // All 2,000 withdrawn.
+        h.prefixes.send_replace(Some(pod_cidr()));
+        let mut withdrawn = Vec::new();
+        while withdrawn.len() < services.len() {
+            let msg = read(&mut conn).await;
+            assert!(msg.len() <= MAX_MESSAGE, "{}", msg.len());
+            let (gone, attrs, nlri) = decode_update(&msg);
+            assert!(attrs.is_empty() && nlri.is_empty());
+            withdrawn.extend(gone);
+        }
+        assert_eq!(withdrawn.len(), services.len());
+        assert_eq!(withdrawn.into_iter().collect::<BTreeSet<_>>(), services);
+        assert_eq!(h.session().announced, vec![net("10.244.1.0/24")]);
+    }
+
+    #[tokio::test]
+    async fn the_first_announcement_waits_for_the_set() {
+        // No set yet: the agent does not connect.
+        let h = Harness::with(speaker(64513), 64512, None).await;
+        let early = tokio::time::timeout(Duration::from_millis(400), h.listener.accept()).await;
+        assert!(early.is_err(), "connected before the set was known");
+        assert_eq!(h.session().state, BgpState::Idle);
+        let mut set = pod_cidr();
+        set.insert(net("198.51.100.80/32"));
+        h.prefixes.send_replace(Some(set));
+        let theirs = peer_open(4, 64512, 0, ROUTER, &four_octet(64512));
+        let (_conn, _, update) = establish(&h, &theirs).await;
+        assert_eq!(
+            decode_update(&update).2,
+            vec![net("10.244.1.0/24"), net("198.51.100.80/32")]
+        );
+    }
+
+    #[tokio::test]
+    async fn announcements_wait_for_the_services_at_most_the_wait() {
+        let pod = net("10.244.1.0/24");
+        let known: Arc<Mutex<Option<BTreeSet<Ipv4Addr>>>> = Arc::default();
+        let (sender, mut prefixes) = watch::channel(None);
+        let changed = Arc::new(Notify::new());
+        let source = Arc::clone(&known);
+        let task = tokio::spawn(announce(
+            sender,
+            pod,
+            Duration::from_millis(1500),
+            Duration::from_secs(60),
+            Arc::clone(&changed),
+            move || source.lock().unwrap().clone(),
+        ));
+        // Nothing while the Services are not known and the wait lasts.
+        let started = Instant::now();
+        prefixes.changed().await.unwrap();
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(1400), "{waited:?}");
+        assert_eq!(*prefixes.borrow_and_update(), Some(BTreeSet::from([pod])));
+        // Then the Service addresses join once they are known.
+        *known.lock().unwrap() = Some(BTreeSet::from([Ipv4Addr::new(198, 51, 100, 80)]));
+        tokio::time::timeout(Duration::from_secs(2), prefixes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            *prefixes.borrow_and_update(),
+            Some(BTreeSet::from([pod, net("198.51.100.80/32")]))
+        );
+        // And follow changes after a notification.
+        *known.lock().unwrap() = Some(BTreeSet::new());
+        changed.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), prefixes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*prefixes.borrow_and_update(), Some(BTreeSet::from([pod])));
+        task.abort();
+
+        // Known at once: published without waiting.
+        let (sender, mut prefixes) = watch::channel(None);
+        let task = tokio::spawn(announce(
+            sender,
+            pod,
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+            Arc::new(Notify::new()),
+            || Some(BTreeSet::from([Ipv4Addr::new(198, 51, 100, 81)])),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), prefixes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            *prefixes.borrow(),
+            Some(BTreeSet::from([pod, net("198.51.100.81/32")]))
+        );
+        task.abort();
+    }
+
+    /// The agent's connection to `l` within `wait` milliseconds, if it comes.
+    async fn accept(l: &TcpListener, wait: u64) -> Option<TcpStream> {
+        tokio::time::timeout(Duration::from_millis(wait), l.accept())
+            .await
+            .ok()
+            .map(|r| r.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn peers_follow_the_nodes_labels() {
+        let (any, any_addr) = listen().await;
+        let (rack_a, a_addr) = listen().await;
+        let (rack_b, b_addr) = listen().await;
+        let (_prefixes, receiver) = watch::channel(Some(pod_cidr()));
+        let up: Family<PeerLabels, Gauge> = Family::default();
+        let mut peers = Peers::new(
+            speaker(64513),
+            vec![
+                bgp_peer(any_addr, 64512, &[]),
+                bgp_peer(a_addr, 64512, &[("rack", "a")]),
+                bgp_peer(b_addr, 64512, &[("rack", "b")]),
+            ],
+            receiver,
+            up.clone(),
+        );
+        let sessions = peers.sessions();
+        let rows = || -> Vec<(SocketAddrV4, BgpState)> {
+            let mut rows: Vec<_> = sessions
+                .lock()
+                .unwrap()
+                .values()
+                .map(|s| (s.peer, s.state))
+                .collect();
+            rows.sort_by_key(|(peer, _)| *peer);
+            rows
+        };
+        let labels = |value: Option<&str>| -> BTreeMap<String, String> {
+            value.map_or_else(BTreeMap::new, |v| {
+                BTreeMap::from([("rack".to_string(), v.to_string())])
+            })
+        };
+        let established = |peers: &[SocketAddrV4]| {
+            let mut rows: Vec<_> = peers.iter().map(|p| (*p, BgpState::Established)).collect();
+            rows.sort_by_key(|(peer, _)| *peer);
+            rows
+        };
+        let theirs = peer_open(4, 64512, 0, ROUTER, &four_octet(64512));
+        let series = |addr: SocketAddrV4| {
+            up.get(&PeerLabels {
+                peer: addr.to_string(),
+            })
+            .is_some()
+        };
+
+        // No labels: only the peer without a selector.
+        peers.choose(&labels(None));
+        let mut any_conn = accept(&any, 2000).await.expect("the agent connects to any");
+        handshake(&mut any_conn, &theirs).await;
+        assert!(accept(&rack_a, 300).await.is_none());
+        assert!(accept(&rack_b, 100).await.is_none());
+        assert_eq!(rows().len(), 1);
+        assert!(series(any_addr) && !series(a_addr));
+
+        // rack=a: the second peer too.
+        peers.choose(&labels(Some("a")));
+        let mut a_conn = accept(&rack_a, 2000)
+            .await
+            .expect("the agent connects to rack a");
+        handshake(&mut a_conn, &theirs).await;
+        assert_eq!(rows(), established(&[any_addr, a_addr]));
+        assert!(series(a_addr));
+
+        // rack=b: the second peer gets a cease and its row and series go; the third connects.
+        peers.choose(&labels(Some("b")));
+        assert_eq!(rows().len(), 2);
+        assert!(rows().iter().all(|(peer, _)| *peer != a_addr));
+        assert!(!series(a_addr) && series(b_addr));
+        let cease = tokio::time::timeout(Duration::from_secs(2), read(&mut a_conn))
+            .await
+            .unwrap();
+        assert_eq!(cease, notification(&Notification::new(6, 3)));
+        let mut rest = [0; 1];
+        assert_eq!(a_conn.read(&mut rest).await.unwrap(), 0, "not closed");
+        let b_conn = accept(&rack_b, 2000)
+            .await
+            .expect("the agent connects to rack b");
+
+        // rack=a again at once: the third ends before it was established, the second gets a
+        // new row that the ended session cannot change.
+        peers.choose(&labels(Some("a")));
+        let mut rest = [0; 1];
+        let mut b_conn = b_conn;
+        let closed = tokio::time::timeout(Duration::from_secs(2), b_conn.read(&mut rest)).await;
+        assert!(matches!(closed, Ok(Ok(0))), "{closed:?}");
+        let mut a_again = accept(&rack_a, 2000)
+            .await
+            .expect("the agent connects to rack a again");
+        handshake(&mut a_again, &theirs).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(rows(), established(&[any_addr, a_addr]));
+        assert!(series(a_addr) && !series(b_addr));
+        assert!(
+            sessions
+                .lock()
+                .unwrap()
+                .values()
+                .all(|s| s.last_error.is_none())
+        );
     }
 
     #[test]
