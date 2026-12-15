@@ -26,6 +26,10 @@ use crate::state;
 /// open and an `observe` process whose reader went away notices.
 const KEEPALIVE: Duration = Duration::from_secs(15);
 
+/// How long a flow client may take to accept one line before the agent ends its stream. The
+/// socket buffer absorbs bursts, so a write waits only when the client has stopped reading.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// State shared by all connections.
 #[derive(Debug)]
 pub struct Shared {
@@ -119,42 +123,80 @@ async fn connection(mut stream: UnixStream, shared: &Shared) -> std::io::Result<
 }
 
 /// Answers [`Request::Observe`] with [`ObserveMessage`] lines: the recent flows, or new flows
-/// as they happen until the client goes away.
-async fn observe(mut stream: UnixStream, shared: &Shared, follow: bool) -> std::io::Result<()> {
+/// as they happen until the client goes away or stops reading for [`WRITE_TIMEOUT`].
+async fn observe(stream: UnixStream, shared: &Shared, follow: bool) -> std::io::Result<()> {
+    stream_flows(
+        &mut FlowClient {
+            stream,
+            timeout: WRITE_TIMEOUT,
+        },
+        shared,
+        follow,
+    )
+    .await
+}
+
+async fn stream_flows(
+    client: &mut FlowClient,
+    shared: &Shared,
+    follow: bool,
+) -> std::io::Result<()> {
     if let Some(message) = shared.flow_problem() {
-        send(&mut stream, &ObserveMessage::Error { message }).await?;
-        return stream.shutdown().await;
+        client.send(&ObserveMessage::Error { message }).await?;
+        return client.stream.shutdown().await;
     }
     if !follow {
         for flow in shared.flows.recent() {
-            send(
-                &mut stream,
-                &ObserveMessage::Flow(Box::new((*flow).clone())),
-            )
-            .await?;
+            client
+                .send(&ObserveMessage::Flow(Box::new((*flow).clone())))
+                .await?;
         }
-        return stream.shutdown().await;
+        return client.stream.shutdown().await;
     }
     let mut live = shared.flows.follow();
-    send(&mut stream, &ObserveMessage::Following).await?;
+    client.send(&ObserveMessage::Following).await?;
     let mut keepalive = tokio::time::interval(KEEPALIVE);
     keepalive.tick().await;
     loop {
         tokio::select! {
             flow = live.recv() => match flow {
-                Ok(flow) => send(&mut stream, &ObserveMessage::Flow(Box::new((*flow).clone()))).await?,
-                Err(RecvError::Lagged(count)) => send(&mut stream, &ObserveMessage::Lost { count }).await?,
-                Err(RecvError::Closed) => return stream.shutdown().await,
+                Ok(flow) => client.send(&ObserveMessage::Flow(Box::new((*flow).clone()))).await?,
+                Err(RecvError::Lagged(count)) => client.send(&ObserveMessage::Lost { count }).await?,
+                Err(RecvError::Closed) => return client.stream.shutdown().await,
             },
-            _ = keepalive.tick() => stream.write_all(b"\n").await?,
+            _ = keepalive.tick() => client.write(b"\n").await?,
         }
     }
 }
 
-async fn send(stream: &mut UnixStream, message: &ObserveMessage) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(message)?;
-    line.push(b'\n');
-    stream.write_all(&line).await
+/// The connection of a flow client, whose every write has a deadline.
+#[derive(Debug)]
+struct FlowClient {
+    stream: UnixStream,
+    timeout: Duration,
+}
+
+impl FlowClient {
+    async fn send(&mut self, message: &ObserveMessage) -> std::io::Result<()> {
+        let mut line = serde_json::to_vec(message)?;
+        line.push(b'\n');
+        self.write(&line).await
+    }
+
+    /// Writes `bytes`, or fails with `TimedOut` if the client has not taken them in time.
+    async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        tokio::time::timeout(self.timeout, self.stream.write_all(bytes))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "the flow client took no data for {:?}; ending its stream",
+                        self.timeout
+                    ),
+                )
+            })?
+    }
 }
 
 /// Answers one request and records it in the metrics.
@@ -514,6 +556,61 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_follower_is_disconnected() {
+        let s = Arc::new(shared("flows-stalled", "10.244.1.0/24"));
+        s.set_observer(observer::State::Running);
+        let follower = |stream, timeout| {
+            let s = Arc::clone(&s);
+            tokio::spawn(async move {
+                stream_flows(&mut FlowClient { stream, timeout }, &s, true).await
+            })
+        };
+        let (agent, client) = UnixStream::pair().unwrap();
+        let stalled = follower(agent, Duration::from_millis(200));
+        let mut stalled_reader = tokio::io::BufReader::new(client);
+        let message: ObserveMessage =
+            serde_json::from_str(&line(&mut stalled_reader).await).unwrap();
+        assert_eq!(message, ObserveMessage::Following);
+        let (agent, client) = UnixStream::pair().unwrap();
+        let active = follower(agent, Duration::from_secs(5));
+        let mut reader = tokio::io::BufReader::new(client);
+        let message: ObserveMessage = serde_json::from_str(&line(&mut reader).await).unwrap();
+        assert_eq!(message, ObserveMessage::Following);
+        // The active follower keeps reading, until the flow with time 0 after the others.
+        let reading = tokio::spawn(async move {
+            let mut flows = 0;
+            loop {
+                let message: ObserveMessage =
+                    serde_json::from_str(&line(&mut reader).await).unwrap();
+                if let ObserveMessage::Flow(flow) = message {
+                    if flow.time_ms == 0 {
+                        return flows;
+                    }
+                    flows += 1;
+                }
+            }
+        });
+        // About a megabyte of lines, more than a socket buffer, to the follower that stopped.
+        for time_ms in 1..=3000 {
+            s.flows.push(sample_flow(time_ms));
+        }
+        let error = tokio::time::timeout(Duration::from_secs(5), stalled)
+            .await
+            .expect("the stalled follower ends")
+            .unwrap()
+            .expect_err("with an error");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+        s.flows.push(sample_flow(0));
+        let flows = tokio::time::timeout(Duration::from_secs(5), reading)
+            .await
+            .expect("the active follower is still served")
+            .unwrap();
+        assert_eq!(flows, 3000);
+        active.abort();
+        drop(stalled_reader);
     }
 
     #[tokio::test]
