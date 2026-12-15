@@ -114,30 +114,34 @@ the union of both, never less than both allow.
 ## The datapath outlives the agent
 
 The flow observer's links closed with the agent. Enforcement cannot: a restarting agent
-would leave pods open. So the policy maps are pinned under `/sys/fs/bpf/plexus/v1/` and the
-TCX links under `/sys/fs/bpf/plexus/links/`, one file per interface and hook. While no agent
-runs, the last programs keep enforcing the last state.
+would leave pods open. So with policy on, the policy maps are pinned under
+`/sys/fs/bpf/plexus/NODE/v1/` and the TCX links under `/sys/fs/bpf/plexus/NODE/links/`, one
+file per interface and hook. While no agent runs, the last programs keep enforcing the last
+state. The node's name in the path keeps nodes apart where several share one BPF file
+system, as kind's nodes do when the host's is mounted into them.
 
 A starting agent loads its programs against the pinned maps, so the state stays in force,
 waits until its caches are synced, writes the difference, and then replaces the program of
 every pinned link with `bpf_link_update`, which is atomic: each packet sees either the old or
-the new program. Interfaces without a link get a new pinned one. The `v1` directory is the
-maps' layout version. A layout change moves to `v2`, and the agent removes the old
-directory once every link runs its programs.
+the new program. Interfaces without a link get a new pinned one. Pins for interfaces that
+are gone are removed. The `v1` directory is the maps' layout version. A layout change moves
+to `v2`, and the agent removes the old directory once every link runs its programs.
 
-When both flows and policy are off, the agent removes the pinned links and maps at start.
-Uninstalling plexus leaves the programs of running pods in place until those pods are
-deleted or `/sys/fs/bpf/plexus` is removed on the node; installation.md says so. The BPF
-file system must be mounted at `/sys/fs/bpf`, as systemd does on every common distribution.
+With policy off, nothing is pinned: the observer's links close with the agent as before, and
+a starting agent removes the pins an earlier one left. Uninstalling plexus leaves the
+programs of running pods in place until those pods are deleted or `/sys/fs/bpf/plexus` is
+removed on the node; installation.md says so. The BPF file system must be mounted at
+`/sys/fs/bpf`, as systemd does on every common distribution; kind nodes need the host's
+mounted there (tests/kind/cluster.yaml and installation.md show how).
 
 ## Failing closed
 
 With `policy.enabled`, an agent that cannot load or pin the programs (no `BPF` capability,
-a kernel older than 6.6, no BPF file system) logs why and exits. The socket stays silent, the
-plugin's STATUS answers 50, and the node is `NotReady`: no new pod starts unprotected, and
-the pinned programs of existing pods keep enforcing. With policy off, the flow observer
-keeps its old behaviour: if it cannot load, pods are unaffected and `plexus observe` says
-why. Turning policy off removes enforcement at the agent's next start.
+a kernel older than 6.6, no BPF file system at `/sys/fs/bpf`) logs why and exits. The socket
+stays silent, the plugin's STATUS answers 50, and the node is `NotReady`: no new pod starts
+unprotected, and the pinned programs of existing pods keep enforcing. With policy off, the
+flow observer keeps its old behaviour: if it cannot load, pods are unaffected and `plexus
+observe` says why. Turning policy off removes enforcement at the agent's next start.
 
 ## Verdicts in flows
 

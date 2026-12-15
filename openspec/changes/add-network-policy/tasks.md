@@ -13,7 +13,7 @@
 ## 3. Agent
 
 - [ ] 3.1 `policy.rs`: selectors, identities, address-block prefixes, port blocks, Service backends and the desired map state; unit tests
-- [ ] 3.2 `datapath.rs`: load against pinned maps, pinned links replaced atomically, map writes in gap-free order, cleanup when both features are off; unit test for the write order
+- [ ] 3.2 `datapath.rs`: with policy on, load against pinned maps and pin links, replacing their programs atomically; with policy off, remove old pins; map writes in gap-free order; unit test for the write order
 - [ ] 3.3 Watches for pods, namespaces, policies, Services and endpoint slices; recompute at most every 200 ms and at each resync; the `attach` request; failing closed; policy metrics
 - [ ] 3.4 Flows with verdicts; drop counters read into the metrics
 
@@ -24,7 +24,7 @@
 
 ## 5. Distribution, docs and checks
 
-- [ ] 5.1 Chart: RBAC for pods, namespaces, network policies, Services and endpoint slices; the `/sys/fs/bpf` mount; manifest rendered again
+- [ ] 5.1 Chart: RBAC for pods, namespaces, network policies, Services and endpoint slices; the `/sys/fs/bpf` mount; manifest rendered again; kind configurations mount the host's BPF file system
 - [ ] 5.2 Docs: network-policy.md, architecture, observability, CLI, configuration, installation, troubleshooting, README
 - [ ] 5.3 E2E: policies, Services, replies and ICMP errors, spoofed sources, new pods, agents away and without `BPF`, policy off; `frames.py` modes for a pod's namespace
 

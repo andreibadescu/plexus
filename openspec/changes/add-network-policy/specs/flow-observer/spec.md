@@ -36,10 +36,10 @@ change or drop a packet.
 
 ### Requirement: Observation follows the agent
 
-The agent SHALL pin the programs' links so they stay attached while it restarts, SHALL
-replace the program of each pinned link atomically when it starts, and a restarted agent
-SHALL observe every existing pod interface again. With both flows and policy off, the agent
-SHALL remove the pinned links and maps.
+With policy on, the agent SHALL pin the programs' links so they stay attached while it
+restarts, and SHALL replace the program of each pinned link atomically when it starts. With
+policy off, the links SHALL close with the agent, and a starting agent SHALL remove pins an
+earlier one left. A restarted agent SHALL observe every existing pod interface again.
 
 #### Scenario: A restarted agent observes existing pods
 
