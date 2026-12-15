@@ -61,3 +61,14 @@ each direction, the rules in its map and the packets dropped in each direction.
 - **WHEN** a policy isolates server-a for ingress and refuses a connection to it
 - **THEN** its node's `/metrics` shows successful policy syncs, one pod isolated for ingress,
   a non-zero rule count and a rise in ingress drops
+
+### Requirement: Service metrics
+
+With `services.enabled`, the agent SHALL export the number of Service frontends and backend
+entries in its maps and count its Service syncs by result.
+
+#### Scenario: Service metrics are exposed
+
+- **WHEN** Services exist and plexus balances them
+- **THEN** `/metrics` has `plexus_service_frontends`, `plexus_service_backends` above zero and
+  `plexus_service_syncs_total{result="ok"}`

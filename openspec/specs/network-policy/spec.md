@@ -63,7 +63,8 @@ A rule without peers SHALL match every peer, and one without ports every port.
 
 For a pod isolated for egress, a connection to a Service's cluster IP and port SHALL be
 allowed when the pod's egress rules allow every ready backend of that port, or the backend is
-the pod itself.
+the pod itself. With plexus balancing Services, the connection reaches the policy with the
+address of the backend it was sent to, and SHALL be judged on that backend.
 
 #### Scenario: Egress through a Service follows its backends
 
