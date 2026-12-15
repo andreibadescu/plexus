@@ -50,6 +50,8 @@ pub struct Config {
     pub plugin: PathBuf,
     /// Whether the eBPF flow observer runs (`PLEXUS_FLOWS`, default true).
     pub flows: bool,
+    /// Whether network policies are enforced in eBPF (`PLEXUS_POLICY`, default true).
+    pub policy: bool,
 }
 
 impl Config {
@@ -91,6 +93,12 @@ impl Config {
             None | Some("true") => true,
             Some("false") => false,
             Some(other) => bail!("PLEXUS_FLOWS {other:?} must be true or false"),
+        };
+
+        let policy = match get("PLEXUS_POLICY").as_deref() {
+            None | Some("true") => true,
+            Some("false") => false,
+            Some(other) => bail!("PLEXUS_POLICY {other:?} must be true or false"),
         };
 
         let mtu = get("PLEXUS_MTU")
@@ -140,6 +148,7 @@ impl Config {
             cni_conf_dir: path("PLEXUS_CNI_CONF_DIR", "/host/etc/cni/net.d"),
             plugin: path("PLEXUS_PLUGIN", "/usr/local/bin/plexus-cni"),
             flows,
+            policy,
         })
     }
 }
@@ -173,6 +182,7 @@ mod tests {
         assert_eq!(c.socket, PathBuf::from("/var/run/plexus/plexus.sock"));
         assert_eq!(c.cni_conf_dir, PathBuf::from("/host/etc/cni/net.d"));
         assert!(c.flows);
+        assert!(c.policy);
     }
 
     #[test]
@@ -185,9 +195,11 @@ mod tests {
             ("PLEXUS_LOG_LEVEL", "debug"),
             ("PLEXUS_RESYNC_SECONDS", "10"),
             ("PLEXUS_FLOWS", "false"),
+            ("PLEXUS_POLICY", "false"),
         ]))
         .unwrap();
         assert!(!c.flows);
+        assert!(!c.policy);
         assert!(!c.masquerade);
         assert_eq!(c.mtu, Some(1450));
         assert_eq!(c.metrics_addr, None);
@@ -218,6 +230,7 @@ mod tests {
             ("PLEXUS_LOG_FORMAT", "xml"),
             ("PLEXUS_RESYNC_SECONDS", "1"),
             ("PLEXUS_FLOWS", "maybe"),
+            ("PLEXUS_POLICY", "maybe"),
         ] {
             let err = Config::from_lookup(lookup(&[(key, value)])).unwrap_err();
             assert!(err.to_string().contains(key), "{key}={value}: {err}");

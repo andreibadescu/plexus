@@ -141,6 +141,8 @@ spec:
               value: "30"
             - name: PLEXUS_FLOWS
               value: "true"
+            - name: PLEXUS_POLICY
+              value: "true"
             - name: PLEXUS_LOG_LEVEL
               value: "info"
             - name: PLEXUS_LOG_FORMAT

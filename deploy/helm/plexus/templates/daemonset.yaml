@@ -73,6 +73,8 @@ spec:
               value: {{ .Values.resyncSeconds | quote }}
             - name: PLEXUS_FLOWS
               value: {{ .Values.flows.enabled | quote }}
+            - name: PLEXUS_POLICY
+              value: {{ .Values.policy.enabled | quote }}
             - name: PLEXUS_LOG_LEVEL
               value: {{ .Values.logging.level | quote }}
             - name: PLEXUS_LOG_FORMAT

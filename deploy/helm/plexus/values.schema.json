@@ -21,6 +21,13 @@
         "enabled": { "type": "boolean" }
       }
     },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
     "logging": {
       "type": "object",
       "additionalProperties": false,

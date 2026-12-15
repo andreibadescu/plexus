@@ -148,6 +148,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         masquerade = config.masquerade,
         mtu = ?config.mtu,
         flows = config.flows,
+        policy = config.policy,
         "starting"
     );
     let mut registry = Registry::default();

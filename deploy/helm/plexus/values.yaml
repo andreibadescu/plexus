@@ -22,6 +22,12 @@ flows:
   # and pod networking is unaffected.
   enabled: true
 
+policy:
+  # Enforce Kubernetes NetworkPolicy with eBPF programs on the pods' interfaces. Needs Linux
+  # 6.6 or later and the BPF file system at /sys/fs/bpf; an agent that cannot enforce exits,
+  # and its node stays NotReady rather than start pods without their policies.
+  enabled: true
+
 logging:
   # Log filter: a level (error, warn, info, debug, trace) or per-module directives such as
   # "plexus_agent=debug,info".

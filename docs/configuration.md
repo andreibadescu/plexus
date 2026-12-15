@@ -9,7 +9,8 @@ the same variables with their defaults. Only `clusterCIDR` must match your clust
 | `masquerade` | `PLEXUS_MASQUERADE` | `true` | Rewrite the source of pod traffic leaving `clusterCIDR` to the node's address. Turn off only if the outside network routes pod addresses back to the nodes. |
 | `mtu` | `PLEXUS_MTU` | `0` (kernel default, 1500) | MTU of pod interfaces, 576 to 9216. Lower it when the node network's MTU is smaller. |
 | `resyncSeconds` | `PLEXUS_RESYNC_SECONDS` | `30` | How often routes and masquerade rules are re-applied without changes, to repair drift. At least 5. |
-| `flows.enabled` | `PLEXUS_FLOWS` | `true` | Observe the pods' flows with eBPF for `plexus observe`. Needs Linux 6.6 or later; elsewhere the agent reports the observer unavailable and pods are unaffected. |
+| `flows.enabled` | `PLEXUS_FLOWS` | `true` | Observe the pods' flows with eBPF for `plexus observe`. Needs Linux 6.6 or later; with `policy.enabled=false`, an agent that cannot load it reports the observer unavailable and pods are unaffected. |
+| `policy.enabled` | `PLEXUS_POLICY` | `true` | Enforce Kubernetes NetworkPolicy with eBPF ([network policy](network-policy.md)). Needs Linux 6.6 or later and the BPF file system at `/sys/fs/bpf`. An agent that cannot enforce exits, so its node stays `NotReady` instead of starting pods without their policies. |
 | `logging.level` | `PLEXUS_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug`, `trace`, or per-module filters such as `plexus_agent=debug,info`. |
 | `logging.format` | `PLEXUS_LOG_FORMAT` | `text` | `text` or `json` (one object per line). |
 | `metrics.enabled`, `metrics.port` | `PLEXUS_METRICS_ADDR` | `true`, `9965` (`0.0.0.0:9965`) | Serve `/metrics` and `/healthz` on every node; `off` disables them. |
