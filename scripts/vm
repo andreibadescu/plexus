@@ -73,7 +73,8 @@ case "${1-}" in
         echo "Test VM $profile is ready."
         ;;
     down) colima stop -p "$profile" ;;
-    delete) colima delete -p "$profile" --force ;;
+    # --data also removes its disk, which colima keeps otherwise (gigabytes of images).
+    delete) colima delete -p "$profile" --force --data ;;
     ssh)
         shift
         if [ "$local_host" = false ] && ! colima status -p "$profile" >/dev/null 2>&1; then

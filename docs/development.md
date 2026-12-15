@@ -38,6 +38,7 @@ scripts/vm up                         # create or start the VM, install kind and
 scripts/e2e --fresh                   # new 3-node cluster, build and install plexus, run every check
 scripts/cluster kubectl get pods -A   # kubectl inside the VM
 scripts/cluster down && scripts/vm down
+scripts/vm delete                     # remove the VM and its disk
 ```
 
 `scripts/image TAG` builds the image. The binaries compile in the dev container, with the
