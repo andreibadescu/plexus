@@ -74,6 +74,9 @@ enum Command {
         /// Only flows with this port at either end.
         #[arg(long)]
         port: Option<u16>,
+        /// Only flows network policies let through, or only those they dropped.
+        #[arg(long, value_enum)]
+        verdict: Option<flows::VerdictFilter>,
         /// How many recent flows to show.
         #[arg(long, default_value_t = 20, conflicts_with = "follow")]
         last: usize,
@@ -161,10 +164,11 @@ async fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             selector,
             protocol,
             port,
+            verdict,
             last,
             follow,
         } => {
-            let filter = flows::Filter::new(selector.as_deref(), *protocol, *port);
+            let filter = flows::Filter::new(selector.as_deref(), *protocol, *port, *verdict);
             observe(cli, &client, &nodes, &filter, *last, *follow).await
         }
         Command::Version { .. } => {
@@ -350,6 +354,8 @@ mod tests {
             "tcp",
             "--port",
             "8080",
+            "--verdict",
+            "dropped",
             "-f",
         ])
         .unwrap();
@@ -357,6 +363,7 @@ mod tests {
             selector,
             protocol,
             port,
+            verdict,
             follow,
             ..
         } = cli.command
@@ -366,6 +373,7 @@ mod tests {
         assert_eq!(selector.as_deref(), Some("web/client"));
         assert_eq!(protocol, Some(flows::ProtocolFilter::Tcp));
         assert_eq!(port, Some(8080));
+        assert_eq!(verdict, Some(flows::VerdictFilter::Dropped));
         assert!(follow);
         assert!(Cli::try_parse_from(["plexus", "observe", "--last", "5", "-f"]).is_err());
     }

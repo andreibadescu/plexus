@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
 use clap::ValueEnum;
-use plexus_api::{Direction, Endpoint, Flow, FlowEvent, PodName, Protocol};
+use plexus_api::{Direction, Endpoint, Flow, FlowEvent, PodName, Protocol, Verdict};
 
 use crate::view::NodeAgent;
 
@@ -16,6 +16,13 @@ pub(crate) enum ProtocolFilter {
     Tcp,
     Udp,
     Icmp,
+}
+
+/// A verdict to filter by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum VerdictFilter {
+    Forwarded,
+    Dropped,
 }
 
 /// Which flows to show.
@@ -29,14 +36,18 @@ pub(crate) struct Filter {
     pub(crate) protocol: Option<ProtocolFilter>,
     /// A port at either end.
     pub(crate) port: Option<u16>,
+    /// The verdict.
+    pub(crate) verdict: Option<VerdictFilter>,
 }
 
 impl Filter {
-    /// A filter from the command line: `NAMESPACE` or `NAMESPACE/POD`, a protocol and a port.
+    /// A filter from the command line: `NAMESPACE` or `NAMESPACE/POD`, a protocol, a port
+    /// and a verdict.
     pub(crate) fn new(
         selector: Option<&str>,
         protocol: Option<ProtocolFilter>,
         port: Option<u16>,
+        verdict: Option<VerdictFilter>,
     ) -> Self {
         let (namespace, pod) = match selector.map(|s| s.split_once('/').unwrap_or((s, ""))) {
             Some((namespace, pod)) => (
@@ -50,6 +61,7 @@ impl Filter {
             pod,
             protocol,
             port,
+            verdict,
         }
     }
 
@@ -74,7 +86,14 @@ impl Filter {
         let port = self
             .port
             .is_none_or(|port| flow.source.port == port || flow.destination.port == port);
-        pods && protocol && port
+        let verdict = self.verdict.is_none_or(|v| {
+            flow.verdict
+                == match v {
+                    VerdictFilter::Forwarded => Verdict::Forwarded,
+                    VerdictFilter::Dropped => Verdict::Dropped,
+                }
+        });
+        pods && protocol && port && verdict
     }
 }
 
@@ -151,13 +170,14 @@ pub(crate) fn time(time_ms: u64) -> String {
 }
 
 /// The table's header.
-pub(crate) const HEADER: [&str; 7] = [
+pub(crate) const HEADER: [&str; 8] = [
     "TIME (UTC)",
     "NODE",
     "DIRECTION",
     "SOURCE",
     "DESTINATION",
     "PROTO",
+    "VERDICT",
     "EVENT",
 ];
 
@@ -173,6 +193,10 @@ pub(crate) fn cells(flow: &Flow) -> Vec<String> {
         endpoint(&flow.source),
         endpoint(&flow.destination),
         flow.protocol.to_string(),
+        match flow.verdict {
+            Verdict::Forwarded => "forwarded".into(),
+            Verdict::Dropped => "dropped".into(),
+        },
         event(flow),
     ]
 }
@@ -194,13 +218,12 @@ pub(crate) fn line(cells: &[String], widths: &[usize]) -> String {
 /// Column widths for following: wide enough for the header, the nodes and typical endpoints.
 pub(crate) fn widths(nodes: &[NodeAgent]) -> Vec<usize> {
     let node = nodes.iter().map(|n| n.node.len()).max().unwrap_or(0);
-    vec![12, node.max(4), 9, 36, 36, 5, 5]
+    vec![12, node.max(4), 9, 36, 36, 5, 9, 5]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plexus_api::Verdict;
 
     fn flow(
         source: (&str, [u8; 4], u16),
@@ -233,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_select_flows_by_pod_protocol_and_port() {
+    fn filters_select_flows_by_pod_protocol_port_and_verdict() {
         let web = flow(
             ("web/client", [10, 244, 1, 2], 40000),
             ("db/server", [10, 244, 2, 2], 5432),
@@ -252,18 +275,19 @@ mod tests {
         let all = [&web, &dns, &ping];
         let shown = |filter: &Filter| all.iter().filter(|f| filter.matches(f)).count();
         assert_eq!(shown(&Filter::default()), 3);
-        assert_eq!(shown(&Filter::new(Some("web"), None, None)), 2);
+        assert_eq!(shown(&Filter::new(Some("web"), None, None, None)), 2);
         assert_eq!(
-            shown(&Filter::new(Some("db"), None, None)),
+            shown(&Filter::new(Some("db"), None, None, None)),
             1,
             "the destination's namespace counts"
         );
-        assert_eq!(shown(&Filter::new(Some("web/client"), None, None)), 2);
-        assert_eq!(shown(&Filter::new(Some("web/server"), None, None)), 0);
+        assert_eq!(shown(&Filter::new(Some("web/client"), None, None, None)), 2);
+        assert_eq!(shown(&Filter::new(Some("web/server"), None, None, None)), 0);
         assert_eq!(
             shown(&Filter::new(
                 Some("web/client"),
                 Some(ProtocolFilter::Tcp),
+                None,
                 None
             )),
             1
@@ -272,7 +296,8 @@ mod tests {
             shown(&Filter::new(
                 Some("web/client"),
                 Some(ProtocolFilter::Tcp),
-                Some(5432)
+                Some(5432),
+                None
             )),
             1
         );
@@ -280,18 +305,37 @@ mod tests {
             shown(&Filter::new(
                 Some("web/client"),
                 Some(ProtocolFilter::Tcp),
-                Some(53)
+                Some(53),
+                None
             )),
             0
         );
-        assert_eq!(shown(&Filter::new(None, None, Some(53))), 1);
+        assert_eq!(shown(&Filter::new(None, None, Some(53), None)), 1);
         assert_eq!(
-            shown(&Filter::new(None, Some(ProtocolFilter::Icmp), None)),
+            shown(&Filter::new(None, Some(ProtocolFilter::Icmp), None, None)),
             1
         );
         assert_eq!(
-            Filter::new(Some("web/client"), None, None).pod.as_deref(),
+            Filter::new(Some("web/client"), None, None, None)
+                .pod
+                .as_deref(),
             Some("client")
+        );
+        let mut refused = web.clone();
+        refused.verdict = Verdict::Dropped;
+        let all = [&web, &dns, &refused];
+        let shown = |filter: &Filter| all.iter().filter(|f| filter.matches(f)).count();
+        let verdict = |v| Filter::new(None, None, None, Some(v));
+        assert_eq!(shown(&verdict(VerdictFilter::Dropped)), 1);
+        assert_eq!(shown(&verdict(VerdictFilter::Forwarded)), 2);
+        assert_eq!(
+            shown(&Filter::new(
+                Some("web/client"),
+                Some(ProtocolFilter::Tcp),
+                Some(5432),
+                Some(VerdictFilter::Dropped)
+            )),
+            1
         );
     }
 
@@ -311,7 +355,8 @@ mod tests {
         assert_eq!(cells[0], "14:02:11.084");
         assert_eq!(cells[2], "egress");
         assert_eq!(cells[5], "TCP");
-        assert_eq!(cells[6], "SYN");
+        assert_eq!(cells[6], "forwarded");
+        assert_eq!(cells[7], "SYN");
         f.event = FlowEvent::Flags;
         f.tcp_flags = Some("FIN,ACK".into());
         f.packets = 6;
