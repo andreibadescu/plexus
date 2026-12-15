@@ -14,7 +14,8 @@ use crate::{CniError, ErrorCode, to_json};
 /// How long to wait for the agent.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// ADD: reserve an address and wire the pod. Undoes both on failure.
+/// ADD: reserve an address, wire the pod and wait until the agent has attached the datapath
+/// with the pod's network policies. Undoes everything on failure.
 ///
 /// # Errors
 ///
@@ -41,16 +42,38 @@ pub fn add(env: &Env, conf: &NetConf) -> Result<String, CniError> {
         gateway,
         mtu: conf.mtu,
     };
-    match datapath::setup(&setup) {
-        Ok(wired) => to_json(&AddResult::new(conf, &setup, &wired)),
+    let wired = match datapath::setup(&setup) {
+        Ok(wired) => wired,
         Err(e) => {
-            // Best effort: the runtime calls DEL after a failed ADD, which repeats both steps.
-            let _ = datapath::teardown(&names);
-            let _ = agent(conf, &Request::Release { attachment });
-            Err(CniError::new(ErrorCode::Datapath, "wiring the pod failed")
-                .with_details(e.to_string()))
+            undo(conf, &names, attachment);
+            return Err(CniError::new(ErrorCode::Datapath, "wiring the pod failed")
+                .with_details(e.to_string()));
+        }
+    };
+    // The pod's containers start after ADD returns, so they never run without their policies.
+    match agent(
+        conf,
+        &Request::Attach {
+            attachment: attachment.clone(),
+        },
+    ) {
+        Ok(Response::Attached) => to_json(&AddResult::new(conf, &setup, &wired)),
+        Ok(other) => {
+            undo(conf, &names, attachment);
+            Err(unexpected(&other))
+        }
+        Err(e) => {
+            undo(conf, &names, attachment);
+            Err(e)
         }
     }
+}
+
+/// Removes the interfaces and frees the address of a failed ADD. Best effort: the runtime
+/// calls DEL after a failed ADD, which repeats both steps.
+fn undo(conf: &NetConf, names: &Names, attachment: Attachment) {
+    let _ = datapath::teardown(names);
+    let _ = agent(conf, &Request::Release { attachment });
 }
 
 /// DEL: unwire the pod and free its address. Repeating it is harmless.
@@ -243,6 +266,53 @@ impl AddResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent that answers every request with `answer`.
+    fn fake_agent(name: &str, answer: &'static str) -> (NetConf, std::path::PathBuf) {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("plexus-cni-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().flatten() {
+                let mut request = Vec::new();
+                let _ = conn.read_to_end(&mut request);
+                let _ = conn.write_all(answer.as_bytes());
+            }
+        });
+        let conf = NetConf::parse(
+            format!(
+                r#"{{"cniVersion":"1.1.0","socket":"{}"}}"#,
+                socket.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        (conf, dir)
+    }
+
+    #[test]
+    fn an_agent_that_cannot_attach_yet_asks_to_retry() {
+        let (conf, dir) = fake_agent(
+            "unavailable",
+            r#"{"result":"error","kind":"unavailable","message":"the datapath is not ready"}"#,
+        );
+        let attach = Request::Attach {
+            attachment: Attachment {
+                container_id: "c".into(),
+                ifname: "eth0".into(),
+            },
+        };
+        let err = agent(&conf, &attach).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::TryAgainLater as u32);
+        assert_eq!(err.message(), "the datapath is not ready");
+        // STATUS reports an agent that is not ready as unavailable, code 50.
+        let err = status(&conf).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PluginNotAvailable as u32);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn add_result_matches_the_cni_format() {
