@@ -16,6 +16,8 @@ agent_patched=false
 caps_patched=false
 follower=
 paused_agent=
+policy_off=false
+other=plexus-e2e-other
 
 k() { kubectl --context kind-plexus "$@"; }
 pass() { passed=$((passed + 1)); echo "PASS | $1 | $2"; }
@@ -23,6 +25,10 @@ fail() { echo "FAIL | $1 | $2" >&2; exit 1; }
 
 cleanup() {
     docker rm -f plexus-e2e-echo >/dev/null 2>&1 || true
+    docker exec "$w1" ip netns del plexus-e2e-ghost >/dev/null 2>&1 || true
+    if [ "$policy_off" = true ]; then
+        k -n kube-system set env ds/plexus-agent -c agent PLEXUS_POLICY=true >/dev/null 2>&1 || true
+    fi
     [ -z "$follower" ] || kill "$follower" 2>/dev/null || true
     [ -z "$paused_agent" ] || docker exec "$w1" kill -CONT "$paused_agent" 2>/dev/null || true
     if [ "$caps_patched" = true ]; then
@@ -62,8 +68,40 @@ metric() { docker exec "$1" curl -sf "http://localhost:9965/metrics" | awk -v m=
 observed_all() { [ "$(metric "$1" plexus_flow_interfaces)" = "$(plx_links "$1")" ] && [ "$(metric "$1" plexus_flow_observer_up)" = 1 ]; }
 # plexus observe table rows: TIME NODE DIRECTION SOURCE DESTINATION PROTO EVENT...
 observe_to() { "$cli" observe "$ns" --protocol tcp --port "$2" --last 1000 2>/dev/null | awk -v dst="$1" 'NR > 1 && $5 == dst'; }
-caps() { printf '[{"op":"replace","path":"/spec/template/spec/containers/0/securityContext/capabilities/add","value":%s}]' "$1"; }
-restore_caps=$(caps '["NET_ADMIN","BPF"]')
+# caps CAPABILITIES MAX_UNAVAILABLE: the agents' capabilities, and how many may roll at once.
+caps() {
+    printf '[{"op":"replace","path":"/spec/template/spec/containers/0/securityContext/capabilities/add","value":%s},' "$1"
+    printf '{"op":"replace","path":"/spec/updateStrategy/rollingUpdate/maxUnavailable","value":%s}]' "$2"
+}
+restore_caps=$(caps '["NET_ADMIN","BPF"]' 1)
+# refused POD URL: the request gets no answer within 3 seconds.
+refused() { [ "$(k -n "$ns" exec "$1" -- wget -qO- -T 3 "$2" 2>/dev/null || echo "(no answer)")" = "(no answer)" ]; }
+# policy NAME YAML-SPEC: applies a network policy in the test namespace.
+policy() {
+    k apply -f - >/dev/null <<YAML
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: $1, namespace: $ns}
+spec:
+$2
+YAML
+}
+unpolicy() { k -n "$ns" delete networkpolicy "$@" --wait=true >/dev/null; }
+# pod_netns POD NODE [NAMESPACE]: the pod's network namespace, as a path the test VM can enter.
+pod_netns() {
+    sandbox=$(docker exec "$2" crictl pods --name "^$1\$" --namespace "${3:-$ns}" --state ready -q | head -1)
+    path=$(docker exec "$2" crictl inspectp "$sandbox" |
+        python3 -c 'import json, sys; print(next(n["path"] for n in json.load(sys.stdin)["info"]["runtimeSpec"]["linux"]["namespaces"] if n["type"] == "network"))')
+    echo "/proc/$(docker inspect -f '{{.State.Pid}}' "$2")/root$path"
+}
+# in_pod POD NODE COMMAND...: runs COMMAND from the test VM in the pod's network namespace.
+in_pod() {
+    netns=$(pod_netns "$1" "$2")
+    shift 2
+    sudo nsenter --net="$netns" "$@"
+}
+# udp_probe POD NODE HOST PORT: answered, refused or timeout.
+udp_probe() { in_pod "$1" "$2" python3 "$dir/tests/e2e/frames.py" - udp "$4" "$3"; }
 
 # pod NAME NODE ARGS: an agnhost pod pinned to NODE.
 pod() {
@@ -102,19 +140,37 @@ pass "Nodes become Ready after install" "3 of 3 nodes Ready"
 k -n kube-system wait --for=condition=Ready pod -l k8s-app=kube-dns --timeout=180s >/dev/null
 
 echo "== Workloads"
-k delete namespace "$ns" --ignore-not-found --wait=true >/dev/null
+k delete namespace "$ns" "$other" --ignore-not-found --wait=true >/dev/null
 k create namespace "$ns" >/dev/null
-pod server-a "$w1" '"netexec", "--http-port=8080"'
-pod server-b "$w2" '"netexec", "--http-port=8080"'
-pod client-a "$w1" '"pause"'
-k apply -f - >/dev/null <<YAML
+# server NAME NODE: agnhost netexec answering HTTP on TCP 8080 ("http") and UDP 8081 ("udp").
+server() {
+    k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $1
+  namespace: $ns
+  labels: {app: $1}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $2}
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: main
+      image: $agnhost
+      args: ["netexec", "--http-port=8080", "--udp-port=8081"]
+      ports: [{name: http, containerPort: 8080}, {name: udp, containerPort: 8081, protocol: UDP}]
+---
 apiVersion: v1
 kind: Service
-metadata: {name: server-b, namespace: $ns}
+metadata: {name: $1, namespace: $ns}
 spec:
-  selector: {app: server-b}
+  selector: {app: $1}
   ports: [{port: 8080}]
 YAML
+}
+server server-a "$w1"
+server server-b "$w2"
+pod client-a "$w1" '"pause"'
 k -n "$ns" wait --for=condition=Ready pod --all --timeout=180s >/dev/null
 
 echo "== Checks"
@@ -207,14 +263,14 @@ fetch client-a "http://$(pod_ip server-b):8080/hostname" >/dev/null
 # The newest SYN client-a sent to server-b, and the same connection arriving on server-b's node.
 syn_seen() {
     rows=$(observe_to "$sb" 8080)
-    src=$(echo "$rows" | awk -v n="$w1" -v c="$ns/client-a:" '$2 == n && $3 == "egress" && index($4, c) == 1 && $7 == "SYN" { s = $4 } END { print s }')
-    [ -n "$src" ] && echo "$rows" | awk -v n="$w2" -v s="$src" '$2 == n && $3 == "ingress" && $4 == s && $7 == "SYN" { ok = 1 } END { exit !ok }'
+    src=$(echo "$rows" | awk -v n="$w1" -v c="$ns/client-a:" '$2 == n && $3 == "egress" && index($4, c) == 1 && $8 == "SYN" { s = $4 } END { print s }')
+    [ -n "$src" ] && echo "$rows" | awk -v n="$w2" -v s="$src" '$2 == n && $3 == "ingress" && $4 == s && $8 == "SYN" { ok = 1 } END { exit !ok }'
 }
 retry 20 syn_seen || fail "A connection between pods on different nodes is observed on both nodes" "rows to $sb: $(observe_to "$sb" 8080 | tail -5)"
 pass "A connection between pods on different nodes is observed on both nodes" "$src -> $sb: SYN egress on $w1 and ingress on $w2"
 
 fin_seen() {
-    fin=$(observe_to "$sb" 8080 | awk -v n="$w1" -v s="$src" '$2 == n && $3 == "egress" && $4 == s && $7 ~ /^FIN/ && $8 ~ /^\([0-9]+$/ && $10 > 0 { print $7, $8, $9, $10, $11 }' | tail -1)
+    fin=$(observe_to "$sb" 8080 | awk -v n="$w1" -v s="$src" '$2 == n && $3 == "egress" && $4 == s && $8 ~ /^FIN/ && $9 ~ /^\([0-9]+$/ && $11 > 0 { print $8, $9, $10, $11, $12 }' | tail -1)
     [ -n "$fin" ]
 }
 retry 20 fin_seen || fail "The end of a connection is reported" "no FIN with counts for $src"
@@ -225,7 +281,7 @@ follower=$!
 following() { grep -q 'following flows on 3 nodes' "$dir/follow.err"; }
 retry 30 following || fail "Following shows new flows" "never followed: $(cat "$dir/follow.err")"
 fetch client-a "http://$(pod_ip server-a):8080/hostname" >/dev/null
-followed() { awk -v c="$ns/client-a:" -v d="$ns/server-a:8080" 'index($4, c) == 1 && $5 == d && $7 == "SYN" { ok = 1 } END { exit !ok }' "$dir/follow.out"; }
+followed() { awk -v c="$ns/client-a:" -v d="$ns/server-a:8080" 'index($4, c) == 1 && $5 == d && $8 == "SYN" { ok = 1 } END { exit !ok }' "$dir/follow.out"; }
 retry 20 followed || fail "Following shows new flows" "no SYN to server-a in: $(tail -5 "$dir/follow.out")"
 kill "$follower" 2>/dev/null || true
 follower=
@@ -247,7 +303,7 @@ client_if=$("$cli" endpoints "$ns" | awk '$2 == "client-a" { print $5 }')
 w1_pid=$(docker inspect -f '{{.State.Pid}}' "$w1")
 frames() { sudo nsenter --target "$w1_pid" --net python3 "$dir/tests/e2e/frames.py" "$client_if" "$@" >/dev/null; }
 # Direction and event of the flows observed on w1 from 192.0.2.1:PORT.
-crafted() { "$cli" observe --port "$1" --last 1000 2>/dev/null | awk -v n="$w1" -v s="192.0.2.1:$1" 'NR > 1 && $2 == n && $4 == s { print $3, $7 }'; }
+crafted() { "$cli" observe --port "$1" --last 1000 2>/dev/null | awk -v n="$w1" -v s="192.0.2.1:$1" 'NR > 1 && $2 == n && $4 == s { print $3, $8 }'; }
 frames short 40002
 frames tagged 40003
 frames syn 40001
@@ -281,6 +337,177 @@ if [ "${lost_after:-0}" -le "${lost_before:-0}" ] || [ "$took" -gt 2000 ]; then
 fi
 pass "Lost events reach the metric within seconds" "8,000 new flows on $client_if while $w1's agent was paused: plexus_flow_events_lost_total $lost_before -> $lost_after, $took ms after it resumed"
 
+echo "== Network policy"
+k label namespace "$ns" team=e2e >/dev/null
+k -n "$ns" label pod client-a role=client >/dev/null
+pod client-b "$w2" '"pause"'
+k create namespace "$other" >/dev/null
+k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: outsider, namespace: $other, labels: {role: client}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $w1}
+  terminationGracePeriodSeconds: 1
+  containers: [{name: main, image: $agnhost, args: ["pause"]}]
+YAML
+k -n "$ns" wait --for=condition=Ready pod/client-b --timeout=120s >/dev/null
+k -n "$other" wait --for=condition=Ready pod/outsider --timeout=120s >/dev/null
+sa=$(pod_ip server-a)
+sb_ip=$(pod_ip server-b)
+reaches() { [ "$(fetch "$1" "$2")" != "(no answer)" ]; }
+outsider_refused() { [ "$(k -n "$other" exec outsider -- wget -qO- -T 3 "$1" 2>/dev/null || echo "(no answer)")" = "(no answer)" ]; }
+[ "$(udp_probe client-a "$w1" "$sa" 8081)" = answered ] || fail "Named ports and protocols are honoured" "server-a's UDP 8081 does not answer without a policy"
+
+policy deny-server-a '  podSelector: {matchLabels: {app: server-a}}
+  policyTypes: [Ingress]'
+retry 20 refused client-a "http://$sa:8080/hostname" || fail "A default-deny policy refuses new connections" "client-a still reaches server-a"
+pass "A default-deny policy refuses new connections" "deny-all ingress on server-a: client-a's request to $sa:8080 got no answer in 3 s"
+got=$(docker exec "$w1" curl -s -m 3 "http://$sa:8080/hostname" || true)
+[ "$got" = server-a ] || fail "The pod's node can always reach it" "$w1 got '$got' from server-a"
+pass "The pod's node can always reach it" "under deny-all, $w1 itself got '$got' from server-a"
+got=$(fetch client-a "http://$sb_ip:8080/hostname")
+[ "$got" = server-b ] || fail "Pods no policy selects accept every connection" "client-a -> server-b got '$got'"
+pass "Pods no policy selects accept every connection" "under the policy on server-a, client-a -> server-b answered $got"
+dropped_seen() {
+    row=$("$cli" observe "$ns" --port 8080 --verdict dropped --last 1000 2>/dev/null |
+        awk -v n="$w1" -v d="$ns/server-a:8080" -v c="$ns/client-a:" 'NR > 1 && $2 == n && $3 == "ingress" && index($4, c) == 1 && $5 == d && $7 == "dropped" && $8 == "SYN"' | tail -1)
+    [ -n "$row" ]
+}
+retry 20 dropped_seen || fail "Dropped connections show in flows" "no dropped SYN to server-a in plexus observe"
+pass "Dropped connections show in flows" "plexus observe --verdict dropped: $(echo "$row" | awk '{ print $2, $3, $4, "->", $5, $7, $8 }')"
+
+policy deny-server-a '  podSelector: {matchLabels: {app: server-a}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{namespaceSelector: {matchLabels: {team: e2e}}, podSelector: {matchLabels: {role: client}}}]
+      ports: [{port: http}]'
+drops_before=$(metric "$w1" 'plexus_policy_drops_total{direction="ingress"}')
+retry 20 reaches client-a "http://$sa:8080/hostname" || fail "Ingress is allowed by pod and namespace labels" "client-a cannot reach server-a"
+refused client-b "http://$sa:8080/hostname" || fail "Ingress is allowed by pod and namespace labels" "client-b reached server-a"
+outsider_refused "http://$sa:8080/hostname" || fail "Ingress is allowed by pod and namespace labels" "the outsider reached server-a"
+pass "Ingress is allowed by pod and namespace labels" "from role=client in team=e2e: client-a answered; client-b (no role) and $other/outsider (namespace unlabelled) got no answer"
+udp=$(udp_probe client-a "$w1" "$sa" 8081)
+[ "$udp" = timeout ] || fail "Named ports and protocols are honoured" "UDP 8081 under a TCP http-only rule: $udp"
+pass "Named ports and protocols are honoured" "only TCP port \"http\" allowed: client-a reached TCP 8080; UDP 8081 timed out (it answered before the policy)"
+isolated=$(metric "$w1" 'plexus_policy_isolated_pods{direction="ingress"}')
+rules=$(metric "$w1" plexus_policy_rules)
+syncs=$(metric "$w1" 'plexus_policy_syncs_total{result="ok"}')
+drops_after=$(metric "$w1" 'plexus_policy_drops_total{direction="ingress"}')
+if [ "$isolated" != 1 ] || [ "${rules:-0}" -le 0 ] || [ "${syncs:-0}" -le 0 ] || [ "${drops_after:-0}" -le "${drops_before:-0}" ]; then
+    fail "Policy metrics are exposed" "isolated $isolated, rules $rules, syncs $syncs, ingress drops $drops_before -> $drops_after"
+fi
+pass "Policy metrics are exposed" "$w1 /metrics: $syncs ok syncs, $isolated pod isolated for ingress, $rules rules, ingress drops $drops_before -> $drops_after"
+
+policy deny-server-a '  podSelector: {matchLabels: {app: server-a}}
+  policyTypes: [Ingress]
+  ingress: [{from: [{podSelector: {matchLabels: {role: client}}}], ports: [{port: 8000, endPort: 8100}]}]'
+retry 20 reaches client-a "http://$sa:8080/hostname" || fail "Port ranges are honoured" "8000-8100 does not let 8080 through"
+policy deny-server-a '  podSelector: {matchLabels: {app: server-a}}
+  policyTypes: [Ingress]
+  ingress: [{from: [{podSelector: {matchLabels: {role: client}}}], ports: [{port: 8081, endPort: 8100}]}]'
+retry 20 refused client-a "http://$sa:8080/hostname" || fail "Port ranges are honoured" "8081-8100 lets 8080 through"
+pass "Port ranges are honoured" "TCP 8000-8100: client-a reached 8080; TCP 8081-8100: no answer"
+unpolicy deny-server-a
+
+policy client-egress '  podSelector: {matchLabels: {app: client-a}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to: [{podSelector: {matchLabels: {app: server-b}}}]
+      ports: [{port: 8080}]'
+by_name() { [ "$(fetch client-a "http://server-b.$ns:8080/hostname")" = server-b ]; }
+retry 20 by_name || fail "Egress through a Service follows its backends" "client-a cannot reach server-b by name"
+refused client-a "http://server-a.$ns:8080/hostname" || fail "Egress through a Service follows its backends" "client-a reached server-a's Service"
+refused client-a "http://$sa:8080/hostname" || fail "Egress through a Service follows its backends" "client-a reached server-a's address"
+pass "Egress through a Service follows its backends" "egress to DNS and server-b's pods: server-b.$ns:8080 answered by name; server-a.$ns:8080 and $sa:8080 got no answer"
+
+policy client-egress "  podSelector: {matchLabels: {app: client-a}}
+  policyTypes: [Egress]
+  egress: [{to: [{ipBlock: {cidr: 10.244.0.0/16, except: [$sa/32]}}]}]"
+retry 20 refused client-a "http://$sa:8080/hostname" || fail "Address blocks with exceptions are honoured" "client-a reached server-a"
+got=$(fetch client-a "http://$sb_ip:8080/hostname")
+[ "$got" = server-b ] || fail "Address blocks with exceptions are honoured" "client-a -> server-b got '$got'"
+pass "Address blocks with exceptions are honoured" "egress to 10.244.0.0/16 except $sa/32: server-b answered, server-a did not"
+unpolicy client-egress
+
+policy server-closed '  podSelector: {matchLabels: {app: server-a}}
+  policyTypes: [Ingress, Egress]
+  ingress: [{from: [{podSelector: {matchLabels: {app: client-a}}}]}]'
+retry 20 reaches client-a "http://$sa:8080/hostname" || fail "Replies to allowed connections pass" "client-a got no answer from server-a"
+pass "Replies to allowed connections pass" "server-a allows ingress from client-a and no egress: client-a's request got '$(fetch client-a "http://$sa:8080/hostname")'"
+unpolicy server-closed
+
+[ "$(udp_probe client-a "$w1" "$sb_ip" 9)" = refused ] || fail "Errors about allowed connections pass" "no port-unreachable from server-b without a policy"
+policy client-closed '  podSelector: {matchLabels: {app: client-a}}
+  policyTypes: [Ingress]'
+client_isolated() { [ "$(metric "$w1" 'plexus_policy_isolated_pods{direction="ingress"}')" = 1 ]; }
+retry 20 client_isolated || fail "Errors about allowed connections pass" "client-a is not isolated on $w1"
+udp=$(udp_probe client-a "$w1" "$sb_ip" 9)
+[ "$udp" = refused ] || fail "Errors about allowed connections pass" "UDP to server-b:9 under deny-all ingress: $udp"
+pass "Errors about allowed connections pass" "client-a allows no ingress: its UDP datagram to $sb_ip:9 came back refused by server-b's ICMP port-unreachable"
+unpolicy client-closed
+
+syncs_before=$(metric "$w1" 'plexus_policy_syncs_total{result="ok"}')
+policy isolated-egress '  podSelector: {matchLabels: {isolated: "yes"}}
+  policyTypes: [Egress]'
+# The policy is handled once the agent has synced after it: Kubernetes promises isolation
+# from the first packet only for pods created after that.
+synced_since() { [ "$(metric "$w1" 'plexus_policy_syncs_total{result="ok"}')" -gt "${syncs_before:-0}" ]; }
+retry 20 synced_since || fail "A new pod is isolated before it starts" "no policy sync on $w1"
+sleep 1
+for p in starter:yes starter-free:no; do
+    k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: ${p%%:*}, namespace: $ns, labels: {isolated: "${p#*:}"}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $w1}
+  restartPolicy: Never
+  containers: [{name: main, image: $agnhost, args: ["connect", "$sb_ip:8080", "--timeout=5s"]}]
+YAML
+done
+finished() { case "$(k -n "$ns" get pod "$1" -o jsonpath='{.status.phase}')" in Succeeded | Failed) true ;; *) false ;; esac; }
+both_finished() { finished starter && finished starter-free; }
+retry 90 both_finished || fail "A new pod is isolated before it starts" "the connecting pods did not finish"
+isolated_phase=$(k -n "$ns" get pod starter -o jsonpath='{.status.phase}')
+free_phase=$(k -n "$ns" get pod starter-free -o jsonpath='{.status.phase}')
+if [ "$isolated_phase" != Failed ] || [ "$free_phase" != Succeeded ]; then
+    fail "A new pod is isolated before it starts" "isolated pod $isolated_phase, unlabelled pod $free_phase"
+fi
+pass "A new pod is isolated before it starts" "agnhost connect $sb_ip:8080 as the first action: the pod under egress deny-all $isolated_phase ($(k -n "$ns" logs starter 2>&1 | tail -1)), the same pod unlabelled $free_phase"
+k -n "$ns" delete pod starter starter-free --wait=false >/dev/null
+unpolicy isolated-egress
+
+in_pod client-a "$w1" python3 "$dir/tests/e2e/frames.py" eth0 spoof 40100 "$sb_ip" "$sa" >/dev/null
+spoof_seen() {
+    row=$("$cli" observe --port 40100 --verdict dropped --last 1000 2>/dev/null |
+        awk -v n="$w1" 'NR > 1 && $2 == n && $3 == "egress" && $4 ~ /server-b:40100$/ && $7 == "dropped"' | tail -1)
+    [ -n "$row" ]
+}
+retry 20 spoof_seen || fail "A pod cannot send with another pod's address" "no dropped SYN from server-b's address on $w1"
+pass "A pod cannot send with another pod's address" "a SYN with source $sb_ip:40100 sent from client-a's eth0: $(echo "$row" | awk '{ print $2, $3, $4, "->", $5, $7 }')"
+
+links_before=$(plx_links "$w1")
+ghost=$(docker exec "$w1" sh -c 'ip netns del plexus-e2e-ghost 2>/dev/null; ip netns add plexus-e2e-ghost
+echo "{\"cniVersion\":\"1.1.0\",\"name\":\"plexus\",\"type\":\"plexus\"}" |
+    CNI_COMMAND=ADD CNI_CONTAINERID=plexus-e2e-ghost CNI_NETNS=/var/run/netns/plexus-e2e-ghost CNI_IFNAME=eth0 \
+    CNI_ARGS="K8S_POD_NAMESPACE=plexus-e2e;K8S_POD_NAME=ghost" CNI_PATH=/opt/cni/bin /opt/cni/bin/plexus
+echo " exit=$?"
+ip netns del plexus-e2e-ghost' 2>/dev/null)
+code=$(echo "$ghost" | python3 -c 'import json, sys; print(json.JSONDecoder().raw_decode(sys.stdin.read())[0].get("code"))' 2>/dev/null || echo none)
+leftover=$(docker exec "$w1" sh -c 'grep -c plexus-e2e-ghost /var/lib/plexus/ipam.json || true')
+if [ "$code" != 11 ] || [ "$leftover" != 0 ] || [ "$(plx_links "$w1")" != "$links_before" ] || echo "$ghost" | grep -q ' exit=0'; then
+    fail "ADD fails until the datapath is attached" "ADD for an unknown pod: $ghost; leases left: $leftover; pod interfaces $links_before -> $(plx_links "$w1")"
+fi
+pass "ADD fails until the datapath is attached" "ADD for plexus-e2e/ghost, unknown to the API: CNI error $code, no lease or interface left on $w1"
+
+# Kept for the checks below: server-a refuses new connections while the agents change.
+policy deny-server-a '  podSelector: {matchLabels: {app: server-a}}
+  policyTypes: [Ingress]'
+retry 20 refused client-a "http://$sa:8080/hostname" || fail "Policy holds while the agent is away" "deny-all on server-a not enforced"
+
 docker exec "$w1" ip route add 10.244.250.0/24 via "$(node_ip "$w2")" proto 112
 stale_gone() { [ -z "$(docker exec "$w1" ip -4 route show 10.244.250.0/24)" ]; }
 retry 60 stale_gone || fail "Stale routes are removed" "10.244.250.0/24 still present after 60s"
@@ -311,14 +538,28 @@ pass "Agent restart keeps pod addresses" "after restarting $w2's agent server-b 
 # The restarted agent's flows are new, so a SYN on w2 to server-b comes from after the restart.
 retry 60 observed_all "$w2" || fail "A restarted agent observes existing pods" "$w2 observes $(metric "$w2" plexus_flow_interfaces) of $(plx_links "$w2") pod interfaces"
 fetch client-a "http://$server_b:8080/hostname" >/dev/null
-syn_after_restart() { observe_to "$sb" 8080 | awk -v n="$w2" '$2 == n && $3 == "ingress" && $7 == "SYN" { ok = 1 } END { exit !ok }'; }
+syn_after_restart() { observe_to "$sb" 8080 | awk -v n="$w2" '$2 == n && $3 == "ingress" && $8 == "SYN" { ok = 1 } END { exit !ok }'; }
 retry 20 syn_after_restart || fail "A restarted agent observes existing pods" "no SYN to server-b on $w2 after the restart"
 pass "A restarted agent observes existing pods" "$w2 observes all $(plx_links "$w2") pod interfaces again; a new connection to server-b was observed there"
 
+# Without BPF and with policy on, the agents refuse to start: all of them at once, since
+# none would become ready for the rollout to go on.
 caps_patched=true
-k -n kube-system patch ds plexus-agent --type json -p "$(caps '["NET_ADMIN"]')" >/dev/null
+k -n kube-system patch ds plexus-agent --type json -p "$(caps '["NET_ADMIN"]' '"100%"')" >/dev/null
+none_ready() { [ "$(k get nodes --no-headers | awk '$2 == "Ready"' | wc -l)" -eq 0 ]; }
+retry 180 none_ready || fail "An agent that cannot enforce policy keeps its node NotReady" "nodes: $(k get nodes --no-headers | awk '{ print $1, $2 }' | tr '\n' ' ')"
+ready_agents=$(k -n kube-system get pods -l app.kubernetes.io/name=plexus-agent -o jsonpath='{range .items[*]}{.status.containerStatuses[0].ready}{"\n"}{end}' | grep -c true || true)
+[ "$ready_agents" = 0 ] || fail "An agent that cannot enforce policy keeps its node NotReady" "$ready_agents agents ready without BPF"
+refused client-a "http://$sa:8080/hostname" || fail "An agent that cannot enforce policy keeps its node NotReady" "client-a reached server-a while the agents were down"
+got=$(fetch client-a "http://$server_b:8080/hostname")
+[ "$got" = server-b ] || fail "An agent that cannot enforce policy keeps its node NotReady" "client-a -> server-b got '$got'"
+why=$(k -n kube-system logs ds/plexus-agent --previous --tail=1 2>/dev/null | grep -o 'network policies cannot be enforced[^"]*' | head -1 | cut -c1-60)
+pass "An agent that cannot enforce policy keeps its node NotReady" "without BPF, policy on: 0 of 3 nodes Ready, 0 agents ready (${why:-no log}); client-a -> server-a still refused, -> server-b answered"
+
+policy_off=true
+k -n kube-system set env ds/plexus-agent -c agent PLEXUS_POLICY=false >/dev/null
 k -n kube-system rollout status ds/plexus-agent --timeout=180s >/dev/null
-k wait --for=condition=Ready nodes --all --timeout=60s >/dev/null || fail "An observer that cannot load leaves pod networking working" "a node is not Ready"
+k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null || fail "An observer that cannot load leaves pod networking working" "a node is not Ready"
 got=$(fetch client-a "http://$server_b:8080/hostname")
 [ "$got" = server-b ] || fail "An observer that cannot load leaves pod networking working" "client-a -> server-b got '$got'"
 unavailable() { [ "$(metric "$w1" plexus_flow_observer_up)" = 0 ]; }
@@ -327,10 +568,18 @@ out=$("$cli" observe 2>&1) && fail "An observer that cannot load leaves pod netw
 count=$(echo "$out" | grep -c 'the flow observer is unavailable' || true)
 [ "$count" = 3 ] || fail "An observer that cannot load leaves pod networking working" "$count nodes unavailable: $out"
 reason=$(echo "$out" | grep -m1 'unavailable' | sed 's/.*unavailable: //' | cut -c1-80)
+pass "An observer that cannot load leaves pod networking working" "without BPF, policy off: nodes Ready, client-a -> server-b answered; plexus observe exit 1, 3 nodes unavailable ($reason)"
+got=$(fetch client-a "http://$sa:8080/hostname")
+[ "$got" = server-a ] || fail "Turning policy off removes enforcement" "client-a -> server-a got '$got' with policy off"
+pass "Turning policy off removes enforcement" "agents started with policy.enabled=false removed the pinned datapath: client-a -> server-a answered $got despite deny-server-a"
+
 k -n kube-system patch ds plexus-agent --type json -p "$restore_caps" >/dev/null
+k -n kube-system set env ds/plexus-agent -c agent PLEXUS_POLICY=true >/dev/null
 caps_patched=false
+policy_off=false
 k -n kube-system rollout status ds/plexus-agent --timeout=180s >/dev/null
-pass "An observer that cannot load leaves pod networking working" "without BPF: nodes Ready, client-a -> server-b answered; plexus observe exit 1, 3 nodes unavailable ($reason)"
+k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
+retry 30 refused client-a "http://$sa:8080/hostname" || fail "A default-deny policy refuses new connections" "not enforced again after the agents came back"
 
 for verb in DEL DEL STATUS; do
     docker exec "$w1" sh -c "echo '{\"cniVersion\":\"1.1.0\",\"name\":\"plexus\",\"type\":\"plexus\"}' |
@@ -343,6 +592,10 @@ agent_patched=true
 k -n kube-system patch ds plexus-agent --type merge \
     -p '{"spec":{"template":{"spec":{"nodeSelector":{"plexus.dev/e2e":"no-agent"}}}}}' >/dev/null
 retry 60 agents_gone || fail "Pods wait for the agent" "agents still running"
+refused client-a "http://$sa:8080/hostname" || fail "Policy holds while the agent is away" "client-a reached server-a without agents"
+got=$(fetch client-a "http://$(pod_ip server-b):8080/hostname")
+[ "$got" = server-b ] || fail "Policy holds while the agent is away" "client-a -> server-b got '$got' without agents"
+pass "Policy holds while the agent is away" "no agent on any node: client-a -> server-a still refused by the pinned programs, client-a -> server-b answered $got"
 pod waiter "$w1" '"pause"'
 sleep 20
 phase=$(k -n "$ns" get pod waiter -o jsonpath='{.status.phase}')
@@ -360,5 +613,5 @@ k -n "$ns" wait --for=condition=Ready pod/waiter --timeout=240s >/dev/null ||
     fail "Pods wait for the agent" "waiter did not start after the agent returned"
 pass "Pods wait for the agent" "without an agent: phase $phase; events: ${events:-none}; node: ${node_msg:-none}; then Running"
 
-k delete namespace "$ns" --wait=false >/dev/null
+k delete namespace "$ns" "$other" --wait=false >/dev/null
 echo "All $passed checks passed."

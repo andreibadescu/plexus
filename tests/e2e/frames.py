@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes crafted frames onto the host side of a pod's veth for the flow observer checks.
+"""Crafted packets for the datapath checks.
 
 Usage: frames.py INTERFACE KIND PORT [COUNT]
 
@@ -9,9 +9,18 @@ Usage: frames.py INTERFACE KIND PORT [COUNT]
   flood   COUNT UDP packets from 192.0.2.1 to 192.0.2.2:9, from source port PORT upwards,
           each a new flow
 
-Run it as root in the node's network namespace. The frames leave through the interface's
-egress hook, where the observer's flow_to_pod program sees them, and reach the pod, which
-drops them: they are addressed to another MAC and to TEST-NET-1 addresses.
+Run these as root in the node's network namespace on the host side of a pod's veth. The
+frames leave through the interface's egress hook, where the to_pod program sees them, and
+reach the pod, which drops them: they are addressed to another MAC and to TEST-NET-1.
+
+Usage in a pod's network namespace:
+
+  frames.py eth0 spoof PORT SOURCE DESTINATION
+          a TCP SYN from SOURCE:PORT to DESTINATION:8080 out of the pod's interface, where
+          the from_pod program sees it on the host side
+  frames.py - udp PORT HOST [MESSAGE]
+          sends MESSAGE (default "hostname") to HOST:PORT over UDP and prints "answered",
+          "refused" (an ICMP port-unreachable error arrived) or "timeout"
 """
 
 import socket
@@ -31,14 +40,14 @@ def checksum(data):
     return ~total & 0xFFFF
 
 
-def ipv4(protocol, payload):
-    header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 0, 0, 64, protocol, 0, SRC, DST)
+def ipv4(protocol, payload, src=SRC, dst=DST):
+    header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 0, 0, 64, protocol, 0, src, dst)
     return header[:10] + struct.pack("!H", checksum(header)) + header[12:] + payload
 
 
-def tcp_syn(sport, data_offset):
+def tcp_syn(sport, data_offset, dport=80):
     # 20 bytes whatever the data offset says, so the program can read up to the flags.
-    return struct.pack("!HHIIBBHHH", sport, 80, 1, 0, data_offset << 4, 0x02, 65535, 0, 0)
+    return struct.pack("!HHIIBBHHH", sport, dport, 1, 0, data_offset << 4, 0x02, 65535, 0, 0)
 
 
 def udp(sport):
@@ -51,10 +60,30 @@ def ethernet(payload, vlan=None):
     return DST_MAC + SRC_MAC + struct.pack("!HHH", 0x8100, vlan, 0x0800) + payload
 
 
+def udp_probe(port, host, message):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(3)
+        sock.connect((host, port))
+        try:
+            sock.send(message.encode())
+            sock.recv(1024)
+            print("answered")
+        except ConnectionRefusedError:
+            print("refused")
+        except TimeoutError:
+            print("timeout")
+
+
 def main():
     interface, kind, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
-    count = int(sys.argv[4]) if len(sys.argv) > 4 else 1
-    if kind == "syn":
+    if kind == "udp":
+        udp_probe(port, sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else "hostname")
+        return
+    count = int(sys.argv[4]) if len(sys.argv) > 4 and kind == "flood" else 1
+    if kind == "spoof":
+        src, dst = socket.inet_aton(sys.argv[4]), socket.inet_aton(sys.argv[5])
+        frames = [ethernet(ipv4(6, tcp_syn(port, 5, dport=8080), src=src, dst=dst))]
+    elif kind == "syn":
         frames = [ethernet(ipv4(6, tcp_syn(port, 5)))]
     elif kind == "short":
         frames = [ethernet(ipv4(6, tcp_syn(port, 4)))]
