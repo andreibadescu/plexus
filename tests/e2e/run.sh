@@ -15,6 +15,7 @@ passed=0
 agent_patched=false
 caps_patched=false
 follower=
+paused_agent=
 
 k() { kubectl --context kind-plexus "$@"; }
 pass() { passed=$((passed + 1)); echo "PASS | $1 | $2"; }
@@ -23,6 +24,7 @@ fail() { echo "FAIL | $1 | $2" >&2; exit 1; }
 cleanup() {
     docker rm -f plexus-e2e-echo >/dev/null 2>&1 || true
     [ -z "$follower" ] || kill "$follower" 2>/dev/null || true
+    [ -z "$paused_agent" ] || docker exec "$w1" kill -CONT "$paused_agent" 2>/dev/null || true
     if [ "$caps_patched" = true ]; then
         k -n kube-system patch ds plexus-agent --type json -p "$restore_caps" >/dev/null 2>&1 || true
     fi
@@ -236,6 +238,48 @@ if [ "$(metric "$w1" plexus_flow_observer_up)" != 1 ] || [ "$(metric "$w1" plexu
 fi
 pass "Flow metrics are exposed" "$w1 /metrics: observer up, $(plx_links "$w1") of $(plx_links "$w1") pod interfaces observed, $events events"
 pass "Pods connect while observed" "every pod interface observed on all 3 nodes while same-node, cross-node, service and egress checks passed"
+
+echo "== Frames the observer skips, lost events"
+# Crafted frames (frames.py) written onto the host side of client-a's veth in w1's network
+# namespace. They leave through its egress hook and the pod drops them. Their TEST-NET-1
+# source, 192.0.2.1, and source port identify them.
+client_if=$("$cli" endpoints "$ns" | awk '$2 == "client-a" { print $5 }')
+w1_pid=$(docker inspect -f '{{.State.Pid}}' "$w1")
+frames() { sudo nsenter --target "$w1_pid" --net python3 "$dir/tests/e2e/frames.py" "$client_if" "$@" >/dev/null; }
+# Direction and event of the flows observed on w1 from 192.0.2.1:PORT.
+crafted() { "$cli" observe --port "$1" --last 1000 2>/dev/null | awk -v n="$w1" -v s="192.0.2.1:$1" 'NR > 1 && $2 == n && $4 == s { print $3, $7 }'; }
+frames short 40002
+frames tagged 40003
+frames syn 40001
+# The programs run as each frame is sent, so once the last SYN shows, the others were seen.
+syn_crafted() { [ "$(crafted 40001)" = "ingress SYN" ]; }
+retry 20 syn_crafted || fail "A TCP header shorter than 20 bytes is not reported" "the well-formed SYN from 192.0.2.1:40001 was not observed: $(crafted 40001)"
+short=$(crafted 40002)
+[ -z "$short" ] || fail "A TCP header shorter than 20 bytes is not reported" "the SYN with data offset 4 was observed: $short"
+pass "A TCP header shorter than 20 bytes is not reported" "on $client_if ($w1): no flow for the SYN with data offset 4 from 192.0.2.1:40002; the well-formed SYN from :40001 showed as ingress SYN"
+tagged=$(crafted 40003)
+[ -z "$tagged" ] || fail "Tagged frames are not reported" "the tagged SYN was observed: $tagged"
+pass "Tagged frames are not reported" "on $client_if ($w1): no flow for the SYN behind 802.1Q tag 100 from 192.0.2.1:40003"
+
+# Pause w1's agent so the ring buffer (about 5,400 events) overflows, then time the metric.
+ms() { date +%s%3N; }
+lost_before=$(metric "$w1" plexus_flow_events_lost_total)
+agent_id=$(docker exec "$w1" crictl ps --name '^agent$' --label io.kubernetes.pod.namespace=kube-system --state running -q | head -1)
+agent_pid=$(docker exec "$w1" crictl inspect --output go-template --template '{{.info.pid}}' "$agent_id")
+paused_agent=$agent_pid
+docker exec "$w1" kill -STOP "$agent_pid"
+frames flood 20000 8000
+docker exec "$w1" kill -CONT "$agent_pid"
+paused_agent=
+resumed=$(ms)
+lost_rose() { [ "$(metric "$w1" plexus_flow_events_lost_total)" -gt "${lost_before:-0}" ]; }
+until lost_rose || [ $(($(ms) - resumed)) -gt 10000 ]; do sleep 0.2; done
+took=$(($(ms) - resumed))
+lost_after=$(metric "$w1" plexus_flow_events_lost_total)
+if [ "${lost_after:-0}" -le "${lost_before:-0}" ] || [ "$took" -gt 2000 ]; then
+    fail "Lost events reach the metric within seconds" "plexus_flow_events_lost_total $lost_before -> $lost_after, $took ms after the agent resumed"
+fi
+pass "Lost events reach the metric within seconds" "8,000 new flows on $client_if while $w1's agent was paused: plexus_flow_events_lost_total $lost_before -> $lost_after, $took ms after it resumed"
 
 docker exec "$w1" ip route add 10.244.250.0/24 via "$(node_ip "$w2")" proto 112
 stale_gone() { [ -z "$(docker exec "$w1" ip -4 route show 10.244.250.0/24)" ]; }

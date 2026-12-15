@@ -20,7 +20,7 @@ as text when asked.
 | `plexus_flow_observer_up` | gauge | | 1 while the flow observer runs; 0 when it is off or could not load. |
 | `plexus_flow_interfaces` | gauge | | Pod interfaces the flow observer is attached to. |
 | `plexus_flow_events_total` | counter | | Flow events read from the kernel. |
-| `plexus_flow_events_lost_total` | counter | | Flow events the kernel dropped because the ring buffer was full. |
+| `plexus_flow_events_lost_total` | counter | | Flow events the kernel dropped because the ring buffer was full, read every second. |
 
 ### Scraping
 
@@ -76,8 +76,11 @@ kernel and report:
 - each TCP SYN, FIN or RST the flow has not reported yet, with its packets and bytes so far.
 
 They read headers only, up to the ports and TCP flags, never payloads, and never change or
-drop a packet. The agent keeps the node's last 1,024 flows in memory and names the addresses
-of its own pods. [`plexus observe`](cli.md#flows) reads them from every node:
+drop a packet. They read untagged Ethernet frames carrying IPv4: a frame that still carries an
+802.1Q or 802.1ad VLAN tag at the pod interface is not observed (plexus never tags pod
+traffic), and neither is a TCP segment whose header claims fewer than 20 bytes, which the
+receiving kernel drops. The agent keeps the node's last 1,024 flows in memory and names the
+addresses of its own pods. [`plexus observe`](cli.md#flows) reads them from every node:
 
 ```console
 $ plexus observe plexus-e2e --port 8080
@@ -97,6 +100,12 @@ event, within milliseconds of the packet.
 What it does not show yet: traffic of host-network pods, IPv6, and verdicts other than
 forwarded (they come with NetworkPolicy). Flows live in memory, so an agent restart starts
 with none, and the next packets of existing connections show up as new flows.
+
+When events arrive faster than the agent reads them, the ring buffer fills and the kernel
+drops the excess. The agent adds them to `plexus_flow_events_lost_total` within a second and
+logs `the flow ring buffer was full` at the first loss, then at most every 30 seconds with
+the count since the last warning. A follower that cannot take a line for 10 seconds, such as
+a suspended `plexus observe --follow`, loses its stream so it cannot hold the agent.
 
 The observer needs Linux 6.6 or later and the agent's `BPF` capability. When it is off
 (`flows.enabled=false`) or cannot load, pods are unaffected, `plexus_flow_observer_up` is 0

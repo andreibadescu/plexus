@@ -63,6 +63,11 @@ the reason, also in the agent's log (`flow observer unavailable`):
 `plexus_flow_interfaces` should equal the number of `plx…` interfaces on the node. Pod
 networking never depends on the observer.
 
+`plexus observe --follow` printing `the agent ended the stream` for a node after the CLI was
+suspended or stuck: the agent ends a stream whose client takes no data for 10 seconds, and
+logs `the flow client took no data`. Start the command again. Flows missing under load show
+up in `plexus_flow_events_lost_total`, and a frame with a VLAN tag is never observed.
+
 ## Inspecting a node
 
 ```sh

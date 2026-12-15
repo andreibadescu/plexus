@@ -33,7 +33,7 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
   JSON logs, health probes, and a Helm chart with a validated schema and documented defaults.
 - **Supply chain.** Multi-architecture images (amd64, arm64) from static binaries, scanned
   with Trivy, signed with cosign, with SBOMs. Dependencies are pinned and at least 7 days old.
-- **Tested for real.** Every push runs the end-to-end test on a three-node cluster: 26
+- **Tested for real.** Every push runs the end-to-end test on a three-node cluster: 29
   checks, from "pods on different nodes connect" to "a connection is observed on both nodes".
 
 ## How it works

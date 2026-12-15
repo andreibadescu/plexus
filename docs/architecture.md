@@ -94,14 +94,17 @@ masquerade rules, listens on its socket and has installed the plugin. A node bec
   header, look the flow up in an LRU hash table (16,384 flows) and write a 40-byte event to a
   256 KiB ring buffer for a new flow, a flow silent for 30 seconds, or a TCP SYN, FIN or RST
   the flow has not reported. They always return `TCX_NEXT`: packets continue unchanged.
+  Frames that still carry a VLAN tag and TCP headers shorter than 20 bytes are skipped.
+  Events dropped on a full ring buffer are counted per CPU and read every second.
 - **Links the agent holds.** The agent loads the programs with aya and attaches them through
   TCX links (Linux 6.6+), found through netlink link events and re-listed at every resync.
   When the agent stops, its links close and the kernel detaches the programs, so nothing is
   left running that nobody reads.
 - **To the CLI.** The agent reads the ring buffer on a thread woken by the kernel, names its
   own pods' addresses, keeps the last 1,024 flows and streams them, as JSON lines, to
-  `plexus-agent observe` over its socket. The CLI runs that command in each agent pod and
-  names the remaining addresses from the agents' inventories.
+  `plexus-agent observe` over its socket, ending a stream whose client cannot take a line for
+  10 seconds. The CLI runs that command in each agent pod and names the remaining addresses
+  from the agents' inventories.
 - **Isolated failures.** The observer starts after the agent serves the plugin. If it cannot
   load or attach, the agent logs why, reports it to flow requests and to
   `plexus_flow_observer_up`, and carries on. Addresses, routes and readiness never depend on

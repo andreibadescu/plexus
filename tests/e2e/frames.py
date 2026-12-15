@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Writes crafted frames onto the host side of a pod's veth for the flow observer checks.
+
+Usage: frames.py INTERFACE KIND PORT [COUNT]
+
+  syn     a well-formed TCP SYN from 192.0.2.1:PORT to 192.0.2.2:80
+  short   the same SYN with a data offset of 4, a header claiming 16 bytes
+  tagged  the same SYN behind an 802.1Q tag (VLAN 100)
+  flood   COUNT UDP packets from 192.0.2.1 to 192.0.2.2:9, from source port PORT upwards,
+          each a new flow
+
+Run it as root in the node's network namespace. The frames leave through the interface's
+egress hook, where the observer's flow_to_pod program sees them, and reach the pod, which
+drops them: they are addressed to another MAC and to TEST-NET-1 addresses.
+"""
+
+import socket
+import struct
+import sys
+
+SRC = socket.inet_aton("192.0.2.1")
+DST = socket.inet_aton("192.0.2.2")
+SRC_MAC = bytes.fromhex("020000000001")
+DST_MAC = bytes.fromhex("020000000002")
+
+
+def checksum(data):
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total > 0xFFFF:
+        total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
+
+
+def ipv4(protocol, payload):
+    header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 0, 0, 64, protocol, 0, SRC, DST)
+    return header[:10] + struct.pack("!H", checksum(header)) + header[12:] + payload
+
+
+def tcp_syn(sport, data_offset):
+    # 20 bytes whatever the data offset says, so the program can read up to the flags.
+    return struct.pack("!HHIIBBHHH", sport, 80, 1, 0, data_offset << 4, 0x02, 65535, 0, 0)
+
+
+def udp(sport):
+    return struct.pack("!HHHH", sport, 9, 8, 0)
+
+
+def ethernet(payload, vlan=None):
+    if vlan is None:
+        return DST_MAC + SRC_MAC + struct.pack("!H", 0x0800) + payload
+    return DST_MAC + SRC_MAC + struct.pack("!HHH", 0x8100, vlan, 0x0800) + payload
+
+
+def main():
+    interface, kind, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+    count = int(sys.argv[4]) if len(sys.argv) > 4 else 1
+    if kind == "syn":
+        frames = [ethernet(ipv4(6, tcp_syn(port, 5)))]
+    elif kind == "short":
+        frames = [ethernet(ipv4(6, tcp_syn(port, 4)))]
+    elif kind == "tagged":
+        frames = [ethernet(ipv4(6, tcp_syn(port, 5)), vlan=100)]
+    elif kind == "flood":
+        frames = (ethernet(ipv4(17, udp(port + i))) for i in range(count))
+    else:
+        sys.exit(f"unknown kind {kind}")
+    with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as sock:
+        sock.bind((interface, 0))
+        sent = sum(1 for frame in frames if sock.send(frame) == len(frame))
+    print(f"sent {sent} {kind} frames on {interface}")
+
+
+if __name__ == "__main__":
+    main()
