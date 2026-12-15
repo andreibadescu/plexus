@@ -75,6 +75,8 @@ pub struct Metrics {
     pub ipam_allocated: Gauge,
     /// Routes to other nodes' pod CIDRs.
     pub node_routes: Gauge,
+    /// WireGuard peers configured: other nodes that published a key.
+    pub wireguard_peers: Gauge,
     /// Route syncs by result.
     pub route_syncs: Family<ResultLabels, Counter>,
     /// Masquerade rule syncs by result.
@@ -120,6 +122,7 @@ impl Metrics {
             ipam_capacity: Gauge::default(),
             ipam_allocated: Gauge::default(),
             node_routes: Gauge::default(),
+            wireguard_peers: Gauge::default(),
             route_syncs: Family::default(),
             masquerade_syncs: Family::default(),
             flow_observer_up: Gauge::default(),
@@ -169,6 +172,11 @@ impl Metrics {
             "node_routes",
             "Routes to other nodes' pod CIDRs",
             metrics.node_routes.clone(),
+        );
+        r.register(
+            "wireguard_peers",
+            "WireGuard peers configured: other nodes that published a key",
+            metrics.wireguard_peers.clone(),
         );
         r.register(
             "route_syncs",

@@ -15,9 +15,10 @@ metadata:
 
 ---
 # Source: plexus/templates/rbac.yaml
-# The agent only reads: Nodes for their pod CIDRs and addresses, with policy.enabled what
-# network policies select and allow, and with policy.enabled or services.enabled Services and
-# their endpoint slices.
+# The agent reads: Nodes for their pod CIDRs and addresses, with policy.enabled what network
+# policies select and allow, and with policy.enabled or services.enabled Services and their
+# endpoint slices. With routing.mode=wireguard it also annotates its node with its public key
+# through nodes/status, which takes metadata but not the node's spec.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -157,6 +158,8 @@ spec:
               value: "native"
             - name: PLEXUS_GENEVE_PORT
               value: "6081"
+            - name: PLEXUS_WIREGUARD_PORT
+              value: "51871"
             - name: PLEXUS_RESYNC_SECONDS
               value: "30"
             - name: PLEXUS_FLOWS

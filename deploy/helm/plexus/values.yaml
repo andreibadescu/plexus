@@ -17,10 +17,15 @@ routing:
   # How pod traffic reaches other nodes. "native": each node's pod CIDR via its InternalIP,
   # for nodes on one L2 network or routers that know the pod CIDRs. "geneve": in Geneve (UDP)
   # between the nodes' InternalIPs, for networks that do not carry pod addresses; needs the
-  # kernel's geneve module and the port open between nodes.
+  # kernel's geneve module and the port open between nodes. "wireguard": encrypted in
+  # WireGuard (UDP) between the nodes' InternalIPs, on any network; needs the kernel's
+  # wireguard module and the port open between nodes, and lets the agent annotate nodes
+  # with their public keys (patch on nodes/status).
   mode: native
   # The UDP port of the Geneve overlay.
   genevePort: 6081
+  # The UDP port WireGuard listens on, on every node.
+  wireguardPort: 51871
 
 # How often, in seconds, routes and masquerade rules are re-applied even without changes,
 # to repair anything changed behind the agent's back. At least 5.

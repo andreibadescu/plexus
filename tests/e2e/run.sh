@@ -28,6 +28,9 @@ links=
 dummy_added=false
 underlay_filtered=false
 geneve_on=false
+wireguard_on=false
+mtu_changed=false
+paused_w2=
 
 k() { kubectl --context kind-plexus "$@"; }
 pass() { passed=$((passed + 1)); echo "PASS | $1 | $2"; }
@@ -49,6 +52,11 @@ cleanup() {
     [ "$underlay_filtered" = false ] || sudo nft delete table bridge plexus-e2e 2>/dev/null || true
     if [ "$geneve_on" = true ]; then
         k -n kube-system set env ds/plexus-agent -c agent PLEXUS_ROUTING=native PLEXUS_MTU=1400 >/dev/null 2>&1 || true
+    fi
+    [ -z "$paused_w2" ] || docker exec "$w2" kill -CONT "$paused_w2" 2>/dev/null || true
+    [ "$mtu_changed" = false ] || docker exec "$w1" ip link set eth0 mtu 1500 2>/dev/null || true
+    if [ "$wireguard_on" = true ]; then
+        k apply -f "$dir/plexus.yaml" >/dev/null 2>&1 || true
     fi
     [ -z "$follower" ] || kill "$follower" 2>/dev/null || true
     [ -z "$paused_agent" ] || docker exec "$w1" kill -CONT "$paused_agent" 2>/dev/null || true
@@ -1062,6 +1070,19 @@ from_vm=$(inner_seen 40202)
 [ -z "$from_vm" ] || fail "Only nodes send into the overlay" "the Geneve packet from the test VM was observed on $w2: $from_vm"
 pass "Only nodes send into the overlay" "Geneve to $w2_ip:6081 carrying UDP $spoof_src -> server-b:8081: sent from $w1, observed on $w2 as ingress to server-b (source port 40201); sent from the test VM ($vm_ip), not observed (40202)"
 
+ip6_rules=$(docker exec "$w2" nft list table ip6 plexus 2>&1 | tr -s ' \t\n' ' ')
+ip4_rules=$(docker exec "$w2" nft list table ip plexus 2>&1 | tr -s ' \t\n' ' ')
+case "$ip6_rules" in
+    *"hook input"*"udp dport 6081 drop"*) ;;
+    *) fail "Geneve over IPv6 is dropped" "ip6 plexus on $w2: $ip6_rules" ;;
+esac
+case "$ip4_rules" in
+    *"iifname"*) fail "Geneve over IPv6 is dropped" "the IPv4 filter on $w2 is limited to an interface: $ip4_rules" ;;
+    *"udp dport 6081 ip saddr != {"*"} drop"*) ;;
+    *) fail "Geneve over IPv6 is dropped" "ip plexus on $w2: $ip4_rules" ;;
+esac
+pass "Geneve over IPv6 is dropped" "$w2: table ip6 plexus has an input chain with 'udp dport 6081 drop'; table ip plexus drops 'udp dport 6081' from other sources than the nodes on any interface, decapsulated packets included"
+
 web1=$(pod_ip web-1)
 web1_reached() { [ "$(fetch client-b "http://$web1:8080/hostname")" = web-1 ]; }
 web1_reached || fail "The overlay device is created again" "client-b ($w2) cannot reach web-1 ($w1) before the test"
@@ -1083,6 +1104,164 @@ echo "$routes" | grep -q "^$w2_cidr via $w2_ip " || fail "Switching back to nati
 retry 30 over || fail "Switching back to native routing removes the overlay" "client-a -> server-b got no answer with native routing"
 geneve_on=false
 pass "Switching back to native routing removes the overlay" "bridge filter removed, agents back on routing.mode=native: plexus-geneve gone from $w1, $w2_cidr via $w2_ip again, client-a -> server-b answered"
+
+echo "== WireGuard"
+# The bridge drops pod addresses between the nodes again; only WireGuard may carry them.
+agent_pod() { k -n kube-system get pods -l app.kubernetes.io/name=plexus-agent --field-selector "spec.nodeName=$1" -o jsonpath='{.items[0].metadata.name}'; }
+restarts() { k -n kube-system get pod "$(agent_pod "$1")" -o jsonpath='{.status.containerStatuses[?(@.name=="agent")].restartCount}'; }
+wg_key() { k get node "$1" -o jsonpath='{.metadata.annotations.plexus\.andreibadescu\.com/wireguard-public-key}'; }
+wg_mtu() { docker exec "$1" cat /sys/class/net/plexus-wg/mtu 2>/dev/null || echo none; }
+underlay_filtered=true
+underlay_filter
+refused client-a "http://$sb_ip:8080/hostname" || fail "Pods connect across nodes through WireGuard" "client-a reached server-b natively while the test VM drops pod addresses between the nodes"
+
+# Switched by hand, without the chart's permission to patch nodes/status.
+wireguard_on=true
+k -n kube-system set env ds/plexus-agent -c agent PLEXUS_ROUTING=wireguard PLEXUS_MTU- >/dev/null
+denied_line=
+denied() {
+    for p in $(k -n kube-system get pods -l app.kubernetes.io/name=plexus-agent -o name); do
+        denied_line=$({ k -n kube-system logs "$p" -c agent --previous 2>/dev/null; k -n kube-system logs "$p" -c agent 2>/dev/null; } |
+            grep -m1 'cannot publish the WireGuard key' | grep -o '"message":"[^"]*' | cut -c12-)
+        [ -z "$denied_line" ] || { denied_pod=${p#pod/}; return 0; }
+    done
+    return 1
+}
+retry 120 denied || fail "Without permission to publish its key the agent stops" "no agent logged that it cannot publish its key"
+k apply -f "$dir/plexus-wireguard.yaml" >/dev/null
+k -n kube-system rollout restart ds/plexus-agent >/dev/null
+k -n kube-system rollout status ds/plexus-agent --timeout=300s >/dev/null
+k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
+pass "Without permission to publish its key the agent stops" "PLEXUS_ROUTING=wireguard set on the DaemonSet alone: $denied_pod exited with '$(echo "$denied_line" | cut -c1-220)'; with the WireGuard manifest's ClusterRole (patch on nodes/status) every agent rolled out and 3 nodes are Ready"
+
+retry 60 over || fail "Pods connect across nodes through WireGuard" "client-a -> server-b got no answer with routing.mode=wireguard"
+got=$(fetch client-a "http://$sb_ip:8080/clientip")
+[ "${got%:*}" = "$(pod_ip client-a)" ] || fail "Pods connect across nodes through WireGuard" "server-b saw $got"
+pass "Pods connect across nodes through WireGuard" "the test VM's bridge drops pod addresses between the nodes: client-a ($w1) -> server-b ($w2) got no answer natively; with routing.mode=wireguard server-b answered and saw ${got%:*}, client-a's own address"
+
+routes=$(docker exec "$w1" ip -4 route show proto 112)
+for n in "$cp" "$w2"; do
+    line=$(echo "$routes" | grep "^$(node_cidr "$n") ")
+    case "$line" in
+        *"dev plexus-wg scope link src $w1_overlay"*) ;;
+        *) fail "Routes go through WireGuard" "route to $n on $w1: ${line:-none}; all: $routes" ;;
+    esac
+done
+device=$(docker exec "$w1" ip -4 -o addr show dev plexus-wg | awk '{ print $4 }')
+kind=$(docker exec "$w1" ip -d -o link show plexus-wg | grep -o ' wireguard ' | tr -d ' ')
+# 51871 is CA9F in /proc/net/udp.
+listening=$(docker exec "$w1" awk '$2 ~ /:CA9F$/ { n++ } END { print n + 0 }' /proc/net/udp)
+mode=$("$cli" routes | awk -v n="$w1" -v d="$w2_cidr" '$1 == n && $2 == d { print $3, $4 }')
+keys=
+for n in "$cp" "$w1" "$w2"; do
+    key=$(wg_key "$n")
+    [ "${#key}" = 44 ] || fail "Routes go through WireGuard" "$n's key annotation: '$key'"
+    keys="$keys $n=$(echo "$key" | cut -c1-8)…"
+done
+if [ "$device" != "$w1_overlay/32" ] || [ "$kind" != wireguard ] || [ "$listening" -lt 1 ] || [ "$mode" != "$w2_ip wireguard" ]; then
+    fail "Routes go through WireGuard" "plexus-wg on $w1: '$device', kind '$kind', $listening UDP sockets on 51871; plexus routes: '$mode'"
+fi
+pass "Routes go through WireGuard" "$w1: $(echo "$routes" | grep "^$w2_cidr " | tr -s ' '); plexus-wg is a wireguard device holding $device, listening on UDP 51871; node annotations:$keys; plexus routes: $w1 -> $w2_cidr via $mode"
+
+w2_ifindex=$(docker exec "$w2" cat /sys/class/net/eth0/iflink)
+w2_veth=$(ip -o link | awk -F': ' -v i="$w2_ifindex" '$1 == i { sub(/@.*/, "", $2); print $2 }')
+marker=plexus-e2e-secret-$(date +%s)
+sudo python3 "$dir/tests/e2e/frames.py" "$w2_veth" capture 6 "$marker" 51871 10.244. | tee "$dir/capture.txt" >/dev/null &
+capturing=$!
+sleep 1
+echoed=$(fetch client-a "http://$sb_ip:8080/echo?msg=$marker")
+wait "$capturing"
+captured=$(cat "$dir/capture.txt")
+read -r _ frames _ with_marker _ on_port _ with_pod < "$dir/capture.txt"
+if [ "$echoed" != "$marker" ] || [ "$with_marker" != 0 ] || [ "$on_port" -lt 2 ] || [ "$with_pod" != 0 ]; then
+    fail "Nothing crosses between the nodes in clear" "echo: '$echoed'; capture on $w2_veth ($w2's link to the bridge): $captured"
+fi
+pass "Nothing crosses between the nodes in clear" "client-a ($w1) sent '$marker' to server-b ($w2)'s /echo and got it back; 6 s of $w2_veth, $w2's link to the bridge: $frames frames, $on_port UDP from or to port 51871, $with_marker holding the marker, $with_pod with a 10.244. address"
+
+k -n "$ns" delete pod mtu-server mtu-client --wait=true >/dev/null
+server mtu-server "$w2"
+pod mtu-client "$w1" '"pause"'
+k -n "$ns" wait --for=condition=Ready pod/mtu-server pod/mtu-client --timeout=120s >/dev/null
+client_mtu=$(k -n "$ns" exec mtu-client -- cat /sys/class/net/eth0/mtu)
+server_mtu=$(k -n "$ns" exec mtu-server -- cat /sys/class/net/eth0/mtu)
+echoed=$(k -n "$ns" exec mtu-client -- wget -qO- -T 10 "http://$(pod_ip mtu-server):8080/echo?msg=$msg" 2>/dev/null | wc -c | tr -d ' ')
+if [ "$client_mtu" != $((node_mtu - 60)) ] || [ "$server_mtu" != "$client_mtu" ] || [ "$echoed" != 8000 ]; then
+    fail "Pod MTU leaves room for WireGuard" "node MTU $node_mtu, pod MTUs $client_mtu and $server_mtu, $echoed of 8000 bytes echoed"
+fi
+pass "Pod MTU leaves room for WireGuard" "no mtu setting, node eth0 MTU $node_mtu: mtu-client ($w1) and mtu-server ($w2) got MTU $client_mtu; an 8,000-byte request to mtu-server's /echo came back whole ($echoed bytes)"
+
+by_name=$(fetch client-a "http://server-b.$ns:8080/hostname")
+from_node=$(docker exec "$w1" curl -s -m 5 "http://$sb_ip:8080/clientip" || echo "(no answer)")
+by_node_port=$(outside "http://$w1_ip:30082/clientip")
+if [ "$by_name" != server-b ] || [ "${from_node%:*}" != "$w1_overlay" ] || [ "${by_node_port%:*}" != "$w1_overlay" ]; then
+    fail "Services and the node work through WireGuard" "client-a -> server-b.$ns: $by_name; $w1 -> server-b: $from_node; test VM -> $w1_ip:30082: $by_node_port"
+fi
+pass "Services and the node work through WireGuard" "client-a ($w1) -> server-b.$ns:8080 answered $by_name from $w2; $w1 itself reached server-b, which saw ${from_node%:*}, $w1's WireGuard address; the test VM -> $w1_ip:30082 (solo's NodePort, backend on $w2) answered, server-b saw ${by_node_port%:*}"
+
+peers_before=$(metric "$w1" plexus_wireguard_peers)
+w2_agent_id=$(docker exec "$w2" crictl ps --name '^agent$' --label io.kubernetes.pod.namespace=kube-system --state running -q | head -1)
+w2_agent_pid=$(docker exec "$w2" crictl inspect --output go-template --template '{{.info.pid}}' "$w2_agent_id")
+paused_w2=$w2_agent_pid
+drops_before=$(underlay_drops)
+docker exec "$w2" kill -STOP "$w2_agent_pid"
+k annotate node "$w2" plexus.andreibadescu.com/wireguard-public-key- >/dev/null
+one_peer() { [ "$(metric "$w1" plexus_wireguard_peers)" = 1 ]; }
+retry 30 one_peer || fail "A node without a key gets nothing in clear" "$w1 still counts $(metric "$w1" plexus_wireguard_peers) peers after $w2's key was removed"
+peers_without=$(metric "$w1" plexus_wireguard_peers)
+withdrawn=$(fetch client-a "http://$sb_ip:8080/hostname")
+drops_after=$(underlay_drops)
+docker exec "$w2" kill -CONT "$w2_agent_pid"
+paused_w2=
+[ "$withdrawn" = "(no answer)" ] || fail "A node without a key gets nothing in clear" "client-a -> server-b answered '$withdrawn' without $w2's key"
+[ "$drops_after" = "$drops_before" ] || fail "A node without a key gets nothing in clear" "the bridge dropped $((drops_after - drops_before)) frames with pod addresses: they were sent in clear"
+republished() { [ "${#w2_key}" = 44 ] || w2_key=$(wg_key "$w2"); [ "${#w2_key}" = 44 ] && over; }
+w2_key=
+retry 90 republished || fail "A node without a key gets nothing in clear" "$w2's key: '$(wg_key "$w2")'; client-a -> server-b: $(fetch client-a "http://$sb_ip:8080/hostname")"
+pass "A node without a key gets nothing in clear" "$w2's agent paused and its key annotation removed: $w1 dropped it as a peer, client-a -> server-b got $withdrawn and the bridge's pod address drops stayed at $drops_after; once $w2's agent ran again its key was back and server-b answered"
+if [ "$peers_before" != 2 ] || [ "$peers_without" != 1 ]; then
+    fail "WireGuard metrics are exposed" "$w1 counted $peers_before peers, then $peers_without"
+fi
+two_peers() { [ "$(metric "$w1" plexus_wireguard_peers)" = 2 ]; }
+retry 30 two_peers || fail "WireGuard metrics are exposed" "$w1 counts $(metric "$w1" plexus_wireguard_peers) peers after $w2 published again"
+pass "WireGuard metrics are exposed" "$w1 /metrics: plexus_wireguard_peers $peers_before; with $w2's key removed $peers_without; published again 2"
+
+w1_key=$(wg_key "$w1")
+web1_reached || fail "The WireGuard device is created again" "client-b ($w2) cannot reach web-1 ($w1) before the test"
+docker exec "$w1" ip link del plexus-wg
+deleted=$(date +%s)
+wg_back() { docker exec "$w1" ip link show plexus-wg >/dev/null 2>&1 && web1_reached; }
+retry 90 wg_back || fail "The WireGuard device is created again" "plexus-wg on $w1: $(docker exec "$w1" ip -br link show plexus-wg 2>&1); client-b -> web-1: $(fetch client-b "http://$web1:8080/hostname")"
+took=$(($(date +%s) - deleted))
+[ "$(wg_key "$w1")" = "$w1_key" ] || fail "The WireGuard device is created again" "$w1's key changed from $w1_key to $(wg_key "$w1")"
+pass "The WireGuard device is created again" "plexus-wg deleted on $w1: the agent created it again, client-b ($w2) reached web-1 ($w1) $took s later, and $w1's public key stayed $(echo "$w1_key" | cut -c1-8)…"
+
+restarts_before=$(restarts "$w1")
+mtu_changed=true
+docker exec "$w1" ip link set eth0 mtu 1400
+restarted_for() { [ "$(restarts "$w1")" -gt "$restarts_before" ] && [ "$(wg_mtu "$w1")" = "$1" ]; }
+retry 120 restarted_for 1340 || fail "A changed interface MTU restarts the agent" "eth0 MTU 1400 on $w1: $(restarts "$w1") restarts (was $restarts_before), plexus-wg MTU $(wg_mtu "$w1")"
+restarts_mid=$(restarts "$w1")
+docker exec "$w1" ip link set eth0 mtu "$node_mtu"
+mtu_changed=false
+restarts_before=$restarts_mid
+retry 120 restarted_for $((node_mtu - 60)) || fail "A changed interface MTU restarts the agent" "eth0 MTU back to $node_mtu on $w1: plexus-wg MTU $(wg_mtu "$w1")"
+k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
+retry 30 over || fail "A changed interface MTU restarts the agent" "client-a -> server-b got no answer after the MTU changes"
+pass "A changed interface MTU restarts the agent" "$w1's eth0 MTU set to 1400: its agent restarted and plexus-wg got MTU 1340; back to $node_mtu: restarted again, MTU $((node_mtu - 60)), client-a -> server-b answered"
+
+sudo nft delete table bridge plexus-e2e
+underlay_filtered=false
+k apply -f "$dir/plexus.yaml" >/dev/null
+k -n kube-system rollout status ds/plexus-agent --timeout=240s >/dev/null
+k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
+wg_gone() { ! docker exec "$w1" ip link show plexus-wg >/dev/null 2>&1; }
+retry 60 wg_gone || fail "Switching back to native routing removes WireGuard" "plexus-wg is still on $w1"
+routes=$(docker exec "$w1" ip -4 route show proto 112)
+echo "$routes" | grep -q "^$w2_cidr via $w2_ip " || fail "Switching back to native routing removes WireGuard" "routes on $w1: $routes"
+retry 30 over || fail "Switching back to native routing removes WireGuard" "client-a -> server-b got no answer with native routing"
+k get clusterrole plexus -o yaml | grep -q 'nodes/status' && fail "Switching back to native routing removes WireGuard" "the ClusterRole still allows nodes/status"
+wireguard_on=false
+pass "Switching back to native routing removes WireGuard" "bridge filter removed, the native manifest applied: plexus-wg gone from $w1, $w2_cidr via $w2_ip again, client-a -> server-b answered, the ClusterRole no longer has nodes/status"
 
 k delete namespace "$ns" "$other" --wait=false >/dev/null
 echo "All $passed checks passed."

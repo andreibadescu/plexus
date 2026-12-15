@@ -26,6 +26,13 @@ route sync, and exits 1 when a node is not fully served.
   `routing.mode=geneve`): the rest of the line says why, typically a kernel without the
   `geneve` module, or another collect-metadata Geneve device already on the port
   (`ip -d link show type geneve`); change `routing.genevePort` or remove the other device.
+- **An agent exits with `WireGuard cannot be set up on this node`** (with
+  `routing.mode=wireguard`): typically a kernel without the `wireguard` module or the port
+  taken (`ss -ulpn`); change `routing.wireguardPort` or free it. **`cannot publish the
+  WireGuard key`**: the agent may not patch `nodes/status`; the chart grants it with
+  `routing.mode=wireguard`, so a DaemonSet switched by hand lacks it.
+- **An agent restarts with `restarting to set the overlay up again`**: the node's
+  `InternalIP` or the MTU of its interface changed; the new agent uses the new value.
 - **Agents cannot reach the API server** in a cluster without kube-proxy: set
   `apiServer.host` and `apiServer.port` ([configuration](configuration.md)).
 
@@ -54,7 +61,7 @@ ip route show proto 113   # one /32 per local pod
 Missing routes mean the agent can't see the other nodes' pod CIDRs or addresses, or fails to
 sync (`plexus_route_syncs_total{result="error"}`). If the routes exist, check that the nodes
 can reach each other directly: native routing needs one L2 network. If the network between
-them drops pod addresses, use `routing.mode=geneve`
+them drops pod addresses, use `routing.mode=geneve` or `wireguard`
 ([installation](installation.md#nodes-on-different-networks)).
 
 With the overlay, each route reads `encap ip id 1 src <this node> dst <other node> ttl 64 dev
@@ -63,6 +70,15 @@ CIDR. Then check that UDP 6081 passes between the nodes' `InternalIP`s (cloud fi
 security groups), that `nft list table ip plexus` lists the other nodes in its `input`
 chain, and the device's counters (`ip -s link show plexus-geneve`): transmitted packets
 without received ones on the other node point at the network.
+
+With WireGuard, each route reads `dev plexus-wg scope link src <first address of the pod
+CIDR>`. Check that every node carries the annotation
+`plexus.andreibadescu.com/wireguard-public-key`, that `plexus_wireguard_peers` on each node
+is the number of other nodes, that the agent logs no `not a WireGuard peer` warning (two
+nodes with the same key after cloning a disk: delete `/var/lib/plexus/wireguard.key` and
+`plexus-wg` on one and restart its agent), and that UDP 51871 passes between the nodes'
+`InternalIP`s. A node without a key is unreachable from pods on other nodes, never reached
+in clear.
 
 ## A network policy refuses or allows the wrong traffic
 
@@ -142,6 +158,7 @@ cat /var/lib/plexus/ipam.json          # addresses held, by container and pod
 ls -l /opt/cni/bin/plexus /etc/cni/net.d/05-plexus.conflist
 ip -d link show type veth              # one plx… interface per pod
 ip -d link show plexus-geneve          # the overlay device, with routing.mode=geneve
+ip -d link show plexus-wg              # the WireGuard device, with routing.mode=wireguard
 ls /sys/fs/bpf/plexus/NODE             # pinned policy maps (v1) and links
 ls /sys/fs/bpf/plexus/NODE/services    # pinned Service maps (v1) and links
 curl -s localhost:9965/metrics         # the agent's metrics

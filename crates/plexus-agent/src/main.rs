@@ -12,6 +12,7 @@ use anyhow::Context;
 use futures::StreamExt;
 use ipnet::Ipv4Net;
 use k8s_openapi::api::core::v1::Node;
+use kube::api::{Patch, PatchParams};
 use kube::runtime::{WatchStreamExt, reflector, watcher};
 use kube::{Api, Client};
 use plexus_agent::balancer::{self, Balancer};
@@ -22,7 +23,9 @@ use plexus_agent::flows::FlowLog;
 use plexus_agent::masq::Rules;
 use plexus_agent::metrics::{self, Metrics};
 use plexus_agent::overlay::{self, Tunnel};
+use plexus_agent::routes::Path as RoutePath;
 use plexus_agent::server::{self, About, RouteState, Shared};
+use plexus_agent::wireguard::{self, KeySource, PrivateKey, WireGuard};
 use plexus_agent::{controller, install, masq, observer, routes, state};
 use prometheus_client::registry::Registry;
 use tokio::net::UnixListener;
@@ -165,13 +168,14 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .await
         .context("connecting to the Kubernetes API")?;
     let nodes: Api<Node> = Api::all(client.clone());
-    let geneve = matches!(config.routing, Routing::Geneve { .. });
-    let (pod_cidr, internal_ip) = wait_for_node(&nodes, &config.node_name, geneve).await;
+    let overlaid = !matches!(config.routing, Routing::Native);
+    let (pod_cidr, internal_ip) = wait_for_node(&nodes, &config.node_name, overlaid).await;
     info!(%pod_cidr, "node pod CIDR");
     check_forwarding();
     let (connection, handle, _) = rtnetlink::new_connection().context("opening netlink")?;
     tokio::spawn(connection);
-    let overlay = set_up_routing(&config, &handle, pod_cidr, internal_ip).await?;
+    let (overlay, wireguard) =
+        set_up_routing(&config, &handle, &nodes, pod_cidr, internal_ip).await?;
     let pod_mtu = overlay
         .as_ref()
         .map_or(config.mtu, |o| Some(config.mtu.unwrap_or(o.mtu)));
@@ -191,9 +195,11 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let rules = Rules {
         cluster: config.masquerade.then_some(config.cluster_cidr),
         nodeports: config.services(),
-        overlay: match &overlay {
-            Some(o) => Some((o.port, list_peers(&nodes, &config.node_name).await)),
-            None => None,
+        overlay: match overlay.as_ref().map(|o| &o.encap) {
+            Some(Encap::Geneve { port }) => {
+                Some((*port, list_peers(&nodes, &config.node_name).await))
+            }
+            _ => None,
         },
     };
     masq::apply(&rules).await?;
@@ -234,6 +240,10 @@ async fn run(config: Config) -> anyhow::Result<()> {
             rules,
             overlay,
             handle,
+            wireguard: wireguard.map(|client| Encryption {
+                client,
+                skipped: Vec::new(),
+            }),
         },
         &shared,
     ));
@@ -275,6 +285,7 @@ fn new_shared(
             routing: match config.routing {
                 Routing::Native => plexus_api::Routing::Native,
                 Routing::Geneve { .. } => plexus_api::Routing::Geneve,
+                Routing::WireGuard { .. } => plexus_api::Routing::WireGuard,
             },
         },
         routes: std::sync::Mutex::new(RouteState::default()),
@@ -428,63 +439,161 @@ fn load_balancer(config: &Config) -> anyhow::Result<Option<Balancer>> {
 }
 
 /// The overlay as set up at start: what every sync keeps in place.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Overlay {
-    /// The Geneve port.
-    port: u16,
+    /// Geneve or WireGuard, with what each needs.
+    encap: Encap,
     /// The device's MTU.
     mtu: u32,
-    /// The node's `InternalIP`, the outer source.
+    /// The MTU of the interface holding `local`, which `mtu` was derived from.
+    underlay: u32,
+    /// The node's `InternalIP`: Geneve's outer source.
     local: Ipv4Addr,
     /// The device's address.
     address: Ipv4Addr,
 }
 
-/// With the overlay, creates its device; an agent that cannot exits, so its node stays
-/// `NotReady` instead of starting pods that cannot reach other nodes. With native routing,
-/// removes a device an earlier agent left, and its routes with it.
+/// How the overlay carries packets.
+#[derive(Debug, Clone)]
+enum Encap {
+    /// In Geneve on this UDP port.
+    Geneve { port: u16 },
+    /// In WireGuard on this UDP port, with this node's keys.
+    WireGuard {
+        port: u16,
+        key: PrivateKey,
+        public: wireguard::Key,
+    },
+}
+
+/// Removes the devices of the modes not in use, and their routes with them. With Geneve or
+/// WireGuard, creates the device (and with WireGuard, publishes the node's public key); an
+/// agent that cannot exits, so its node stays `NotReady` instead of starting pods that cannot
+/// reach other nodes.
 async fn set_up_routing(
     config: &Config,
     handle: &rtnetlink::Handle,
+    nodes: &Api<Node>,
     pod_cidr: Ipv4Net,
     internal_ip: Option<Ipv4Addr>,
-) -> anyhow::Result<Option<Overlay>> {
-    let Routing::Geneve { port } = config.routing else {
-        match overlay::remove(handle).await {
-            Ok(true) => info!(
-                device = overlay::DEVICE,
-                "removed the overlay device of an earlier agent"
-            ),
-            Ok(false) => {}
-            Err(e) => {
-                warn!(error = %format!("{e:#}"), "cannot remove the overlay device of an earlier agent");
-            }
-        }
-        return Ok(None);
+) -> anyhow::Result<(Option<Overlay>, Option<WireGuard>)> {
+    if !matches!(config.routing, Routing::Geneve { .. }) {
+        remove_device(overlay::DEVICE, overlay::remove(handle).await);
+    }
+    if !matches!(config.routing, Routing::WireGuard { .. }) {
+        remove_device(wireguard::DEVICE, wireguard::remove(handle).await);
+    }
+    let (why, overhead) = match config.routing {
+        Routing::Native => return Ok((None, None)),
+        Routing::Geneve { .. } => (
+            "the Geneve overlay cannot be set up on this node (routing.mode=native routes without it)",
+            overlay::OVERHEAD,
+        ),
+        Routing::WireGuard { .. } => (
+            "WireGuard cannot be set up on this node (routing.mode=native routes without it)",
+            wireguard::OVERHEAD,
+        ),
     };
-    let why =
-        "the Geneve overlay cannot be set up on this node (routing.mode=native routes without it)";
     let local = internal_ip.context("the node has no InternalIP")?;
     let underlay = overlay::underlay_mtu(handle, local).await.context(why)?;
-    let mtu = overlay::inner_mtu(underlay);
+    let mtu = underlay.saturating_sub(overhead);
     if config.mtu.is_some_and(|m| m > mtu) {
         warn!(
             pod_mtu = config.mtu,
             overlay_mtu = mtu,
-            "the pod MTU leaves no room for the overlay's 36 bytes; larger packets depend on path MTU discovery"
+            overhead,
+            "the pod MTU leaves no room for the overlay's headers; larger packets depend on path MTU discovery"
         );
     }
     let address = overlay::address(pod_cidr);
-    overlay::ensure(handle, port, mtu, address)
-        .await
-        .context(why)?;
-    info!(device = overlay::DEVICE, port, mtu, %address, %local, "overlay ready");
-    Ok(Some(Overlay {
-        port,
+    let mut connection = None;
+    let encap = match config.routing {
+        Routing::Native => return Ok((None, None)),
+        Routing::Geneve { port } => {
+            overlay::ensure(handle, port, mtu, address)
+                .await
+                .context(why)?;
+            info!(device = overlay::DEVICE, port, mtu, %address, %local, "overlay ready");
+            Encap::Geneve { port }
+        }
+        Routing::WireGuard { port } => {
+            let (mut client, driver) = WireGuard::connect()?;
+            tokio::spawn(driver);
+            let key = private_key(config)?;
+            let ready = wireguard::ensure(handle, &mut client, port, mtu, address, &key)
+                .await
+                .context(why)?;
+            publish_key(nodes, &config.node_name, &ready.public)
+                .await
+                .context("cannot publish the WireGuard key; routing.mode=wireguard needs patch on nodes/status, which the chart grants with it")?;
+            let public = ready.public;
+            info!(device = wireguard::DEVICE, port, mtu, %address, public_key = %wireguard::encode(&public), "WireGuard ready");
+            connection = Some(client);
+            Encap::WireGuard { port, key, public }
+        }
+    };
+    let overlay = Overlay {
+        encap,
         mtu,
+        underlay,
         local,
         address,
-    }))
+    };
+    Ok((Some(overlay), connection))
+}
+
+/// Logs the outcome of removing `device` left by an earlier agent in another mode.
+fn remove_device(device: &str, removed: anyhow::Result<bool>) {
+    match removed {
+        Ok(true) => info!(
+            device,
+            "removed the device of an earlier agent in another routing mode"
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            warn!(device, error = %format!("{e:#}"), "cannot remove the device of an earlier agent");
+        }
+    }
+}
+
+/// Loads the node's WireGuard private key from the state directory, or creates it.
+fn private_key(config: &Config) -> anyhow::Result<PrivateKey> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&config.state_dir)
+        .with_context(|| format!("creating {}", config.state_dir.display()))?;
+    let path = config.state_dir.join(wireguard::KEY_FILE);
+    let (key, source) = wireguard::load_key(&path)?;
+    match source {
+        KeySource::Kept => {}
+        KeySource::Created => info!(file = %path.display(), "created the WireGuard key"),
+        KeySource::Replaced => warn!(
+            file = %path.display(),
+            "the WireGuard key file held no valid key; replaced it with a new key"
+        ),
+    }
+    Ok(key)
+}
+
+/// Publishes the node's public key as its annotation, through `nodes/status`, which accepts
+/// metadata but not the node's spec.
+async fn publish_key(nodes: &Api<Node>, name: &str, public: &wireguard::Key) -> anyhow::Result<()> {
+    let patch = serde_json::json!({
+        "metadata": { "annotations": { wireguard::ANNOTATION: wireguard::encode(public) } }
+    });
+    nodes
+        .patch_status(name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await
+        .with_context(|| format!("annotating node {name}"))?;
+    Ok(())
+}
+
+/// The WireGuard connection and what the last sync reported.
+struct Encryption {
+    client: WireGuard,
+    /// Nodes skipped at the last sync, logged when they change.
+    skipped: Vec<wireguard::Skipped>,
 }
 
 /// What [`follow_nodes`] keeps in place.
@@ -494,10 +603,14 @@ struct Following {
     rules: Rules,
     overlay: Option<Overlay>,
     handle: rtnetlink::Handle,
+    /// With WireGuard.
+    wireguard: Option<Encryption>,
 }
 
 /// Keeps routes, the overlay device and the overlay's peers in line with the cluster's nodes
-/// and re-applies the `plexus` table, until the agent is told to stop.
+/// and re-applies the `plexus` table, until the agent is told to stop. Stops the agent when
+/// the node's address or interface MTU no longer match the overlay's, so the next agent sets
+/// it up again.
 async fn follow_nodes(
     config: &Config,
     nodes: Api<Node>,
@@ -510,7 +623,9 @@ async fn follow_nodes(
         mut rules,
         overlay,
         handle,
+        mut wireguard,
     } = following;
+    let api = nodes.clone();
     let (reader, writer) = reflector::store::<Node>();
     let events = reflector(writer, watcher(nodes, watcher::Config::default())).default_backoff();
     let mut events = std::pin::pin!(events);
@@ -533,6 +648,7 @@ async fn follow_nodes(
                 if let Err(e) = result {
                     warn!("{e:#}");
                 }
+                check_underlay(&handle, overlay.as_ref()).await?;
             }
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
@@ -541,45 +657,119 @@ async fn follow_nodes(
             continue;
         }
         let nodes = reader.state();
-        let desired = routes::desired(&config.node_name, nodes.iter().map(AsRef::as_ref));
+        let own = nodes
+            .iter()
+            .find(|n| n.metadata.name.as_deref() == Some(config.node_name.as_str()));
         if let Some(o) = &overlay {
-            let peers = routes::peers(&config.node_name, nodes.iter().map(AsRef::as_ref));
-            accept_peers(&mut rules, o.port, peers, metrics).await;
-        }
-        let result = apply_routes(&handle, pod_cidr, &desired, overlay.as_ref()).await;
-        Metrics::sync(&metrics.route_syncs, result.is_ok());
-        if let Ok(mut state) = shared.routes.lock() {
-            state.routes = desired
-                .iter()
-                .map(|(&dst, &via)| plexus_api::NodeRoute { dst, via })
-                .collect();
-            state.last_sync = Some(plexus_api::RouteSync {
-                ok: result.is_ok(),
-                at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs()),
-            });
-        }
-        match result {
-            Ok((added, removed)) => {
-                metrics
-                    .node_routes
-                    .set(i64::try_from(desired.len()).unwrap_or(i64::MAX));
-                if added + removed > 0 {
-                    info!(
-                        added,
-                        removed,
-                        routes = desired.len(),
-                        "routes to other nodes updated"
-                    );
-                }
+            let ip = own.and_then(|n| routes::internal_ip(n));
+            if let Some(why) = overlay::drift(o.local, o.underlay, ip, None) {
+                anyhow::bail!("{why}; restarting to set the overlay up again");
             }
-            Err(e) => {
-                warn!(error = %format!("{e:#}"), "updating routes failed; retrying on the next event");
+        }
+        let desired = routes::desired(&config.node_name, nodes.iter().map(AsRef::as_ref));
+        match overlay.as_ref().map(|o| &o.encap) {
+            Some(Encap::Geneve { port }) => {
+                let peers = routes::peers(&config.node_name, nodes.iter().map(AsRef::as_ref));
+                accept_peers(&mut rules, *port, peers, metrics).await;
             }
+            Some(Encap::WireGuard { public, .. }) => {
+                keep_key(&api, &config.node_name, own.map(AsRef::as_ref), public).await;
+            }
+            None => {}
+        }
+        let all: Vec<&Node> = nodes.iter().map(AsRef::as_ref).collect();
+        let result = apply_routes(
+            &handle,
+            pod_cidr,
+            &desired,
+            overlay.as_ref(),
+            wireguard.as_mut(),
+            Peering {
+                own: &config.node_name,
+                nodes: &all,
+                metrics,
+            },
+        )
+        .await;
+        record_routes(shared, &desired, result);
+    }
+    Ok(())
+}
+
+/// Stops the agent when the MTU of the interface holding the node's address no longer
+/// matches the overlay's, so the next agent sets it up again.
+async fn check_underlay(
+    handle: &rtnetlink::Handle,
+    overlay: Option<&Overlay>,
+) -> anyhow::Result<()> {
+    let Some(o) = overlay else {
+        return Ok(());
+    };
+    match overlay::underlay_mtu(handle, o.local).await {
+        Ok(mtu) => {
+            if let Some(why) = overlay::drift(o.local, o.underlay, None, Some(mtu)) {
+                anyhow::bail!("{why}; restarting to set the overlay up again");
+            }
+        }
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "cannot read the MTU of the node's interface");
         }
     }
     Ok(())
+}
+
+/// Publishes the node's public key again when its annotation differs.
+async fn keep_key(api: &Api<Node>, name: &str, own: Option<&Node>, public: &wireguard::Key) {
+    let published = own
+        .and_then(|n| n.metadata.annotations.as_ref())
+        .and_then(|a| a.get(wireguard::ANNOTATION));
+    if published.map(String::as_str) == Some(wireguard::encode(public).as_str()) {
+        return;
+    }
+    match publish_key(api, name, public).await {
+        Ok(()) => info!("published the WireGuard key again"),
+        Err(e) => warn!(error = %format!("{e:#}"), "cannot publish the WireGuard key"),
+    }
+}
+
+/// Records a route sync for the inventory and the metrics, and logs it.
+fn record_routes(
+    shared: &Shared,
+    desired: &std::collections::BTreeMap<Ipv4Net, Ipv4Addr>,
+    result: anyhow::Result<(usize, usize)>,
+) {
+    let metrics = &shared.metrics;
+    Metrics::sync(&metrics.route_syncs, result.is_ok());
+    if let Ok(mut state) = shared.routes.lock() {
+        state.routes = desired
+            .iter()
+            .map(|(&dst, &via)| plexus_api::NodeRoute { dst, via })
+            .collect();
+        state.last_sync = Some(plexus_api::RouteSync {
+            ok: result.is_ok(),
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        });
+    }
+    match result {
+        Ok((added, removed)) => {
+            metrics
+                .node_routes
+                .set(i64::try_from(desired.len()).unwrap_or(i64::MAX));
+            if added + removed > 0 {
+                info!(
+                    added,
+                    removed,
+                    routes = desired.len(),
+                    "routes to other nodes updated"
+                );
+            }
+        }
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "updating routes failed; retrying on the next event");
+        }
+    }
 }
 
 /// Lets `peers` send into the overlay when they changed; on failure `rules` stays as applied,
@@ -607,22 +797,82 @@ async fn accept_peers(rules: &mut Rules, port: u16, peers: Vec<Ipv4Addr>, metric
     }
 }
 
-/// Puts the overlay device back if needed and reconciles the routes to other nodes.
+/// What WireGuard's peers come from.
+struct Peering<'a> {
+    own: &'a str,
+    nodes: &'a [&'a Node],
+    metrics: &'a Metrics,
+}
+
+/// Puts the overlay device back if needed, with WireGuard sets its peers, and reconciles the
+/// routes to other nodes.
 async fn apply_routes(
     handle: &rtnetlink::Handle,
     pod_cidr: Ipv4Net,
     desired: &std::collections::BTreeMap<Ipv4Net, Ipv4Addr>,
     overlay: Option<&Overlay>,
+    wireguard: Option<&mut Encryption>,
+    peering: Peering<'_>,
 ) -> anyhow::Result<(usize, usize)> {
-    let tunnel = match overlay {
-        Some(o) => Some(Tunnel {
-            index: overlay::ensure(handle, o.port, o.mtu, o.address).await?,
-            local: o.local,
-            address: o.address,
-        }),
-        None => None,
+    let path = match overlay {
+        None => RoutePath::Native,
+        Some(o) => match &o.encap {
+            Encap::Geneve { port } => RoutePath::Geneve(Tunnel {
+                index: overlay::ensure(handle, *port, o.mtu, o.address).await?,
+                local: o.local,
+                address: o.address,
+            }),
+            Encap::WireGuard { port, key, .. } => {
+                let state = wireguard.context("no generic netlink connection for WireGuard")?;
+                let index = set_peers(handle, state, o, *port, key, &peering).await?;
+                RoutePath::WireGuard {
+                    index,
+                    address: o.address,
+                }
+            }
+        },
     };
-    Ok(routes::reconcile(handle, pod_cidr, desired, tunnel.as_ref()).await?)
+    Ok(routes::reconcile(handle, pod_cidr, desired, &path).await?)
+}
+
+/// Puts the WireGuard device back if needed and makes its peers the nodes that published a
+/// key. Returns the device's index.
+async fn set_peers(
+    handle: &rtnetlink::Handle,
+    state: &mut Encryption,
+    o: &Overlay,
+    port: u16,
+    key: &PrivateKey,
+    peering: &Peering<'_>,
+) -> anyhow::Result<u32> {
+    let ready = wireguard::ensure(handle, &mut state.client, port, o.mtu, o.address, key).await?;
+    let (wanted, skipped) = wireguard::wanted(
+        peering.own,
+        &ready.public,
+        port,
+        peering.nodes.iter().copied(),
+    );
+    if skipped != state.skipped {
+        for s in &skipped {
+            warn!(node = %s.node, "not a WireGuard peer: {}", s.reason);
+        }
+        state.skipped = skipped;
+    }
+    let plan = wireguard::plan(&ready.peers, &wanted);
+    if !plan.is_empty() {
+        state.client.apply(ready.index, &plan).await?;
+        info!(
+            set = plan.set.len(),
+            removed = plan.remove.len(),
+            peers = wanted.len(),
+            "WireGuard peers updated"
+        );
+    }
+    peering
+        .metrics
+        .wireguard_peers
+        .set(i64::try_from(wanted.len()).unwrap_or(i64::MAX));
+    Ok(ready.index)
 }
 
 /// Waits until the node has a pod CIDR and, if `need_ip`, an `InternalIP`.

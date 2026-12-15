@@ -1,6 +1,7 @@
-# The agent only reads: Nodes for their pod CIDRs and addresses, with policy.enabled what
-# network policies select and allow, and with policy.enabled or services.enabled Services and
-# their endpoint slices.
+# The agent reads: Nodes for their pod CIDRs and addresses, with policy.enabled what network
+# policies select and allow, and with policy.enabled or services.enabled Services and their
+# endpoint slices. With routing.mode=wireguard it also annotates its node with its public key
+# through nodes/status, which takes metadata but not the node's spec.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -11,6 +12,11 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
+  {{- if eq .Values.routing.mode "wireguard" }}
+  - apiGroups: [""]
+    resources: ["nodes/status"]
+    verbs: ["patch"]
+  {{- end }}
   {{- if .Values.policy.enabled }}
   - apiGroups: [""]
     resources: ["pods", "namespaces"]

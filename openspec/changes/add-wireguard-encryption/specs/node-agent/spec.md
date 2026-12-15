@@ -25,8 +25,8 @@ at start, and remove the device with any other mode.
 #### Scenario: Without permission to publish its key the agent stops
 
 - **WHEN** the agents switch to `wireguard` without permission to patch `nodes/status`
-- **THEN** each agent exits saying it cannot publish its WireGuard key, and with the
-  permission they start
+- **THEN** an agent started that way exits saying it cannot publish its WireGuard key, and
+  with the permission the agents start
 
 #### Scenario: Switching back to native routing removes WireGuard
 

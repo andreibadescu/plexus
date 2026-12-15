@@ -83,15 +83,71 @@ between the nodes:
   the MTU of the node's interface holding its `InternalIP`, minus 36.
 - **Only nodes send into it.** Packets that arrive through the device enter the node as if a
   pod sent them, so the `plexus` nftables table drops Geneve from any source other than a
-  node's `InternalIP`, updated as nodes come and go. Reverse-path filtering also drops inner
+  node's `InternalIP` over IPv4, updated as nodes come and go, and all Geneve over IPv6 (the
+  device listens on both; nodes talk over IPv4). The filter also matches packets that arrive
+  decapsulated: one to the Geneve port would be decapsulated again by the same socket, so a
+  pod could smuggle a packet with any source inside. Reverse-path filtering also drops inner
   sources the overlay would not route back. This keeps out hosts outside the cluster, not a
-  machine that forges a node's address on the network; encryption is on the roadmap.
+  machine that forges a node's address on the network; [WireGuard](#wireguard-encryption)
+  authenticates every packet.
 - **Repair and switching.** The agent checks the device at every sync and creates it again if
   it is gone; an agent that cannot create it at start exits, so its node stays `NotReady`.
   Back on `native`, it deletes the device and its routes. The device, its routes and the
   filter stay in the kernel while the agent restarts.
 - The Service interface programs are not attached to `plexus-geneve`, and its address is no
   NodePort address: it carries traffic between nodes only.
+
+## WireGuard encryption
+
+With `routing.mode: wireguard`, case 2 goes through WireGuard: encrypted and authenticated
+in UDP between the nodes' `InternalIP`s.
+
+```text
+ node 172.18.0.3                                                   node 172.18.0.4
+ 10.244.2.0/24 dev plexus-wg scope link src 10.244.1.1
+   peer <key of 172.18.0.4>: endpoint 172.18.0.4:51871, allowed 10.244.2.0/24
+                             ──► UDP 172.18.0.3 → 172.18.0.4:51871 ──►  plexus-wg
+ plexus-wg: 10.244.1.1/32        [encrypted: IPv4 10.244.1.5 → 10.244.2.7]  → 10.244.2.7/32 dev plx…
+```
+
+- **One device, one route and one peer per node.** `plexus-wg` is the kernel's WireGuard
+  device, listening on UDP 51871 (`routing.wireguardPort`; not WireGuard's customary 51820,
+  so a tunnel of your own does not collide). Each other node is a peer with its public key,
+  its `InternalIP` as endpoint and its pod CIDR as allowed addresses; the route to that CIDR
+  only names the device, which picks the peer by destination. WireGuard checks every
+  decrypted packet's source against the sending peer's allowed addresses, so a node can only
+  send from its own pod CIDR, and drops anything from senders without a peer key.
+- **Keys.** Each agent generates its private key once (32 random bytes, clamped as X25519
+  requires) and keeps it in `/var/lib/plexus/wireguard.key`, mode 0600, written atomically;
+  it never reaches the API or the logs. The kernel derives the public key, which the agent
+  publishes as the node annotation `plexus.andreibadescu.com/wireguard-public-key` through
+  `nodes/status`, and puts back at every sync if it is changed. The key survives agent
+  restarts and reboots, so peers keep their sessions. To rotate it, delete the file and
+  `plexus-wg` on the node and restart its agent.
+- **Peers by difference.** At every sync the agent reads the device's peers and changes only
+  what differs: new nodes are added, moved ones updated, gone ones removed. Unchanged peers
+  are not touched, so their sessions stay up. A node publishing this node's own key, or a
+  key an earlier node already uses (a cloned disk), is skipped with a warning.
+- **Fail closed.** The routes to every other node go into `plexus-wg` whether or not that
+  node has published a key. WireGuard drops packets for a node without a peer, so a new node
+  is reached once the others have read its key, and nothing is ever sent in clear instead.
+- **Node-side address, MTU, repair, switching** work as with Geneve: the device holds the
+  first host of the pod CIDR; pods get the interface MTU minus 60 (outer IPv4, UDP and
+  WireGuard's 32 bytes); a deleted device is created again with the same key; an agent that
+  cannot create the device or publish its key at start exits, so its node stays `NotReady`;
+  switching to another mode deletes the device.
+- **What is encrypted.** Pod traffic between nodes, and the node's own traffic to pods on
+  other nodes, which leaves from the device's address. Not encrypted: traffic between node
+  addresses (host-network pods, the kubelet, the API server) and pod traffic to another
+  node's own address, which leaves masqueraded.
+
+### The overlay follows the node
+
+Geneve and WireGuard are set up from the node's `InternalIP` and the MTU of the interface
+holding it. The agent compares the `InternalIP` at every node sync and the MTU at every
+resync; when either changes it exits, naming the old and new value, and the restarted agent
+sets the overlay up from the new ones. Traffic keeps flowing on the kernel's state
+meanwhile; pods keep their MTU until they are recreated.
 
 ## Addresses
 
@@ -276,7 +332,11 @@ outside (see above).
   capability except `NET_ADMIN` (routes, nftables, attaching programs) and `BPF` (loading
   them), has a read-only root filesystem, no privilege escalation and the default seccomp
   profile. From the API it reads Nodes, with policy on pods, namespaces and network
-  policies, and with policy or Services on Services and endpoint slices; it writes nothing.
+  policies, and with policy or Services on Services and endpoint slices. It writes nothing,
+  except with WireGuard its node's public key annotation, through `nodes/status`: that
+  subresource takes metadata but not the node's spec, so the agent cannot change taints or
+  pod CIDRs, but a compromised agent could annotate other nodes, and so point peers at a key
+  it holds; the agent is privileged on its node anyway.
   With Services on it also mounts the node's cgroup hierarchy read-only, to attach the socket
   programs to its root.
 - The programs read packet headers up to the ports and TCP flags, and the headers of the
@@ -289,7 +349,9 @@ outside (see above).
   another's identity.
 - The Geneve overlay is not encrypted. Each node accepts Geneve only from the other nodes'
   `InternalIP`s; a machine that can forge one of those addresses on the network between the
-  nodes can still inject packets, as with any unauthenticated overlay.
+  nodes can still inject packets, as with any unauthenticated overlay. With WireGuard, pod
+  traffic between nodes is encrypted and authenticated; each node's private key stays in
+  `/var/lib/plexus` on that node, readable only by root.
 - The socket is mode 0600 in a 0700 directory. The plugin, run by the container runtime as
   root, is the only client.
 - Images are built from static musl binaries on Alpine, scanned with Trivy, signed with
@@ -301,6 +363,7 @@ outside (see above).
 | --- | --- | --- |
 | Pod wiring | routed veth, static gateway neighbour | routed veth, eBPF |
 | Between nodes | native routing or Geneve (kernel tunnel routes) | native routing or VXLAN/Geneve (eBPF) |
+| Encryption | WireGuard between nodes, keys in node annotations | WireGuard or IPsec, keys in its own node objects |
 | Services | eBPF at the socket for cluster IPs, on node interfaces for NodePorts; or kube-proxy | eBPF kube-proxy replacement, socket or per-packet, with session affinity, Maglev and DSR |
 | NetworkPolicy | eBPF, node-local label identities, Service backends resolved before NAT | eBPF, cluster-wide identities, its own Service load balancing |
 | Visibility | Prometheus metrics, eBPF flow events with verdicts (`plexus observe`) | Hubble flows and metrics |

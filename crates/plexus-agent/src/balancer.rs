@@ -656,7 +656,8 @@ fn decode_backend(value: [u8; 8]) -> Backend {
 }
 
 /// The node's interfaces with a global IPv4 address, other than loopback, pod interfaces and
-/// the overlay device (traffic between nodes, without Ethernet headers), with those addresses.
+/// the overlay and WireGuard devices (traffic between nodes, without Ethernet headers), with
+/// those addresses.
 async fn node_interfaces(handle: &Handle) -> anyhow::Result<HashMap<u32, (String, Vec<Ipv4Addr>)>> {
     let mut names = HashMap::new();
     let mut links = handle.link().get().execute();
@@ -665,9 +666,12 @@ async fn node_interfaces(handle: &Handle) -> anyhow::Result<HashMap<u32, (String
             LinkAttribute::IfName(name) => Some(name.clone()),
             _ => None,
         });
-        if let Some(name) = name
-            .filter(|n| n != "lo" && n != crate::overlay::DEVICE && !n.starts_with(POD_INTERFACE))
-        {
+        if let Some(name) = name.filter(|n| {
+            n != "lo"
+                && n != crate::overlay::DEVICE
+                && n != crate::wireguard::DEVICE
+                && !n.starts_with(POD_INTERFACE)
+        }) {
             names.insert(link.header.index, name);
         }
     }

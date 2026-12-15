@@ -38,12 +38,20 @@ Usage anywhere:
   frames.py - geneve PORT NODE INNER_SOURCE INNER_DESTINATION
           a Geneve packet (VNI 1, IPv4 inside) to NODE:6081 carrying a UDP datagram from
           INNER_SOURCE:PORT to INNER_DESTINATION:8081, sent from an ordinary UDP socket
+
+Usage as root anywhere:
+
+  frames.py INTERFACE capture SECONDS MARKER PORT PREFIX
+          counts the frames on INTERFACE for SECONDS and prints "frames N marker N port N
+          prefix N": all frames, those holding MARKER, IPv4 UDP ones from or to PORT, and
+          IPv4 ones with an address starting with PREFIX
 """
 
 import errno
 import socket
 import struct
 import sys
+import time
 
 SRC = socket.inet_aton("192.0.2.1")
 DST = socket.inet_aton("192.0.2.2")
@@ -147,8 +155,41 @@ def geneve(port, node, inner_src, inner_dst):
     print(f"sent a Geneve packet to {node}:6081 with {inner_src}:{port} -> {inner_dst}:8081 inside")
 
 
+def capture(interface, seconds, marker, port, prefix):
+    """Counts the frames on INTERFACE for SECONDS: all of them, those holding MARKER, IPv4 UDP
+    ones from or to PORT, and IPv4 ones with an address starting with PREFIX."""
+    counts = {"frames": 0, "marker": 0, "port": 0, "prefix": 0}
+    mark = marker.encode()
+    with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003)) as sock:
+        sock.bind((interface, 0))
+        sock.settimeout(0.2)
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            try:
+                frame = sock.recv(65535)
+            except TimeoutError:
+                continue
+            counts["frames"] += 1
+            if mark in frame:
+                counts["marker"] += 1
+            if len(frame) < 34 or frame[12:14] != b"\x08\x00":
+                continue
+            packet = frame[14:]
+            src, dst = socket.inet_ntoa(packet[12:16]), socket.inet_ntoa(packet[16:20])
+            if src.startswith(prefix) or dst.startswith(prefix):
+                counts["prefix"] += 1
+            header = (packet[0] & 0x0F) * 4
+            if packet[9] == 17 and len(packet) >= header + 4:
+                if port in struct.unpack("!HH", packet[header : header + 4]):
+                    counts["port"] += 1
+    print(" ".join(f"{k} {v}" for k, v in counts.items()))
+
+
 def main():
     interface, kind, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+    if kind == "capture":
+        capture(interface, port, sys.argv[4], int(sys.argv[5]), sys.argv[6])
+        return
     if kind == "geneve":
         geneve(port, sys.argv[4], sys.argv[5], sys.argv[6])
         return

@@ -1,7 +1,8 @@
 //! Routes to the other nodes' pod CIDRs. With native routing every node reaches a remote pod
 //! by sending the packet to the node that owns the pod's CIDR, without encapsulation; with
 //! the overlay the route sends it into the Geneve device with that node as tunnel
-//! destination (`overlay.rs`).
+//! destination (`overlay.rs`); with WireGuard it sends it into the WireGuard device, which
+//! picks the peer by destination (`wireguard.rs`).
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -81,26 +82,48 @@ pub struct Owned {
     pub via: Option<Ipv4Addr>,
     /// Tunnel destination, for routes into the overlay.
     pub tunnel: Option<Ipv4Addr>,
+    /// Output interface, for routes into a device without gateway or tunnel: WireGuard.
+    pub device: Option<u32>,
     /// Whether it is the `unreachable` route for the node's own CIDR.
     pub unreachable: bool,
 }
 
-/// What to change so the kernel matches `desired`, natively or into the overlay, plus an
-/// `unreachable` route for the node's own CIDR: packets for an address no local pod holds are
-/// dropped instead of leaving through the default route.
+/// How packets for other nodes' pods leave this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Path {
+    /// Via each node's address.
+    Native,
+    /// Into the Geneve overlay, with each node's address as tunnel destination.
+    Geneve(Tunnel),
+    /// Into the WireGuard device, which picks the peer by destination.
+    WireGuard {
+        /// The device's interface index.
+        index: u32,
+        /// The device's address: the source of the node's own packets.
+        address: Ipv4Addr,
+    },
+}
+
+/// What to change so the kernel matches `desired` along `path`, plus an `unreachable` route
+/// for the node's own CIDR: packets for an address no local pod holds are dropped instead of
+/// leaving through the default route.
 #[must_use]
 pub fn plan(
     current: &[Owned],
     own: Ipv4Net,
     desired: &BTreeMap<Ipv4Net, Ipv4Addr>,
-    overlay: bool,
+    path: &Path,
 ) -> (Vec<Owned>, Vec<Owned>) {
     let mut wanted: Vec<Owned> = desired
         .iter()
         .map(|(&dst, &node)| Owned {
             dst,
-            via: (!overlay).then_some(node),
-            tunnel: overlay.then_some(node),
+            via: matches!(path, Path::Native).then_some(node),
+            tunnel: matches!(path, Path::Geneve(_)).then_some(node),
+            device: match path {
+                Path::WireGuard { index, .. } => Some(*index),
+                _ => None,
+            },
             unreachable: false,
         })
         .collect();
@@ -108,6 +131,7 @@ pub fn plan(
         dst: own,
         via: None,
         tunnel: None,
+        device: None,
         unreachable: true,
     });
     let add = wanted
@@ -123,8 +147,7 @@ pub fn plan(
     (add, remove)
 }
 
-/// Makes the kernel's routes with protocol [`ROUTE_PROTO_NODE`] match the plan: into the
-/// overlay with `tunnel`, natively without.
+/// Makes the kernel's routes with protocol [`ROUTE_PROTO_NODE`] match the plan along `path`.
 ///
 /// # Errors
 ///
@@ -133,24 +156,24 @@ pub async fn reconcile(
     handle: &Handle,
     own: Ipv4Net,
     desired: &BTreeMap<Ipv4Net, Ipv4Addr>,
-    tunnel: Option<&Tunnel>,
+    path: &Path,
 ) -> Result<(usize, usize), rtnetlink::Error> {
     let current: Vec<RouteMessage> = owned_routes(handle).await?;
     let parsed: Vec<Owned> = current.iter().filter_map(owned).collect();
-    let (add, remove) = plan(&parsed, own, desired, tunnel.is_some());
+    let (add, remove) = plan(&parsed, own, desired, path);
     for route in &remove {
         // Delete what the kernel holds, which may lack attributes `message` would add.
         let held = current
             .iter()
             .find(|r| owned(r).as_ref() == Some(route))
             .cloned()
-            .unwrap_or_else(|| message(route, tunnel));
+            .unwrap_or_else(|| message(route, path));
         handle.route().del(held).execute().await?;
     }
     for route in &add {
         handle
             .route()
-            .add(message(route, tunnel))
+            .add(message(route, path))
             .replace()
             .execute()
             .await?;
@@ -178,10 +201,12 @@ fn owned(route: &RouteMessage) -> Option<Owned> {
     let mut dst = Ipv4Addr::UNSPECIFIED;
     let mut via = None;
     let mut tunnel = None;
+    let mut oif = None;
     for attr in &route.attributes {
         match attr {
             RouteAttribute::Destination(RouteAddress::Inet(a)) => dst = *a,
             RouteAttribute::Gateway(RouteAddress::Inet(a)) => via = Some(*a),
+            RouteAttribute::Oif(index) => oif = Some(*index),
             RouteAttribute::Encap(encaps) => {
                 for encap in encaps {
                     if let RouteLwTunnelEncap::Ip(RouteIpTunnel::Destination(a)) = encap {
@@ -192,18 +217,22 @@ fn owned(route: &RouteMessage) -> Option<Owned> {
             _ => {}
         }
     }
+    let unreachable = route.header.kind == RouteType::Unreachable;
     Some(Owned {
         dst: Ipv4Net::new(dst, route.header.destination_prefix_length).ok()?,
         via,
         tunnel,
-        unreachable: route.header.kind == RouteType::Unreachable,
+        // Native and overlay routes name an interface too; only a bare one is a device route.
+        device: oif.filter(|_| via.is_none() && tunnel.is_none() && !unreachable),
+        unreachable,
     })
 }
 
 /// The route as the kernel wants it. A route into the overlay names the device, the node's
 /// address as outer source, the peer as tunnel destination and the device's address as
-/// preferred source for the node's own packets.
-fn message(route: &Owned, overlay: Option<&Tunnel>) -> RouteMessage {
+/// preferred source for the node's own packets. A route into WireGuard names the device and
+/// its address as preferred source.
+fn message(route: &Owned, path: &Path) -> RouteMessage {
     let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
         .destination_prefix(route.dst.addr(), route.dst.prefix_len())
         .protocol(RouteProtocol::Other(ROUTE_PROTO_NODE));
@@ -213,7 +242,7 @@ fn message(route: &Owned, overlay: Option<&Tunnel>) -> RouteMessage {
     if let Some(via) = route.via {
         builder = builder.gateway(via);
     }
-    if let (Some(peer), Some(tunnel)) = (route.tunnel, overlay) {
+    if let (Some(peer), Path::Geneve(tunnel)) = (route.tunnel, path) {
         builder = builder
             .output_interface(tunnel.index)
             .scope(RouteScope::Link)
@@ -225,6 +254,12 @@ fn message(route: &Owned, overlay: Option<&Tunnel>) -> RouteMessage {
                 RouteIpTunnel::Ttl(overlay::TTL),
             ]);
     }
+    if let Some(index) = route.device {
+        builder = builder.output_interface(index).scope(RouteScope::Link);
+        if let Path::WireGuard { address, .. } = path {
+            builder = builder.pref_source(*address);
+        }
+    }
     builder.build()
 }
 
@@ -233,6 +268,16 @@ mod tests {
     use super::*;
     use k8s_openapi::api::core::v1::{NodeAddress, NodeSpec, NodeStatus};
     use kube::api::ObjectMeta;
+
+    const GENEVE: Path = Path::Geneve(Tunnel {
+        index: 7,
+        local: Ipv4Addr::new(172, 18, 0, 2),
+        address: Ipv4Addr::new(10, 244, 0, 1),
+    });
+    const WIREGUARD: Path = Path::WireGuard {
+        index: 9,
+        address: Ipv4Addr::new(10, 244, 0, 1),
+    };
 
     fn node(name: &str, cidr: Option<&str>, ip: Option<&str>) -> Node {
         Node {
@@ -303,7 +348,7 @@ mod tests {
             &[keep.clone(), stale.clone(), moved.clone()],
             own,
             &desired,
-            false,
+            &Path::Native,
         );
         assert_eq!(remove, vec![stale, moved]);
         assert_eq!(add.len(), 2);
@@ -318,9 +363,9 @@ mod tests {
     fn plan_is_empty_when_in_sync() {
         let own: Ipv4Net = "10.244.0.0/24".parse().unwrap();
         let current = [unreachable(own)];
-        let (add, remove) = plan(&current, own, &BTreeMap::new(), false);
+        let (add, remove) = plan(&current, own, &BTreeMap::new(), &Path::Native);
         assert!(add.is_empty() && remove.is_empty());
-        let (add, remove) = plan(&current, own, &BTreeMap::new(), true);
+        let (add, remove) = plan(&current, own, &BTreeMap::new(), &GENEVE);
         assert!(add.is_empty() && remove.is_empty());
     }
 
@@ -329,6 +374,7 @@ mod tests {
             dst: dst.parse().unwrap(),
             via: Some(via.parse().unwrap()),
             tunnel: None,
+            device: None,
             unreachable: false,
         }
     }
@@ -338,6 +384,7 @@ mod tests {
             dst: dst.parse().unwrap(),
             via: None,
             tunnel: Some(peer.parse().unwrap()),
+            device: None,
             unreachable: false,
         }
     }
@@ -347,6 +394,7 @@ mod tests {
             dst: own,
             via: None,
             tunnel: None,
+            device: None,
             unreachable: true,
         }
     }
@@ -375,11 +423,16 @@ mod tests {
             gone.clone(),
             unreachable(own),
         ];
-        let (add, remove) = plan(&current, own, &desired, true);
+        let (add, remove) = plan(&current, own, &desired, &GENEVE);
         assert_eq!(add, vec![overlay_route("10.244.1.0/24", "172.18.0.3")]);
         assert_eq!(remove, vec![was_native, moved, gone]);
         // Back to native: every overlay route goes.
-        let (add, remove) = plan(&[kept.clone(), unreachable(own)], own, &desired, false);
+        let (add, remove) = plan(
+            &[kept.clone(), unreachable(own)],
+            own,
+            &desired,
+            &Path::Native,
+        );
         assert_eq!(
             add,
             vec![
@@ -400,7 +453,7 @@ mod tests {
             address: "10.244.0.1".parse().unwrap(),
         };
         let route = overlay_route("10.244.1.0/24", "172.18.0.3");
-        let built = message(&route, Some(&tunnel));
+        let built = message(&route, &Path::Geneve(tunnel));
         assert!(built.attributes.contains(&RouteAttribute::Oif(7)));
         assert!(
             built
@@ -423,7 +476,7 @@ mod tests {
         assert_eq!(owned(&parsed), Some(route));
         // A native route has neither device nor tunnel.
         let plain = native("10.244.1.0/24", "172.18.0.3");
-        let built = message(&plain, Some(&tunnel));
+        let built = message(&plain, &Path::Geneve(tunnel));
         assert!(
             !built
                 .attributes
@@ -431,5 +484,79 @@ mod tests {
                 .any(|a| matches!(a, RouteAttribute::Encap(_) | RouteAttribute::Oif(_)))
         );
         assert_eq!(owned(&built), Some(plain));
+    }
+
+    fn device_route(dst: &str, index: u32) -> Owned {
+        Owned {
+            dst: dst.parse().unwrap(),
+            via: None,
+            tunnel: None,
+            device: Some(index),
+            unreachable: false,
+        }
+    }
+
+    #[test]
+    fn wireguard_routes_go_into_the_device_and_read_back() {
+        use rtnetlink::packet_core::{Emitable, Parseable};
+
+        let own: Ipv4Net = "10.244.0.0/24".parse().unwrap();
+        let desired = BTreeMap::from([
+            (
+                "10.244.1.0/24".parse().unwrap(),
+                "172.18.0.3".parse().unwrap(),
+            ),
+            (
+                "10.244.2.0/24".parse().unwrap(),
+                "172.18.0.4".parse().unwrap(),
+            ),
+        ]);
+        let was_geneve = overlay_route("10.244.1.0/24", "172.18.0.3");
+        let kept = device_route("10.244.2.0/24", 9);
+        // A route into an earlier device, gone with it or left behind.
+        let stale = device_route("10.244.3.0/24", 4);
+        let current = [
+            was_geneve.clone(),
+            kept.clone(),
+            stale.clone(),
+            unreachable(own),
+        ];
+        let (add, remove) = plan(&current, own, &desired, &WIREGUARD);
+        assert_eq!(add, vec![device_route("10.244.1.0/24", 9)]);
+        assert_eq!(remove, vec![was_geneve, stale]);
+        // Back to native: every device route goes.
+        let (add, remove) = plan(
+            &[kept.clone(), unreachable(own)],
+            own,
+            &desired,
+            &Path::Native,
+        );
+        assert_eq!(add.len(), 2);
+        assert_eq!(remove, vec![kept.clone()]);
+
+        let built = message(&kept, &WIREGUARD);
+        assert!(built.attributes.contains(&RouteAttribute::Oif(9)));
+        assert!(
+            built
+                .attributes
+                .contains(&RouteAttribute::PrefSource(RouteAddress::Inet(
+                    "10.244.0.1".parse().unwrap()
+                )))
+        );
+        assert!(
+            !built
+                .attributes
+                .iter()
+                .any(|a| matches!(a, RouteAttribute::Encap(_) | RouteAttribute::Gateway(_)))
+        );
+        assert_eq!(built.header.scope, RouteScope::Link);
+        let mut bytes = vec![0; built.buffer_len()];
+        built.emit(&mut bytes);
+        let parsed = RouteMessage::parse(bytes.as_slice()).unwrap();
+        assert_eq!(owned(&parsed), Some(kept));
+        // A native route that names its interface, as the kernel reports it, is no device route.
+        let mut native_route = message(&native("10.244.1.0/24", "172.18.0.3"), &Path::Native);
+        native_route.attributes.push(RouteAttribute::Oif(2));
+        assert_eq!(owned(&native_route).unwrap().device, None);
     }
 }

@@ -10,7 +10,7 @@ Overview: [stack.andreibadescu.com/cni](https://stack.andreibadescu.com/cni).
 
 plexus gives every pod an address, connects pods across nodes, and enforces NetworkPolicy,
 balances Services and shows the flows pods make through eBPF programs. It is small enough to
-read in a weekend: about 12,700 lines of Rust with its tests and 1,100 lines of eBPF C, and
+read in a weekend: about 14,000 lines of Rust with its tests and 1,100 lines of eBPF C, and
 every design choice written down with its trade-offs.
 
 ```sh
@@ -20,9 +20,9 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
 ## Highlights
 
 - **Routed pod networking.** A veth pair per pod, no bridge. Each node routes every other
-  node's pod CIDR via that node, or through a Geneve overlay when the network between the
-  nodes doesn't carry pod addresses. Pods see each other's real addresses. Traffic leaving
-  the cluster is masqueraded.
+  node's pod CIDR via that node, through a Geneve overlay when the network between the
+  nodes doesn't carry pod addresses, or encrypted in WireGuard. Pods see each other's real
+  addresses. Traffic leaving the cluster is masqueraded.
 - **Safe by construction.** One agent per node owns its addresses and saves them atomically.
   It refuses to start on state it can't trust. Failed operations roll back. Nodes report
   `NotReady` while the agent is down instead of starting pods without a network.
@@ -42,8 +42,9 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
 - **Supply chain.** Multi-architecture images (amd64, arm64) from static binaries, scanned
   with Trivy, signed with cosign, with SBOMs. Dependencies are pinned and at least 7 days old.
 - **Tested for real.** Every push runs the end-to-end test on a three-node cluster without
-  kube-proxy: 75 checks, from "pods on different nodes connect" to "policy holds while the
-  agent is away" and pods across a network that drops their addresses, over the overlay.
+  kube-proxy: 87 checks, from "pods on different nodes connect" to "policy holds while the
+  agent is away" and pods across a network that drops their addresses, over Geneve and
+  WireGuard, with nothing readable on the wire.
 
 ## How it works
 
@@ -113,8 +114,8 @@ plexus-worker         ready  0.2.0    10.244.1.0/24  2/253      2       ok, 12s 
 | NetworkPolicy in eBPF with label identities | done |
 | kube-proxy replacement in eBPF | done |
 | Geneve overlay | done |
-| WireGuard encryption | next |
-| BGP | planned |
+| WireGuard encryption | done |
+| BGP | next |
 
 Plans and their evidence live in [`openspec/`](openspec/).
 

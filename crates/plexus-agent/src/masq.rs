@@ -54,7 +54,11 @@ pub fn ruleset(rules: &Rules) -> String {
         ));
     }
     if let Some((port, nodes)) = &rules.overlay {
-        // Packets into the overlay enter the node as if a pod sent them.
+        // Packets into the overlay enter the node as if a pod sent them. The rule also matches
+        // packets that arrive decapsulated on the overlay device, on purpose: one to the Geneve
+        // port would reach the same Geneve socket and be decapsulated again, so a pod on
+        // another node could slip in a packet with any source. Its source is a pod address,
+        // never a node's, so it is dropped.
         let filter = if nodes.is_empty() {
             format!("\t\tudp dport {port} drop\n")
         } else {
@@ -71,16 +75,27 @@ pub fn ruleset(rules: &Rules) -> String {
     if chains.is_empty() {
         return REMOVAL.to_string();
     }
+    let ip6 = match &rules.overlay {
+        // The Geneve device listens on IPv6 too, and nodes talk over IPv4.
+        Some((port, _)) => format!(
+            "table ip6 plexus\ndelete table ip6 plexus\ntable ip6 plexus {{\n\tchain input {{\n\t\ttype filter hook input priority filter; policy accept;\n\t\tudp dport {port} drop\n\t}}\n}}\n"
+        ),
+        None => REMOVAL_IP6.to_string(),
+    };
     format!(
-        "table ip plexus\ndelete table ip plexus\ntable ip plexus {{\n{}}}\n",
+        "table ip plexus\ndelete table ip plexus\ntable ip plexus {{\n{}}}\n{ip6}",
         chains.concat()
     )
 }
 
-/// Removes the `plexus` table, for when masquerading is turned off; harmless if absent.
-pub const REMOVAL: &str = "table ip plexus\ndelete table ip plexus\n";
+/// Removes the `ip6 plexus` table; harmless if absent.
+const REMOVAL_IP6: &str = "table ip6 plexus\ndelete table ip6 plexus\n";
 
-/// Applies `rules`; removes the table when they hold nothing.
+/// Removes the `plexus` tables, for when masquerading is turned off; harmless if absent.
+pub const REMOVAL: &str =
+    "table ip plexus\ndelete table ip plexus\ntable ip6 plexus\ndelete table ip6 plexus\n";
+
+/// Applies `rules`; removes the tables when they hold nothing.
 ///
 /// # Errors
 ///
@@ -122,7 +137,7 @@ mod tests {
         assert!(rules.contains("ip saddr 10.244.0.0/16 ip daddr != 10.244.0.0/16 masquerade"));
         assert!(rules.contains("type nat hook postrouting priority srcnat"));
         assert!(!rules.contains("meta mark") && !rules.contains("chain input"));
-        assert!(rules.starts_with(REMOVAL));
+        assert!(rules.ends_with(REMOVAL_IP6), "{rules}");
         let both = ruleset(&Rules {
             cluster,
             nodeports: true,
@@ -151,12 +166,26 @@ mod tests {
         assert!(rules.contains("type filter hook input priority filter; policy accept;"));
         assert!(rules.contains("udp dport 6081 ip saddr != { 172.18.0.3, 172.18.0.4 } drop"));
         assert!(rules.contains("masquerade"));
-        assert!(rules.starts_with(REMOVAL) && rules.ends_with("\t}\n}\n"));
+        assert!(rules.starts_with("table ip plexus\ndelete table ip plexus\n"));
+        // Over IPv6 nobody may send into the overlay, and the IPv4 rule names no interface,
+        // so it holds for packets decapsulated from the overlay too.
+        assert!(rules.ends_with(
+            "table ip6 plexus\ndelete table ip6 plexus\ntable ip6 plexus {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tudp dport 6081 drop\n\t}\n}\n"
+        ));
+        assert!(!rules.contains("iifname"));
         // Before the node list is known, nobody may send into the overlay.
         let alone = ruleset(&Rules {
             overlay: Some((7081, Vec::new())),
             ..Rules::default()
         });
         assert!(alone.contains("udp dport 7081 drop") && !alone.contains("postrouting"));
+        assert_eq!(alone.matches("udp dport 7081 drop").count(), 2);
+        assert!(alone.contains("table ip6 plexus {"));
+        // Without the overlay both tables go.
+        assert_eq!(ruleset(&Rules::default()), REMOVAL);
+        assert!(
+            REMOVAL.contains("delete table ip plexus")
+                && REMOVAL.contains("delete table ip6 plexus")
+        );
     }
 }

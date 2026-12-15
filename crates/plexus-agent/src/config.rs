@@ -37,6 +37,11 @@ pub enum Routing {
         /// The UDP port of the overlay.
         port: u16,
     },
+    /// Encrypted in WireGuard between the nodes' `InternalIP`s, listening on this UDP port.
+    WireGuard {
+        /// The UDP port WireGuard listens on, on every node.
+        port: u16,
+    },
 }
 
 impl Routing {
@@ -46,12 +51,17 @@ impl Routing {
         match self {
             Self::Native => "native",
             Self::Geneve { .. } => "geneve",
+            Self::WireGuard { .. } => "wireguard",
         }
     }
 }
 
 /// The Geneve port IANA assigned, the default.
 pub const GENEVE_PORT: u16 = 6081;
+
+/// The default WireGuard port: not WireGuard's customary 51820, so a tunnel the operator runs
+/// on the node does not collide with the CNI's.
+pub const WIREGUARD_PORT: u16 = 51871;
 
 /// Agent settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,10 +73,12 @@ pub struct Config {
     /// Whether to masquerade traffic leaving the cluster CIDR (`PLEXUS_MASQUERADE`, default true).
     pub masquerade: bool,
     /// MTU of pod interfaces (`PLEXUS_MTU`); when unset, the kernel default (1500) with native
-    /// routing and the node's interface MTU minus the overlay's headers with Geneve.
+    /// routing and the node's interface MTU minus the overlay's headers with Geneve or
+    /// WireGuard.
     pub mtu: Option<u32>,
-    /// How pod traffic reaches other nodes (`PLEXUS_ROUTING`: `native`, the default, or
-    /// `geneve`; `PLEXUS_GENEVE_PORT`, default 6081).
+    /// How pod traffic reaches other nodes (`PLEXUS_ROUTING`: `native`, the default, `geneve`
+    /// or `wireguard`; `PLEXUS_GENEVE_PORT`, default 6081; `PLEXUS_WIREGUARD_PORT`, default
+    /// 51871).
     pub routing: Routing,
     /// Where `/metrics` and `/healthz` are served (`PLEXUS_METRICS_ADDR`, default
     /// `0.0.0.0:9965`; `off` disables them).
@@ -166,18 +178,26 @@ impl Config {
             })
             .transpose()?;
 
-        let geneve_port = get("PLEXUS_GENEVE_PORT")
-            .map(|v| {
-                v.parse::<u16>().ok().filter(|p| *p > 0).with_context(|| {
-                    format!("PLEXUS_GENEVE_PORT {v:?} must be a port from 1 to 65535")
+        let port = |key: &str, default: u16| {
+            get(key)
+                .map(|v| {
+                    v.parse::<u16>()
+                        .ok()
+                        .filter(|p| *p > 0)
+                        .with_context(|| format!("{key} {v:?} must be a port from 1 to 65535"))
                 })
-            })
-            .transpose()?
-            .unwrap_or(GENEVE_PORT);
+                .transpose()
+                .map(|p| p.unwrap_or(default))
+        };
+        let geneve_port = port("PLEXUS_GENEVE_PORT", GENEVE_PORT)?;
+        let wireguard_port = port("PLEXUS_WIREGUARD_PORT", WIREGUARD_PORT)?;
         let routing = match get("PLEXUS_ROUTING").as_deref() {
             None | Some("native") => Routing::Native,
             Some("geneve") => Routing::Geneve { port: geneve_port },
-            Some(other) => bail!("PLEXUS_ROUTING {other:?} must be native or geneve"),
+            Some("wireguard") => Routing::WireGuard {
+                port: wireguard_port,
+            },
+            Some(other) => bail!("PLEXUS_ROUTING {other:?} must be native, geneve or wireguard"),
         };
 
         let metrics_addr = match get("PLEXUS_METRICS_ADDR").as_deref() {
@@ -295,6 +315,20 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(c.routing, Routing::Geneve { port: 7081 });
+        let c = Config::from_lookup(lookup(&[("PLEXUS_ROUTING", "wireguard")])).unwrap();
+        assert_eq!(
+            c.routing,
+            Routing::WireGuard {
+                port: WIREGUARD_PORT
+            }
+        );
+        assert_eq!(c.routing.name(), "wireguard");
+        let c = Config::from_lookup(lookup(&[
+            ("PLEXUS_ROUTING", "wireguard"),
+            ("PLEXUS_WIREGUARD_PORT", "51000"),
+        ]))
+        .unwrap();
+        assert_eq!(c.routing, Routing::WireGuard { port: 51000 });
     }
 
     #[test]
@@ -324,6 +358,8 @@ mod tests {
             ("PLEXUS_ROUTING", "vxlan"),
             ("PLEXUS_GENEVE_PORT", "0"),
             ("PLEXUS_GENEVE_PORT", "65536"),
+            ("PLEXUS_WIREGUARD_PORT", "0"),
+            ("PLEXUS_WIREGUARD_PORT", "65536"),
         ] {
             let err = Config::from_lookup(lookup(&[(key, value)])).unwrap_err();
             assert!(err.to_string().contains(key), "{key}={value}: {err}");

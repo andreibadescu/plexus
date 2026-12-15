@@ -7,9 +7,10 @@ the same variables with their defaults. Only `clusterCIDR` must match your clust
 | --- | --- | --- | --- |
 | `clusterCIDR` | `PLEXUS_CLUSTER_CIDR` | `10.244.0.0/16` | The CIDR every node's pod CIDR comes from (the controller manager's `--cluster-cidr`). Traffic leaving it is masqueraded. |
 | `masquerade` | `PLEXUS_MASQUERADE` | `true` | Rewrite the source of pod traffic leaving `clusterCIDR` to the node's address. Turn off only if the outside network routes pod addresses back to the nodes. |
-| `mtu` | `PLEXUS_MTU` | `0` (1500 natively; with the overlay, the node interface's MTU minus 36) | MTU of pod interfaces, 576 to 9216. Lower it when the node network's MTU is smaller. |
-| `routing.mode` | `PLEXUS_ROUTING` | `native` | How pod traffic reaches other nodes: `native` routes each node's pod CIDR via its `InternalIP` (nodes on one L2 network, or routers that know the pod CIDRs); `geneve` carries it in Geneve between the nodes' `InternalIP`s, for networks that do not carry pod addresses ([architecture](architecture.md#the-geneve-overlay)). The overlay needs the kernel's `geneve` module and the port open between nodes; an agent that cannot create its device exits, so its node stays `NotReady`. |
-| `routing.genevePort` | `PLEXUS_GENEVE_PORT` | `6081` | The overlay's UDP port, 1 to 65535. Only the cluster's nodes may send to it. |
+| `mtu` | `PLEXUS_MTU` | `0` (1500 natively; with Geneve, the node interface's MTU minus 36; with WireGuard, minus 60) | MTU of pod interfaces, 576 to 9216. Lower it when the node network's MTU is smaller. |
+| `routing.mode` | `PLEXUS_ROUTING` | `native` | How pod traffic reaches other nodes: `native` routes each node's pod CIDR via its `InternalIP` (nodes on one L2 network, or routers that know the pod CIDRs); `geneve` carries it in Geneve between the nodes' `InternalIP`s, for networks that do not carry pod addresses ([architecture](architecture.md#the-geneve-overlay)); `wireguard` carries it encrypted in WireGuard between the nodes' `InternalIP`s, on any network ([architecture](architecture.md#wireguard-encryption)). Geneve and WireGuard need the kernel's `geneve` or `wireguard` module and the port open between nodes; an agent that cannot create its device exits, so its node stays `NotReady`. With `wireguard` the chart lets the agent patch `nodes/status`, to publish its public key as the annotation `plexus.andreibadescu.com/wireguard-public-key`. |
+| `routing.genevePort` | `PLEXUS_GENEVE_PORT` | `6081` | The Geneve overlay's UDP port, 1 to 65535. Only the cluster's nodes may send to it, over IPv4. |
+| `routing.wireguardPort` | `PLEXUS_WIREGUARD_PORT` | `51871` | The UDP port WireGuard listens on, 1 to 65535, the same on every node. Not WireGuard's customary 51820, so a tunnel of your own on the node does not collide. |
 | `resyncSeconds` | `PLEXUS_RESYNC_SECONDS` | `30` | How often routes and masquerade rules are re-applied without changes, to repair drift. At least 5. |
 | `flows.enabled` | `PLEXUS_FLOWS` | `true` | Observe the pods' flows with eBPF for `plexus observe`. Needs Linux 6.6 or later; with `policy.enabled=false`, an agent that cannot load it reports the observer unavailable and pods are unaffected. |
 | `policy.enabled` | `PLEXUS_POLICY` | `true` | Enforce Kubernetes NetworkPolicy with eBPF ([network policy](network-policy.md)). Needs Linux 6.6 or later and the BPF file system at `/sys/fs/bpf`. An agent that cannot enforce exits, so its node stays `NotReady` instead of starting pods without their policies. |
@@ -46,6 +47,10 @@ helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \
 # Nodes in different subnets, or a cloud network that drops pod addresses:
 helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \
   --set routing.mode=geneve
+
+# Pod traffic between nodes encrypted, on any network:
+helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \
+  --set routing.mode=wireguard
 
 # Scraped by kube-prometheus-stack:
 helm upgrade plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system --reuse-values \

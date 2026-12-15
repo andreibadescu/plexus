@@ -95,7 +95,7 @@ pub(crate) struct RouteRow {
     pub(crate) destination: String,
     /// That node's address.
     pub(crate) via: String,
-    /// How the route reaches it: `native` or `geneve`.
+    /// How the route reaches it: `native`, `geneve` or `wireguard`.
     pub(crate) routing: String,
 }
 

@@ -115,6 +115,9 @@ pub enum Routing {
     Native,
     /// In Geneve between the nodes' addresses.
     Geneve,
+    /// Encrypted in WireGuard between the nodes' addresses.
+    #[serde(rename = "wireguard")]
+    WireGuard,
 }
 
 impl std::fmt::Display for Routing {
@@ -122,6 +125,7 @@ impl std::fmt::Display for Routing {
         f.write_str(match self {
             Self::Native => "native",
             Self::Geneve => "geneve",
+            Self::WireGuard => "wireguard",
         })
     }
 }
@@ -563,6 +567,13 @@ mod tests {
             panic!("not an inventory: {older}");
         };
         assert_eq!(older.routing, Routing::Native);
+        let encrypted = json.replace(r#""routing":"geneve""#, r#""routing":"wireguard""#);
+        let Response::Inventory(encrypted) = serde_json::from_str::<Response>(&encrypted).unwrap()
+        else {
+            panic!("not an inventory: {encrypted}");
+        };
+        assert_eq!(encrypted.routing, Routing::WireGuard);
+        assert_eq!(encrypted.routing.to_string(), "wireguard");
         assert_eq!(
             serde_json::to_string(&Request::Inventory).unwrap(),
             r#"{"op":"inventory"}"#

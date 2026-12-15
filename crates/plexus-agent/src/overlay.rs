@@ -56,6 +56,28 @@ pub const fn inner_mtu(underlay: u32) -> u32 {
     underlay.saturating_sub(OVERHEAD)
 }
 
+/// What changed since the overlay was set up from the node's address `local` and the MTU
+/// `underlay` of the interface holding it, given the address and MTU found now (`None`:
+/// not known now). The agent then exits, and the next one sets the overlay up again.
+#[must_use]
+pub fn drift(
+    local: Ipv4Addr,
+    underlay: u32,
+    ip: Option<Ipv4Addr>,
+    mtu: Option<u32>,
+) -> Option<String> {
+    if let Some(ip) = ip.filter(|ip| *ip != local) {
+        return Some(format!(
+            "the node's InternalIP changed from {local} to {ip}"
+        ));
+    }
+    mtu.filter(|m| *m != underlay).map(|m| {
+        format!(
+            "the MTU of the interface holding the node's address changed from {underlay} to {m}"
+        )
+    })
+}
+
 /// Whether `link` is the overlay device as the agent creates it for `port`.
 #[must_use]
 pub fn is_overlay(link: &LinkMessage, port: u16) -> bool {
@@ -109,11 +131,12 @@ async fn links(handle: &Handle) -> anyhow::Result<Vec<LinkMessage>> {
         .context("listing interfaces")
 }
 
-async fn find(handle: &Handle) -> anyhow::Result<Option<LinkMessage>> {
+/// The interface called `device`, if there is one.
+pub(crate) async fn find(handle: &Handle, device: &str) -> anyhow::Result<Option<LinkMessage>> {
     Ok(links(handle)
         .await?
         .into_iter()
-        .find(|link| name(link) == Some(DEVICE)))
+        .find(|link| name(link) == Some(device)))
 }
 
 /// The MTU of the interface that holds `ip`, the node's `InternalIP`.
@@ -157,7 +180,7 @@ pub async fn ensure(
     mtu: u32,
     address: Ipv4Addr,
 ) -> anyhow::Result<u32> {
-    let mut link = find(handle).await?;
+    let mut link = find(handle, DEVICE).await?;
     if let Some(existing) = link.as_ref().filter(|l| !is_overlay(l, port)) {
         info!(
             device = DEVICE,
@@ -188,18 +211,34 @@ pub async fn ensure(
             .await
             .with_context(|| format!("creating {DEVICE} (Geneve on UDP port {port})"))?;
         info!(device = DEVICE, port, mtu, "created the overlay device");
-        find(handle)
+        find(handle, DEVICE)
             .await?
             .with_context(|| format!("{DEVICE} is missing after it was created"))?
     };
+    settle(handle, &link, mtu, address).await
+}
+
+/// Brings `link`, a device the agent made, up with MTU `mtu` and `address` as its only
+/// address, and returns its index.
+///
+/// # Errors
+///
+/// Returns the first netlink failure, naming what was being done.
+pub(crate) async fn settle(
+    handle: &Handle,
+    link: &LinkMessage,
+    mtu: u32,
+    address: Ipv4Addr,
+) -> anyhow::Result<u32> {
+    let device = name(link).unwrap_or("the overlay device").to_string();
     let index = link.header.index;
-    if crate::overlay::mtu(&link) != Some(mtu) || !link.header.flags.contains(LinkFlags::Up) {
+    if crate::overlay::mtu(link) != Some(mtu) || !link.header.flags.contains(LinkFlags::Up) {
         handle
             .link()
             .set(LinkUnspec::new_with_index(index).mtu(mtu).up().build())
             .execute()
             .await
-            .with_context(|| format!("setting the MTU of {DEVICE} and bringing it up"))?;
+            .with_context(|| format!("setting the MTU of {device} and bringing it up"))?;
     }
     let mut present = false;
     let mut others = Vec::new();
@@ -226,7 +265,7 @@ pub async fn ensure(
             .del(other)
             .execute()
             .await
-            .with_context(|| format!("removing another address from {DEVICE}"))?;
+            .with_context(|| format!("removing another address from {device}"))?;
     }
     if !present {
         handle
@@ -234,7 +273,7 @@ pub async fn ensure(
             .add(index, IpAddr::V4(address), 32)
             .execute()
             .await
-            .with_context(|| format!("adding {address}/32 to {DEVICE}"))?;
+            .with_context(|| format!("adding {address}/32 to {device}"))?;
     }
     Ok(index)
 }
@@ -245,7 +284,17 @@ pub async fn ensure(
 ///
 /// Returns netlink failures.
 pub async fn remove(handle: &Handle) -> anyhow::Result<bool> {
-    let Some(link) = find(handle).await? else {
+    delete(handle, DEVICE).await
+}
+
+/// Deletes the interface called `device`, and with it its routes. Returns whether there was
+/// one.
+///
+/// # Errors
+///
+/// Returns netlink failures.
+pub(crate) async fn delete(handle: &Handle, device: &str) -> anyhow::Result<bool> {
+    let Some(link) = find(handle, device).await? else {
         return Ok(false);
     };
     handle
@@ -253,7 +302,7 @@ pub async fn remove(handle: &Handle) -> anyhow::Result<bool> {
         .del(link.header.index)
         .execute()
         .await
-        .with_context(|| format!("deleting {DEVICE}"))?;
+        .with_context(|| format!("deleting {device}"))?;
     Ok(true)
 }
 
@@ -303,5 +352,20 @@ mod tests {
             InfoGeneve::InnerProtoInherit,
         ];
         assert!(!is_overlay(&link(InfoKind::Geneve, one_peer), 6081));
+    }
+
+    #[test]
+    fn a_changed_address_or_mtu_sets_the_overlay_up_again() {
+        let local = Ipv4Addr::new(172, 18, 0, 3);
+        assert_eq!(drift(local, 1500, Some(local), Some(1500)), None);
+        assert_eq!(drift(local, 1500, None, None), None);
+        assert_eq!(
+            drift(local, 1500, Some(Ipv4Addr::new(172, 18, 0, 9)), Some(1500)).as_deref(),
+            Some("the node's InternalIP changed from 172.18.0.3 to 172.18.0.9")
+        );
+        assert_eq!(
+            drift(local, 1500, Some(local), Some(1400)).as_deref(),
+            Some("the MTU of the interface holding the node's address changed from 1500 to 1400")
+        );
     }
 }

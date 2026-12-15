@@ -9,8 +9,9 @@
 - **kube-proxy** for Services, or plexus balancing them itself (`services.enabled`, which
   also needs cgroup v2; see [without kube-proxy](#without-kube-proxy)).
 - **Nodes on one L2 network**, so a node can reach another node's pod CIDR through that
-  node's address, or the [Geneve overlay](#nodes-on-different-networks) for networks that
-  do not carry pod addresses. Linux nodes with nftables and IPv4 forwarding enabled.
+  node's address, or the [Geneve overlay](#nodes-on-different-networks) or
+  [WireGuard](#encrypting-traffic-between-nodes) for networks that do not carry pod
+  addresses. Linux nodes with nftables and IPv4 forwarding enabled.
 - IPv4 only for now.
 - **Linux 6.6 or newer and the BPF file system at `/sys/fs/bpf`** for network policy and the
   flow observer. systemd mounts it on common distributions; kind nodes need the host's (see
@@ -100,6 +101,31 @@ time; until every node has switched, nodes in different modes cannot reach each 
 on a network that drops pod addresses. Switch in a maintenance window, and recreate pods
 afterwards so they get the new MTU.
 
+## Encrypting traffic between nodes
+
+To encrypt pod traffic between nodes, on any network, carry it in WireGuard between the nodes'
+`InternalIP`s ([how](architecture.md#wireguard-encryption)):
+
+```sh
+helm install plexus oci://ghcr.io/andreibadescu/charts/plexus --namespace kube-system \
+  --set clusterCIDR=10.244.0.0/16 --set routing.mode=wireguard
+```
+
+- Open UDP 51871 (`routing.wireguardPort`) between the nodes' `InternalIP`s.
+- The kernel needs the `wireguard` module (in Linux since 5.6). An agent that cannot create its
+  `plexus-wg` device, or publish its public key, exits with the reason, and its node stays
+  `NotReady`.
+- The chart lets the agent patch `nodes/status` to publish its key as the annotation
+  `plexus.andreibadescu.com/wireguard-public-key`. Each node's private key stays in
+  `/var/lib/plexus/wireguard.key` on that node.
+- Pods get an MTU 60 bytes below the node interface's unless `mtu` is set, and remote pods see
+  the node's own connections from the first address of the node's pod CIDR, as with Geneve.
+- Traffic between node addresses (host-network pods, the kubelet, the API server) is not
+  encrypted.
+
+Switching works as between `native` and `geneve`: in a maintenance window, recreating pods
+afterwards.
+
 ## Try it on kind
 
 ```sh
@@ -163,6 +189,8 @@ from a node completely, after its pods are gone, run on it:
 rm -f /etc/cni/net.d/05-plexus.conflist /opt/cni/bin/plexus
 rm -rf /var/lib/plexus /var/run/plexus /sys/fs/bpf/plexus
 nft delete table ip plexus
+nft delete table ip6 plexus # with routing.mode=geneve
 ip route flush proto 112
 ip link del plexus-geneve   # with routing.mode=geneve
+ip link del plexus-wg       # with routing.mode=wireguard
 ```

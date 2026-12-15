@@ -75,6 +75,8 @@ spec:
               value: {{ .Values.routing.mode | quote }}
             - name: PLEXUS_GENEVE_PORT
               value: {{ .Values.routing.genevePort | quote }}
+            - name: PLEXUS_WIREGUARD_PORT
+              value: {{ .Values.routing.wireguardPort | quote }}
             - name: PLEXUS_RESYNC_SECONDS
               value: {{ .Values.resyncSeconds | quote }}
             - name: PLEXUS_FLOWS
