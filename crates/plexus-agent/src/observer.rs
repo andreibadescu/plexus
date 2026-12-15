@@ -96,16 +96,21 @@ async fn observe(shared: &Shared, resync: Duration) -> anyhow::Result<()> {
     let mut resync = tokio::time::interval(resync);
     resync.tick().await;
     let mut lost_seen = 0;
+    let mut link_events = true;
     loop {
         tokio::select! {
             batch = batches.recv() => match batch {
                 Some(batch) => publish(shared, &kernel, &batch).await,
                 None => bail!("the flow event reader stopped"),
             },
-            message = links.next() => match message {
-                Some((message, _)) => kernel.on_link_message(message, shared),
-                None => bail!("link events ended"),
-            },
+            message = links.next(), if link_events => {
+                if let Some((message, _)) = message {
+                    kernel.on_link_message(message, shared);
+                } else {
+                    warn!("link events ended; new pod interfaces are found at each resync only");
+                    link_events = false;
+                }
+            }
             _ = resync.tick() => {
                 if let Err(e) = kernel.scan(&handle, shared).await {
                     warn!(error = %format!("{e:#}"), "listing pod interfaces failed; retrying at the next resync");

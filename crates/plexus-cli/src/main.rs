@@ -217,13 +217,20 @@ async fn observe(
     gather::observe(client, &cli.namespace, nodes, follow, &sender);
     drop(sender);
     let mut streams = nodes.iter().filter(|n| n.agent_pod.is_some()).count();
-    let mut waiting = streams;
+    // Nodes whose stream said whether it follows, and how many do.
+    let mut answered = std::collections::HashSet::new();
+    let mut following = 0;
     let widths = flows::widths(nodes);
     if follow && cli.output == Output::Table {
         print_line(&flows::line(&flows::HEADER.map(String::from), &widths));
     }
     let mut collected: Vec<Flow> = Vec::new();
     while let Some(update) = updates.recv().await {
+        let node = match &update {
+            gather::FlowUpdate::Message(node, _) | gather::FlowUpdate::Ended(node, _) => {
+                node.clone()
+            }
+        };
         match update {
             gather::FlowUpdate::Message(_, ObserveMessage::Flow(mut flow)) => {
                 flows::label(&mut flow, &pods);
@@ -237,19 +244,14 @@ async fn observe(
                 } else {
                     print_line(&flows::line(&flows::cells(&flow), &widths));
                 }
+                continue;
             }
-            gather::FlowUpdate::Message(_, ObserveMessage::Following) => {
-                waiting = waiting.saturating_sub(1);
-                if waiting == 0 {
-                    warn(&format!(
-                        "following flows on {streams} nodes; Ctrl-C to stop"
-                    ));
-                }
-            }
+            gather::FlowUpdate::Message(_, ObserveMessage::Following) => following += 1,
             gather::FlowUpdate::Message(node, ObserveMessage::Lost { count }) => {
                 warn(&format!(
                     "{node}: {count} flows dropped, the CLI fell behind"
                 ));
+                continue;
             }
             gather::FlowUpdate::Message(node, ObserveMessage::Error { message }) => {
                 warn(&format!("{node}: {message}"));
@@ -260,13 +262,21 @@ async fn observe(
                 if let Some(failure) = failure {
                     warn(&format!("{node}: {failure}"));
                     failed = true;
-                } else if follow {
+                } else if follow && answered.contains(&node) && !failed {
                     warn(&format!("{node}: the agent ended the stream"));
                 }
                 if streams == 0 {
                     break;
                 }
             }
+        }
+        if follow
+            && answered.insert(node)
+            && answered.len() == nodes.iter().filter(|n| n.agent_pod.is_some()).count()
+        {
+            warn(&format!(
+                "following flows on {following} nodes; Ctrl-C to stop"
+            ));
         }
     }
     if !follow {
