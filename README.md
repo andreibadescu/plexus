@@ -94,7 +94,7 @@ plexus-worker         ready  0.2.0    10.244.1.0/24  2/253      2       ok, 12s 
 | Pod networking: IPAM, routed veths, routes between nodes, masquerade | done |
 | Distribution: Helm, manifest, signed multi-arch images, metrics, settings, docs | done |
 | `plexus` CLI: status, endpoints, routes | done |
-| Flow observer (eBPF, Hubble-like): `plexus observe` | next |
+| Flow observer in eBPF: `plexus observe` | next |
 | NetworkPolicy in eBPF with label identities | planned |
 | kube-proxy replacement in eBPF | planned |
 | Overlay (VXLAN/Geneve) and WireGuard encryption | planned |

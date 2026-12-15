@@ -62,5 +62,5 @@ The plugin logs nothing: its errors reach the runtime and show up in the pod's e
 
 ## Flows
 
-A Hubble-like flow observer, with eBPF programs on each pod's interface and a `plexus
-observe` command, is the next milestone.
+A flow observer, with eBPF programs on each pod's interface and a `plexus observe` command
+that shows the connections pods make, is the next milestone.
