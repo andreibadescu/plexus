@@ -30,7 +30,8 @@ The chart is the single source of truth for the manifest: after changing it, run
 ## Test cluster
 
 A CNI needs privileged containers, so clusters run in a separate Colima VM, `plexus`
-(4 CPUs, 8 GiB), with no folders shared from the workstation.
+(4 CPUs, 6 GiB), with no folders shared from the workstation. Other projects build on the
+same Mac, so it stays within that size and is stopped after each test round.
 
 ```sh
 scripts/vm up                         # create or start the VM, install kind and kubectl

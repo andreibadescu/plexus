@@ -65,7 +65,7 @@ case "${1-}" in
             exit 0
         fi
         if ! colima status -p "$profile" >/dev/null 2>&1; then
-            colima start -p "$profile" --cpu 4 --memory 8 --disk 40 --mount none \
+            colima start -p "$profile" --cpu 4 --memory 6 --disk 40 --mount none \
                 --activate=false --ssh-config=false --port-forwarder none
         fi
         check_isolation
