@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::os::fd::AsFd;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow, bail};
 use aya::Ebpf;
@@ -38,6 +38,12 @@ const PROGRAMS: [(&str, TcAttachType); 2] = [
 
 /// The prefix of the host side of every pod's veth (`plexus_api::Names`).
 const POD_INTERFACE: &str = "plx";
+
+/// How often the kernel's lost-event counter is read into the metric.
+const LOST_READ: Duration = Duration::from_secs(1);
+
+/// The shortest time between two warnings about lost events.
+const LOST_WARNING: Duration = Duration::from_secs(30);
 
 /// The observer's state, as flow requests and metrics see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +101,9 @@ async fn observe(shared: &Shared, resync: Duration) -> anyhow::Result<()> {
 
     let mut resync = tokio::time::interval(resync);
     resync.tick().await;
-    let mut lost_seen = 0;
+    let mut lost_read = tokio::time::interval(LOST_READ);
+    lost_read.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut lost_events = Lost::default();
     let mut link_events = true;
     loop {
         tokio::select! {
@@ -115,8 +123,8 @@ async fn observe(shared: &Shared, resync: Duration) -> anyhow::Result<()> {
                 if let Err(e) = kernel.scan(&handle, shared).await {
                     warn!(error = %format!("{e:#}"), "listing pod interfaces failed; retrying at the next resync");
                 }
-                lost_seen = count_lost(&lost, lost_seen, shared);
             }
+            _ = lost_read.tick() => count_lost(&lost, &mut lost_events, shared),
         }
     }
 }
@@ -196,24 +204,51 @@ async fn publish(shared: &Shared, kernel: &Kernel, batch: &[RawEvent]) {
         .inc_by(u64::try_from(batch.len()).unwrap_or(u64::MAX));
 }
 
-/// Adds the events the kernel dropped since `seen` to the metric; returns the new total.
-fn count_lost(lost: &PerCpuArray<MapData, u64>, seen: u64, shared: &Shared) -> u64 {
-    match lost.get(&0, 0) {
+/// Adds the events the kernel dropped since the last read to the metric, and warns about them
+/// when a warning is due.
+fn count_lost(counter: &PerCpuArray<MapData, u64>, lost: &mut Lost, shared: &Shared) {
+    match counter.get(&0, 0) {
         Ok(per_cpu) => {
-            let total: u64 = per_cpu.iter().sum();
-            if total > seen {
-                shared.metrics.flow_events_lost.inc_by(total - seen);
+            let (new, warning) = lost.update(per_cpu.iter().sum(), Instant::now());
+            if new > 0 {
+                shared.metrics.flow_events_lost.inc_by(new);
+            }
+            if let Some(count) = warning {
                 warn!(
-                    lost = total - seen,
+                    lost = count,
                     "the flow ring buffer was full; some flow events were dropped"
                 );
             }
-            total.max(seen)
         }
-        Err(e) => {
-            debug!(error = %e, "reading the lost-event counter failed");
-            seen
+        Err(e) => debug!(error = %e, "reading the lost-event counter failed"),
+    }
+}
+
+/// The events the kernel dropped: those already counted, and those not yet in a warning.
+#[derive(Debug, Default)]
+struct Lost {
+    counted: u64,
+    unwarned: u64,
+    warned: Option<Instant>,
+}
+
+impl Lost {
+    /// Takes the kernel's total at `now`. Returns the events to add to the metric, and the
+    /// events to warn about when a warning is due: at the first loss, then at most once per
+    /// [`LOST_WARNING`].
+    fn update(&mut self, total: u64, now: Instant) -> (u64, Option<u64>) {
+        let new = total.saturating_sub(self.counted);
+        self.counted = self.counted.max(total);
+        self.unwarned += new;
+        let due = self.unwarned > 0
+            && self
+                .warned
+                .is_none_or(|at| now.duration_since(at) >= LOST_WARNING);
+        if !due {
+            return (new, None);
         }
+        self.warned = Some(now);
+        (new, Some(std::mem::take(&mut self.unwarned)))
     }
 }
 
@@ -377,4 +412,44 @@ fn pod_interface(link: &LinkMessage) -> Option<String> {
             LinkAttribute::IfName(name) if name.starts_with(POD_INTERFACE) => Some(name.clone()),
             _ => None,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warnings_about_lost_events_are_limited() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut lost = Lost::default();
+        assert_eq!(lost.update(0, at(0)), (0, None), "nothing lost");
+        assert_eq!(
+            lost.update(5, at(1)),
+            (5, Some(5)),
+            "the first loss warns at once"
+        );
+        assert_eq!(lost.update(8, at(2)), (3, None), "counted, not warned");
+        assert_eq!(lost.update(10, at(3)), (2, None));
+        assert_eq!(
+            lost.update(10, at(30)),
+            (0, None),
+            "30 seconds have not passed"
+        );
+        assert_eq!(
+            lost.update(10, at(31)),
+            (0, Some(5)),
+            "one warning for the losses since the last one"
+        );
+        assert_eq!(
+            lost.update(10, at(70)),
+            (0, None),
+            "nothing new to warn about"
+        );
+        assert_eq!(
+            lost.update(11, at(71)),
+            (1, Some(1)),
+            "a loss after a quiet spell"
+        );
+    }
 }
