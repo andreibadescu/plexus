@@ -15,7 +15,9 @@
  *
  * Packets are never changed; only the policy drops them. The programs read untagged
  * Ethernet frames carrying IPv4 and pass everything else: plexus routes only IPv4 and never
- * tags pod traffic. A TCP segment whose header is shorter than 20 bytes is not observed.
+ * tags pod traffic. A TCP segment whose header is shorter than 20 bytes is not observed. A
+ * TCP, UDP, SCTP or ICMP packet whose header does not fit within the IPv4 packet is not
+ * observed either, and with ENFORCE it is dropped.
  *
  * struct flow_event is decoded field by field in crates/plexus-agent/src/flows.rs, and the
  * policy maps are written by crates/plexus-agent/src/datapath.rs. Change them together.
@@ -54,6 +56,13 @@ const volatile __u8 ENFORCE = 0;
 #define IPPROTO_SCTP_ 132
 
 #define IP_OFFSET_MASK 0x1fff
+
+/* The shortest header of each transport protocol the programs read. */
+#define TCP_HEADER 20
+#define UDP_HEADER 8
+#define SCTP_HEADER 12
+#define ICMP_HEADER 8
+
 #define IDLE_NS (30ULL * 1000000000ULL)
 #define CT_TCP_NS (6ULL * 3600 * 1000000000ULL)
 #define CT_OTHER_NS (120ULL * 1000000000ULL)
@@ -75,13 +84,17 @@ struct packet {
 	__be32 daddr;
 	__u16 sport;
 	__u16 dport;
+	/* Offsets from the start of the frame: the transport header, and the IPv4 packet's end. */
 	__u32 l4;
+	__u32 end;
 	__u8 protocol;
 	__u8 tcp_flags;
 	__u8 icmp_type;
 	__u8 icmp_code;
 	__u8 observable;
-	__u8 pad[3];
+	/* The transport header does not fit within the IPv4 packet. */
+	__u8 cut;
+	__u8 pad[2];
 };
 
 /* A pod interface: its pod's address (0 if unknown) and whether the pod is isolated. */
@@ -232,7 +245,9 @@ struct {
 /*
  * Reads the packet's IPv4 and transport headers. Returns 0 for a packet to pass untouched:
  * not IPv4, tagged, malformed, or a later fragment, which carries no ports and is useless
- * without its first fragment.
+ * without its first fragment. Marks a TCP, UDP, SCTP or ICMP packet cut when its header does
+ * not fit within the IPv4 packet, a first fragment too short for it included: its ports
+ * cannot be read, and receivers discard it.
  */
 static __always_inline int parse(struct __sk_buff *skb, struct packet *p)
 {
@@ -250,6 +265,7 @@ static __always_inline int parse(struct __sk_buff *skb, struct packet *p)
 	if (ip->frag_off & bpf_htons(IP_OFFSET_MASK))
 		return 0;
 	__builtin_memset(p, 0, sizeof(*p));
+	__builtin_memset(header, 0, sizeof(header));
 	p->ifindex = skb->ifindex;
 	p->saddr = ip->saddr;
 	p->daddr = ip->daddr;
@@ -258,42 +274,53 @@ static __always_inline int parse(struct __sk_buff *skb, struct packet *p)
 	/*
 	 * The transport header follows the IP options, at a variable offset. Copying it with a
 	 * helper keeps pointer arithmetic out of the program, which the kernel allows only with
-	 * CAP_PERFMON. The helper zeroes the buffer when it fails.
+	 * CAP_PERFMON. The helper reads the frame, which can run past the IPv4 packet (Ethernet
+	 * padding, or bytes a pod appended), so the header must also end within the packet's
+	 * total length. A GSO packet above 64 KiB (BIG TCP) has a total length of 0 and ends with
+	 * the frame.
 	 */
+	__u32 total = bpf_ntohs(ip->tot_len);
+
 	p->l4 = sizeof(*eth) + ip->ihl * 4;
+	p->end = total ? sizeof(*eth) + total : skb->len;
 	switch (p->protocol) {
 	case IPPROTO_TCP:
 		/* Ports, then the data offset in byte 12 and the flags in byte 13. */
-		if (bpf_skb_load_bytes(skb, p->l4, header, 14) == 0) {
-			p->tcp_flags = header[13];
-			/*
-			 * A data offset below 5 words claims a header shorter than 20 bytes. Byte 13
-			 * may then not hold the flags, and the receiving kernel drops the segment.
-			 * The policy still judges it by its ports; the observer skips it.
-			 */
-			if ((header[12] >> 4) < 5)
-				p->observable = 0;
-		} else {
+		if (p->l4 + TCP_HEADER > p->end || bpf_skb_load_bytes(skb, p->l4, header, 14) < 0)
+			goto cut;
+		p->tcp_flags = header[13];
+		/*
+		 * A data offset below 5 words claims a header shorter than 20 bytes. Byte 13 may
+		 * then not hold the flags, and the receiving kernel drops the segment. The policy
+		 * still judges it by its ports; the observer skips it.
+		 */
+		if ((header[12] >> 4) < 5)
 			p->observable = 0;
-			bpf_skb_load_bytes(skb, p->l4, header, 4);
-		}
-		p->sport = (header[0] << 8) | header[1];
-		p->dport = (header[2] << 8) | header[3];
 		break;
 	case IPPROTO_UDP:
+		if (p->l4 + UDP_HEADER > p->end || bpf_skb_load_bytes(skb, p->l4, header, 4) < 0)
+			goto cut;
+		break;
 	case IPPROTO_SCTP_:
-		bpf_skb_load_bytes(skb, p->l4, header, 4);
-		p->sport = (header[0] << 8) | header[1];
-		p->dport = (header[2] << 8) | header[3];
+		if (p->l4 + SCTP_HEADER > p->end || bpf_skb_load_bytes(skb, p->l4, header, 4) < 0)
+			goto cut;
 		break;
 	case IPPROTO_ICMP:
-		bpf_skb_load_bytes(skb, p->l4, header, 2);
+		if (p->l4 + ICMP_HEADER > p->end || bpf_skb_load_bytes(skb, p->l4, header, 2) < 0)
+			goto cut;
 		p->icmp_type = header[0];
 		p->icmp_code = header[1];
-		break;
+		return 1;
 	default:
-		break;
+		return 1;
 	}
+	/* TCP, UDP and SCTP start with the ports. */
+	p->sport = (header[0] << 8) | header[1];
+	p->dport = (header[2] << 8) | header[3];
+	return 1;
+cut:
+	p->cut = 1;
+	p->observable = 0;
 	return 1;
 }
 
@@ -361,13 +388,17 @@ static __always_inline int ct_related(struct __sk_buff *skb, const struct packet
 	if (p->icmp_type != ICMP_DEST_UNREACH && p->icmp_type != ICMP_TIME_EXCEEDED &&
 	    p->icmp_type != ICMP_PARAMETERPROB)
 		return 0;
-	if (bpf_skb_load_bytes(skb, p->l4 + 8, &inner, sizeof(inner)) < 0 || inner.ihl < 5)
+	/* Like the packet's own headers, the reported packet must lie within the IPv4 packet. */
+	if (p->l4 + 8 + sizeof(inner) > p->end ||
+	    bpf_skb_load_bytes(skb, p->l4 + 8, &inner, sizeof(inner)) < 0 || inner.ihl < 5)
 		return 0;
 	__u16 sport = 0, dport = 0;
 
 	if (inner.protocol == IPPROTO_TCP || inner.protocol == IPPROTO_UDP ||
 	    inner.protocol == IPPROTO_SCTP_) {
-		if (bpf_skb_load_bytes(skb, p->l4 + 8 + inner.ihl * 4, ports, 4) < 0)
+		__u32 at = p->l4 + 8 + inner.ihl * 4;
+
+		if (at + 4 > p->end || bpf_skb_load_bytes(skb, at, ports, 4) < 0)
 			return 0;
 		sport = (ports[0] << 8) | ports[1];
 		dport = (ports[2] << 8) | ports[3];
@@ -548,7 +579,8 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
 	__u64 now = bpf_ktime_get_ns();
 	__u8 verdict = VERDICT_FORWARDED;
 
-	if (ENFORCE && !decide(skb, &p, direction, now)) {
+	/* A cut packet has no ports to judge it by: with policy on it never passes. */
+	if (ENFORCE && (p.cut || !decide(skb, &p, direction, now))) {
 		verdict = VERDICT_DROPPED;
 		count_drop(direction);
 	}
