@@ -30,7 +30,18 @@ route sync, and exits 1 when a node is not fully served.
   `routing.mode=wireguard`): typically a kernel without the `wireguard` module or the port
   taken (`ss -ulpn`); change `routing.wireguardPort` or free it. **`cannot publish the
   WireGuard key`**: the agent may not patch `nodes/status`; the chart grants it with
-  `routing.mode=wireguard`, so a DaemonSet switched by hand lacks it.
+  `routing.mode=wireguard`, so a DaemonSet switched by hand lacks it. Followed by
+  `denied request` from `ValidatingAdmissionPolicy 'plexus-agent-nodes'`: the chart's
+  admission policy refused the write. `the plexus agent's token names no node` means the
+  cluster's service account tokens carry no node name (Kubernetes before 1.30, or the
+  `ServiceAccountTokenPodNodeInfo` feature turned off on 1.30 or 1.31): upgrade, or set
+  `admissionPolicy.enabled=false` ([security](architecture.md#security)). Any other message
+  of that policy means something tried to change more than the node's own key annotation.
+- **An agent exits with `holds N leases for pod CIDR …, but this node now has …`**: the
+  Node object was deleted and registered again with another pod CIDR. The agent reads the
+  pod CIDR only when it starts, so the node's pods still have old addresses. Drain the node
+  first, so the running agent frees them, then restart the agent; if leases remain, move
+  `/var/lib/plexus/ipam.json` aside once no pods on the node use the old addresses.
 - **An agent restarts with `restarting to set the overlay up again`**: the node's
   `InternalIP` or the MTU of its interface changed; the new agent uses the new value.
 - **Agents cannot reach the API server** in a cluster without kube-proxy: set
@@ -127,8 +138,8 @@ kubectl -n kube-system logs <agent> | grep BGP
   `no bgp ebgp-requires-policy` or a policy that accepts the prefix), that the clients route
   through it, and that NetworkPolicy allows them.
 
-The agent retries every failed session after a delay that grows to 30 s; a session that is
-down never makes the node `NotReady`.
+The agent retries every failed session after a wait between half and all of a delay that
+doubles from 1 s to 30 s; a session that is down never makes the node `NotReady`.
 
 ## `plexus observe` shows no flows for a node
 

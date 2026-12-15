@@ -122,9 +122,10 @@ in UDP between the nodes' `InternalIP`s.
   requires) and keeps it in `/var/lib/plexus/wireguard.key`, mode 0600, written atomically;
   it never reaches the API or the logs. The kernel derives the public key, which the agent
   publishes as the node annotation `plexus.andreibadescu.com/wireguard-public-key` through
-  `nodes/status`, and puts back at every sync if it is changed. The key survives agent
-  restarts and reboots, so peers keep their sessions. To rotate it, delete the file and
-  `plexus-wg` on the node and restart its agent.
+  `nodes/status`, limited to its own node by an [admission policy](#security), and puts back
+  at every sync if it is changed. The key survives agent restarts and reboots, so peers keep
+  their sessions. To rotate it, delete the file and `plexus-wg` on the node and restart its
+  agent.
 - **Peers by difference.** At every sync the agent reads the device's peers and changes only
   what differs: new nodes are added, moved ones updated, gone ones removed. Unchanged peers
   are not touched, so their sessions stay up. A node publishing this node's own key, or a
@@ -178,8 +179,10 @@ so the network routes pod addresses to the node that holds them:
   IPv4 unicast, 4-octet AS numbers and graceful restart; UPDATE and End-of-RIB; KEEPALIVE
   every third of the negotiated hold time (90 s offered); NOTIFICATION for every error it
   detects (bad marker, length or type, another AS, an unacceptable hold time, a bad router
-  ID, an unexpected message, an expired hold timer). A failed session is retried after 1 s,
-  doubling up to 30 s.
+  ID, an unexpected message, an expired hold timer). A failed session is retried after a
+  delay that doubles from 1 s to 30 s, each wait drawn at random between half the delay and
+  all of it, so nodes that lost their sessions together, when a router restarts, reconnect
+  spread out.
 - **Kept while the agent restarts.** The OPEN offers graceful restart with a restart time of
   120 s and the forwarding state kept. A peer that supports it keeps the node's route while
   the connection is down, as the kernel keeps forwarding, and drops what the new agent does
@@ -207,6 +210,13 @@ renamed, so a crash leaves the old or the new file. If saving fails, the change 
 
 If the file is unreadable, or holds addresses for a CIDR the node no longer has, the agent
 refuses to start. Starting empty could hand out addresses that running pods still use.
+
+The agent reads its node's pod CIDR once, when it starts, and builds the address pool, its
+route to its own CIDR, the overlay device's address and the BGP announcement from it.
+Kubernetes never changes a node's pod CIDR once set: it changes only when the Node object is
+deleted and the node registers again with a new one. Drain the node first, so the running
+agent frees its pods' addresses, then restart the agent: one that finds leases from the old
+CIDR refuses to start, as above.
 
 ## Plugin and agent
 
@@ -385,16 +395,26 @@ outside (see above).
   subresource takes metadata and status but not the node's spec, so the agent cannot change
   taints or pod CIDRs. With Services on it also mounts the node's cgroup hierarchy
   read-only, to attach the socket programs to its root.
-- **`patch` on `nodes/status` is cluster-wide.** RBAC cannot limit it to the agent's own
-  node. A compromised agent can rewrite any node's key annotation and its `InternalIP` in
-  `status.addresses`, so the other nodes would encrypt that node's pod traffic to a key and
+- **Each agent writes only its own node's key.** RBAC cannot limit `patch` on
+  `nodes/status` to the agent's own node, so on its own it would let a compromised agent, or
+  anyone with its token, rewrite any node's key annotation and its `InternalIP` in
+  `status.addresses`. The other nodes would then encrypt that node's pod traffic to a key and
   an address the attacker controls: redirection and interception, not only denial of
-  service. Protecting against a compromised node is out of scope (it holds its own key and
-  sees its own pods' traffic anyway). Ways to narrow it later: a ValidatingAdmissionPolicy
-  that lets the agent's service account change only the key annotation of the node its
-  token is bound to (`authentication.kubernetes.io/node-name` in the request's user info); a
-  separate key publisher with credentials scoped to one node; or peer endpoints taken from a
-  field the agent cannot write.
+  service. The chart therefore installs a ValidatingAdmissionPolicy, `plexus-agent-nodes`
+  (`admissionPolicy.enabled`, on by default), that the API server checks for every write to
+  a Node by the agent's service account. The token the kubelet gets for the agent's pod
+  names the pod's node (`authentication.kubernetes.io/node-name` in the request's user
+  info), and the policy lets such a request only update that Node, and on it only set the
+  annotation `plexus.andreibadescu.com/wireguard-public-key` to a base64 key. It refuses a
+  change to `status.addresses` or to anything else (status, spec, labels, other annotations,
+  finalizers, owner references), any other Node, creating or deleting Nodes, and tokens that
+  name no node. Other users' requests are not evaluated. The agent cannot mint a token for
+  another node: it may not create service account tokens. Needs Kubernetes 1.30 or newer,
+  where node names in pod-bound tokens are on by default (GA in 1.32). Not protected: the
+  node itself. Whoever controls a node holds its private key and sees its pods' traffic
+  anyway, may change its own key annotation, which only affects traffic to that node, and
+  has the kubelet's credentials, which the NodeRestriction admission plugin keeps to that
+  node.
 - The programs read packet headers up to the ports and TCP flags, and the headers of the
   packet an ICMP error reports, only within the IPv4 packet, never payloads. The pinned
   policy maps and links are in a root-only directory of the BPF file system; the flow maps

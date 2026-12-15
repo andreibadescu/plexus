@@ -7,7 +7,8 @@
 //! (`OpenConfirm`), and on the peer's KEEPALIVE is `Established`. It then sends one UPDATE
 //! with the pod CIDR and End-of-RIB, and keepalives every third of the hold time. Any error
 //! sends the NOTIFICATION that names it, when there is one, closes the connection and
-//! retries after a delay that grows from 1 s to 30 s.
+//! retries after a delay that grows from 1 s to 30 s, each wait drawn at random between half
+//! the step and the whole step.
 //!
 //! The OPEN offers graceful restart (RFC 4724) with the forwarding state kept, so a peer
 //! that supports it keeps the node's route while the agent restarts: the kernel keeps
@@ -564,6 +565,24 @@ pub fn backoff(delay: Duration, max: Duration) -> Duration {
     (delay * 2).min(max)
 }
 
+/// The wait before connecting again for a retry step `delay`: between half the step and the
+/// whole step, placed by `random`. Agents that lost their sessions together, when a router
+/// restarts, then do not all connect again at the same moment.
+#[must_use]
+pub fn jittered(delay: Duration, random: u64) -> Duration {
+    let half = delay / 2;
+    let spread = u64::try_from(delay.saturating_sub(half).as_nanos()).unwrap_or(u64::MAX);
+    half + Duration::from_nanos(random % spread.saturating_add(1))
+}
+
+/// A random value for [`jittered`]: the hash of nothing, keyed by a fresh `RandomState`
+/// whose keys come from the OS. Enough to spread reconnections; nothing depends on it being
+/// secret.
+fn random() -> u64 {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    RandomState::new().build_hasher().finish()
+}
+
 /// Starts a session with every peer, each in its own task, and returns their shared state.
 #[must_use]
 pub fn start(
@@ -607,7 +626,7 @@ pub async fn run(speaker: Arc<Speaker>, peer: BgpPeer, report: Report) {
         if established {
             delay = speaker.retry;
         }
-        tokio::time::sleep(delay).await;
+        tokio::time::sleep(jittered(delay, random())).await;
         delay = backoff(delay, speaker.retry_max);
     }
 }
@@ -1115,6 +1134,26 @@ mod tests {
             delays.iter().map(Duration::as_secs).collect::<Vec<_>>(),
             [1, 2, 4, 8, 16, 30, 30]
         );
+    }
+
+    #[test]
+    fn retry_delays_are_spread() {
+        // Each step's wait lies between half the step and the step.
+        for secs in [1, 2, 4, 8, 16, 30] {
+            let step = Duration::from_secs(secs);
+            assert_eq!(jittered(step, 0), step / 2);
+            assert_eq!(
+                jittered(step, u64::try_from((step / 2).as_nanos()).unwrap()),
+                step
+            );
+            assert!((step / 2..=step).contains(&jittered(step, u64::MAX)));
+        }
+        // Drawn waits for the 30 s step stay in bounds and differ.
+        let step = Duration::from_secs(30);
+        let waits: std::collections::BTreeSet<Duration> =
+            (0..100).map(|_| jittered(step, random())).collect();
+        assert!(waits.iter().all(|w| (step / 2..=step).contains(w)));
+        assert!(waits.len() > 90, "{} distinct waits of 100", waits.len());
     }
 
     #[tokio::test]

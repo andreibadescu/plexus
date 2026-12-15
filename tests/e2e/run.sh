@@ -33,12 +33,18 @@ mtu_changed=false
 paused_w2=
 router_on=false
 bgp_on=false
+node_writes=false
 
 k() { kubectl --context kind-plexus "$@"; }
 pass() { passed=$((passed + 1)); echo "PASS | $1 | $2"; }
 fail() { echo "FAIL | $1 | $2" >&2; exit 1; }
 
 cleanup() {
+    if [ "$node_writes" = true ]; then
+        k label node "$w1" plexus.dev/e2e- >/dev/null 2>&1 || true
+        k annotate node "$w1" plexus.dev/e2e- >/dev/null 2>&1 || true
+        rm -f "$dir/ca.crt" "$dir/empty.kubeconfig"
+    fi
     docker rm -f plexus-e2e-echo >/dev/null 2>&1 || true
     [ "$router_on" = false ] || docker rm -f plexus-e2e-router >/dev/null 2>&1 || true
     if [ "$bgp_on" = true ]; then
@@ -1254,6 +1260,72 @@ retry 120 restarted_for $((node_mtu - 60)) || fail "A changed interface MTU rest
 k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
 retry 30 over || fail "A changed interface MTU restarts the agent" "client-a -> server-b got no answer after the MTU changes"
 pass "A changed interface MTU restarts the agent" "$w1's eth0 MTU set to 1400: its agent restarted and plexus-wg got MTU 1340; back to $node_mtu: restarted again, MTU $((node_mtu - 60)), client-a -> server-b answered"
+
+# The agents' writes. The WireGuard ClusterRole lets the agent's service account patch every
+# node's status; the chart's admission policy keeps each agent to its own node's key. The
+# tokens come from the API as the kubelet gets them: one bound to w1's agent pod, which names
+# w1, and one bound to nothing. They are used without the administrator's certificate.
+agent_sa=system:serviceaccount:kube-system:plexus
+wg_annotation=plexus.andreibadescu.com/wireguard-public-key
+fake=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+k get validatingadmissionpolicy plexus-agent-nodes >/dev/null || fail "An agent publishes its own node's key" "no admission policy plexus-agent-nodes"
+can_any=$(k auth can-i patch nodes/status --as="$agent_sa")
+[ "$can_any" = yes ] || fail "An agent cannot change another node's key" "RBAC: can-i patch nodes/status as $agent_sa: $can_any"
+w1_agent=$(agent_pod "$w1")
+bound=$(k -n kube-system create token plexus --bound-object-kind Pod --bound-object-name "$w1_agent" --duration 10m)
+unbound=$(k -n kube-system create token plexus --duration 10m)
+k config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$dir/ca.crt"
+server=$(k config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+: > "$dir/empty.kubeconfig"
+node_writes=true
+# as TOKEN NODE PATCH: patches NODE through nodes/status with only TOKEN; prints the answer.
+as() { kubectl --kubeconfig "$dir/empty.kubeconfig" --server "$server" --certificate-authority "$dir/ca.crt" --token "$1" patch node "$2" --subresource status --type merge -p "$3" 2>&1 || true; }
+annotation() { printf '{"metadata":{"annotations":{"%s":"%s"}}}' "$1" "$2"; }
+# denied_by ANSWER MESSAGE: the policy refused the request with MESSAGE.
+denied_by() { case "$1" in *"ValidatingAdmissionPolicy 'plexus-agent-nodes'"*"denied request"*"$2"*) true ;; *) false ;; esac; }
+w1_key=$(wg_key "$w1")
+w2_key=$(wg_key "$w2")
+
+own=$(as "$bound" "$w1" "$(annotation "$wg_annotation" "$fake")")
+[ "$own" = "node/$w1 patched" ] || fail "An agent publishes its own node's key" "w1's agent token setting w1's key: $own"
+restored() { [ "$(wg_key "$w1")" = "$w1_key" ]; }
+retry 30 restored || fail "An agent publishes its own node's key" "$w1's key stayed $(wg_key "$w1") after the test set it"
+retry 60 web1_reached || fail "An agent publishes its own node's key" "client-b ($w2) cannot reach web-1 ($w1) after $w1's agent put its key back"
+pass "An agent publishes its own node's key" "a token bound to $w1_agent set $w1's key annotation to $(echo "$fake" | cut -c1-8)…: '$own'; $w1's agent put back $(echo "$w1_key" | cut -c1-8)… and client-b ($w2) reached web-1 ($w1)"
+
+other_node=$(as "$bound" "$w2" "$(annotation "$wg_annotation" "$fake")")
+denied_by "$other_node" "the plexus agent of node $w1 may only change that node, not $w2" || fail "An agent cannot change another node's key" "w1's agent token setting w2's key: $other_node"
+[ "$(wg_key "$w2")" = "$w2_key" ] || fail "An agent cannot change another node's key" "$w2's key changed to $(wg_key "$w2")"
+pass "An agent cannot change another node's key" "RBAC allows $agent_sa to patch nodes/status ($can_any), but a token bound to $w1_agent setting $w2's key annotation got '$(echo "$other_node" | sed 's/.*denied request: //')'; $w2's key stayed $(echo "$w2_key" | cut -c1-8)…"
+
+moved='{"status":{"addresses":[{"type":"InternalIP","address":"172.18.0.99"}]}}'
+own_addr=$(as "$bound" "$w1" "$moved")
+other_addr=$(as "$bound" "$w2" "$moved")
+denied_by "$own_addr" "may not change status.addresses" || fail "An agent cannot change node addresses" "w1's agent token replacing w1's addresses: $own_addr"
+denied_by "$other_addr" "may only change that node, not $w2" || fail "An agent cannot change node addresses" "w1's agent token replacing w2's addresses: $other_addr"
+if [ "$(node_ip "$w1")" != "$w1_ip" ] || [ "$(node_ip "$w2")" != "$w2_ip" ]; then
+    fail "An agent cannot change node addresses" "InternalIPs now $(node_ip "$w1") and $(node_ip "$w2")"
+fi
+pass "An agent cannot change node addresses" "a token bound to $w1_agent replacing status.addresses with 172.18.0.99: on $w1 '$(echo "$own_addr" | sed 's/.*denied request: //')', on $w2 '$(echo "$other_addr" | sed 's/.*denied request: //')'; InternalIPs stayed $w1_ip and $w2_ip"
+
+extra=$(as "$bound" "$w1" "$(annotation plexus.dev/e2e x)")
+label=$(as "$bound" "$w1" '{"metadata":{"labels":{"plexus.dev/e2e":"x"}}}')
+bad=$(as "$bound" "$w1" "$(annotation "$wg_annotation" not-a-key)")
+denied_by "$extra" "not other annotations" || fail "An agent cannot change anything else on its node" "another annotation: $extra"
+denied_by "$label" "not the node's status, spec, labels" || fail "An agent cannot change anything else on its node" "a label: $label"
+denied_by "$bad" "must hold a WireGuard public key" || fail "An agent cannot change anything else on its node" "a malformed key: $bad"
+left=$(k get node "$w1" -o jsonpath='{.metadata.annotations.plexus\.dev/e2e}{.metadata.labels.plexus\.dev/e2e}')
+if [ -n "$left" ] || [ "$(wg_key "$w1")" != "$w1_key" ]; then
+    fail "An agent cannot change anything else on its node" "$w1 has '$left' and key $(wg_key "$w1")"
+fi
+pass "An agent cannot change anything else on its node" "a token bound to $w1_agent on $w1: another annotation '$(echo "$extra" | sed 's/.*denied request: //')'; a label '$(echo "$label" | sed 's/.*denied request: //' | cut -c1-60)…'; key 'not-a-key' '$(echo "$bad" | sed 's/.*denied request: //')'; $w1 unchanged"
+
+nobody=$(as "$unbound" "$w1" "$(annotation "$wg_annotation" "$fake")")
+denied_by "$nobody" "the plexus agent's token names no node" || fail "A token bound to no node is refused" "an unbound token setting w1's key: $nobody"
+[ "$(wg_key "$w1")" = "$w1_key" ] || fail "A token bound to no node is refused" "$w1's key changed to $(wg_key "$w1")"
+rm -f "$dir/ca.crt" "$dir/empty.kubeconfig"
+node_writes=false
+pass "A token bound to no node is refused" "a token of $agent_sa bound to no object setting $w1's key annotation: '$(echo "$nobody" | sed 's/.*denied request: //' | cut -c1-90)…'; $w1's key unchanged"
 
 sudo nft delete table bridge plexus-e2e
 underlay_filtered=false

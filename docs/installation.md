@@ -2,8 +2,9 @@
 
 ## Requirements
 
-- **Kubernetes 1.29 or newer** with a CNI 1.0 runtime (containerd 1.7+, containerd 2.x or
-  CRI-O) and no other CNI installed.
+- **Kubernetes 1.30 or newer** with a CNI 1.0 runtime (containerd 1.7+, containerd 2.x or
+  CRI-O) and no other CNI installed. The chart installs an admission policy that needs
+  1.30 (see [encrypting traffic](#encrypting-traffic-between-nodes)).
 - **Pod CIDRs allocated to nodes** by kube-controller-manager (`--allocate-node-cidrs` with a
   `--cluster-cidr`, which `kubeadm init --pod-network-cidr` and kind set up).
 - **kube-proxy** for Services, or plexus balancing them itself (`services.enabled`, which
@@ -120,6 +121,13 @@ helm install plexus oci://ghcr.io/andreibadescu/charts/plexus --namespace kube-s
 - The chart lets the agent patch `nodes/status` to publish its key as the annotation
   `plexus.andreibadescu.com/wireguard-public-key`. Each node's private key stays in
   `/var/lib/plexus/wireguard.key` on that node.
+- RBAC lets that permission reach every node, so the chart also installs the admission
+  policy `plexus-agent-nodes`: each agent may set only its own node's key annotation, never
+  another node's or any node's addresses, which could redirect other nodes' traffic
+  ([security](architecture.md#security)). It reads the node from the agent pod's token,
+  which Kubernetes 1.30 and newer fill in (the `ServiceAccountTokenPodNodeInfo` feature,
+  GA in 1.32). Where tokens carry no node, the agents cannot publish their keys and exit
+  with the policy's message; `--set admissionPolicy.enabled=false` then runs without it.
 - Pods get an MTU 60 bytes below the node interface's unless `mtu` is set, and remote pods see
   the node's own connections from the first address of the node's pod CIDR, as with Geneve.
 - Traffic between node addresses (host-network pods, the kubelet, the API server) is not

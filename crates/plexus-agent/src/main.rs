@@ -558,7 +558,7 @@ async fn set_up_routing(
                 .context(why)?;
             publish_key(nodes, &config.node_name, &ready.public)
                 .await
-                .context("cannot publish the WireGuard key; routing.mode=wireguard needs patch on nodes/status, which the chart grants with it")?;
+                .context("cannot publish the WireGuard key; routing.mode=wireguard needs patch on nodes/status, which the chart grants with it, and its admission policy needs a token naming this node (Kubernetes 1.30 or newer)")?;
             let public = ready.public;
             info!(device = wireguard::DEVICE, port, mtu, %address, public_key = %wireguard::encode(&public), "WireGuard ready");
             connection = Some(client);

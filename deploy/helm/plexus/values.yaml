@@ -49,6 +49,14 @@ bgp:
 # to repair anything changed behind the agent's back. At least 5.
 resyncSeconds: 30
 
+admissionPolicy:
+  # Install a ValidatingAdmissionPolicy that lets the agents change only their own node, and
+  # on it only the WireGuard key annotation, never its addresses. RBAC alone lets every agent
+  # patch every node's status. Needs Kubernetes 1.30 or newer with node names in pod-bound
+  # tokens (on by default; GA in 1.32). Turn it off only where tokens carry no node name: the
+  # agents could not publish their keys.
+  enabled: true
+
 flows:
   # Observe the pods' flows with eBPF programs on their interfaces, for `plexus observe`.
   # Needs Linux 6.6 or later; on older kernels the agent reports the observer unavailable

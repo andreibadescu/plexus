@@ -1,7 +1,8 @@
 # The agent reads: Nodes for their pod CIDRs and addresses, with policy.enabled what network
 # policies select and allow, and with policy.enabled or services.enabled Services and their
 # endpoint slices. With routing.mode=wireguard it also annotates its node with its public key
-# through nodes/status, which takes metadata but not the node's spec.
+# through nodes/status, which takes metadata but not the node's spec. RBAC cannot limit that
+# to the agent's own node; the admission policy (admission.yaml) does.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

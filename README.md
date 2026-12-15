@@ -29,7 +29,9 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
   announces and listens on no port, and graceful restart keeps the routes while it restarts.
 - **Safe by construction.** One agent per node owns its addresses and saves them atomically.
   It refuses to start on state it can't trust. Failed operations roll back. Nodes report
-  `NotReady` while the agent is down instead of starting pods without a network.
+  `NotReady` while the agent is down instead of starting pods without a network. An
+  admission policy keeps each agent to its own node: it may set only that node's WireGuard
+  key.
 - **NetworkPolicy in eBPF.** Pod and namespace selectors, address blocks, named ports and
   ranges, ingress and egress, decided by label identities with a few map lookups per new
   connection. Stateful, enforced from a pod's first packet, and kept in force while the agent
@@ -122,8 +124,8 @@ plexus-worker         ready  0.2.0    10.244.1.0/24  2/253      2       ok, 12s 
 | Geneve overlay | done |
 | WireGuard encryption | done |
 | BGP: each node announces its pod CIDR | done |
-| Agents limited to their own node's key annotation (admission policy) | next |
-| BGP: Service load-balancer and external IPs, peers chosen per node | planned |
+| Agents limited to their own node's key annotation (admission policy) | done |
+| BGP: Service load-balancer and external IPs, peers chosen per node | next |
 | IPv6 and dual stack | planned |
 | Services: session affinity and health-check node ports | planned |
 | WireGuard key rotation on a schedule | planned |

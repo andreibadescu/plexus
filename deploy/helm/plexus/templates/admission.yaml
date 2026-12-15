@@ -1,0 +1,102 @@
+{{- if .Values.admissionPolicy.enabled }}
+# Holds each agent to its own node. RBAC cannot limit patch on nodes/status to one node, so
+# without this policy an agent, or anyone with its token, could rewrite another node's
+# WireGuard key annotation or addresses and redirect that node's traffic. The API server puts
+# the node of the pod a token is bound to in the request's user info (Kubernetes 1.30+); the
+# policy lets the agent's requests change only that node's key annotation.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: plexus-agent-nodes
+  labels:
+    {{- include "plexus.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["nodes", "nodes/status"]
+  matchConditions:
+    - name: plexus-agent
+      expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:plexus'
+  variables:
+    - name: node
+      expression: >-
+        has(request.userInfo.extra) &&
+        'authentication.kubernetes.io/node-name' in request.userInfo.extra &&
+        size(request.userInfo.extra['authentication.kubernetes.io/node-name']) == 1
+        ? request.userInfo.extra['authentication.kubernetes.io/node-name'][0] : ''
+    - name: key
+      expression: "'plexus.andreibadescu.com/wireguard-public-key'"
+    - name: update
+      expression: request.operation == 'UPDATE'
+    - name: oldAnnotations
+      expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: newAnnotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+  validations:
+    - expression: variables.node != ''
+      message: >-
+        the plexus agent's token names no node; it must be the token of the agent's pod, on
+        Kubernetes 1.30 or newer (admissionPolicy.enabled=false turns this policy off)
+      reason: Forbidden
+    - expression: variables.update
+      messageExpression: "'the plexus agent may not ' + request.operation.lowerAscii() + ' nodes'"
+      reason: Forbidden
+    - expression: request.name == variables.node
+      messageExpression: >-
+        'the plexus agent of node ' + variables.node + ' may only change that node, not ' +
+        request.name
+      reason: Forbidden
+    - expression: >-
+        !variables.update ||
+        (has(object.status) && has(object.status.addresses) ? object.status.addresses : []) ==
+        (has(oldObject.status) && has(oldObject.status.addresses) ? oldObject.status.addresses : [])
+      message: the plexus agent may not change status.addresses
+      reason: Forbidden
+    - expression: >-
+        !variables.update || (
+        has(object.status) == has(oldObject.status) &&
+        (!has(object.status) || object.status == oldObject.status) &&
+        has(object.spec) == has(oldObject.spec) &&
+        (!has(object.spec) || object.spec == oldObject.spec) &&
+        (has(object.metadata.labels) ? object.metadata.labels : {}) ==
+        (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+        (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+        (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []))
+      message: >-
+        the plexus agent may change only the annotation
+        plexus.andreibadescu.com/wireguard-public-key, not the node's status, spec, labels,
+        finalizers or owner references
+      reason: Forbidden
+    - expression: >-
+        !variables.update || (
+        variables.oldAnnotations.all(k, k == variables.key ||
+        (k in variables.newAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&
+        variables.newAnnotations.all(k, k == variables.key || k in variables.oldAnnotations))
+      message: >-
+        the plexus agent may change only the annotation
+        plexus.andreibadescu.com/wireguard-public-key, not other annotations
+      reason: Forbidden
+    - expression: >-
+        !variables.update || (variables.key in variables.newAnnotations &&
+        variables.newAnnotations[variables.key].matches('^[A-Za-z0-9+/]{43}=$'))
+      message: >-
+        the annotation plexus.andreibadescu.com/wireguard-public-key must hold a WireGuard
+        public key in base64
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: plexus-agent-nodes
+  labels:
+    {{- include "plexus.labels" . | nindent 4 }}
+spec:
+  policyName: plexus-agent-nodes
+  validationActions: [Deny]
+{{- end }}

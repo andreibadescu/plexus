@@ -4,7 +4,7 @@ description: Kubernetes CNI written in Rust
 type: application
 version: 0.2.0
 appVersion: "0.2.0"
-kubeVersion: ">=1.29.0-0"
+kubeVersion: ">=1.30.0-0"
 home: https://github.com/andreibadescu/plexus
 icon: https://raw.githubusercontent.com/andreibadescu/plexus/main/docs/assets/plexus.svg
 sources:

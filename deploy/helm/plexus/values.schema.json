@@ -49,6 +49,13 @@
       "then": { "properties": { "peers": { "minItems": 1 } } }
     },
     "resyncSeconds": { "type": "integer", "minimum": 5 },
+    "admissionPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
     "flows": {
       "type": "object",
       "additionalProperties": false,
