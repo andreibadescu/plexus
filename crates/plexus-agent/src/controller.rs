@@ -340,14 +340,14 @@ impl Controller<'_> {
             let attachment = &p.request.attachment;
             let host = Names::new(attachment).host;
             let attached = self.datapath.attached.values().any(|a| a.name == host);
-            // Rules for a pod the caches did not hold yet could not isolate it.
+            // Rules for a pod the caches did not hold yet could not isolate it, and a lease
+            // without the pod's name (made while policy was off) matches no pod at all.
             let pod_known = self.caches.is_none()
                 || leases
                     .iter()
                     .find(|l| &l.attachment == attachment)
                     .is_some_and(|l| {
-                        l.pod.name.is_empty()
-                            || known.contains(&(l.pod.namespace.clone(), l.pod.name.clone()))
+                        known.contains(&(l.pod.namespace.clone(), l.pod.name.clone()))
                     });
             if attached && pod_known {
                 let _ = p.request.reply.send(Ok(()));

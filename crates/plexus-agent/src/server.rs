@@ -336,6 +336,14 @@ async fn answer(shared: &Shared, request: Request) -> Response {
             if let Some(problem) = invalid(&attachment) {
                 return error(ErrorKind::Invalid, problem);
             }
+            // Policies select pods by their labels: a pod the agent cannot find in the API
+            // would run without them.
+            if shared.attach.is_some() && (pod.namespace.is_empty() || pod.name.is_empty()) {
+                return error(
+                    ErrorKind::Invalid,
+                    "network policy is on, and CNI_ARGS lacks K8S_POD_NAMESPACE or K8S_POD_NAME to find the pod's policies",
+                );
+            }
             if let Some(ip) = pool.lookup(&attachment) {
                 return Response::Allocated {
                     ip,
@@ -491,6 +499,60 @@ mod tests {
             .await,
             Response::Released
         );
+    }
+
+    #[tokio::test]
+    async fn an_add_without_the_pods_name_is_refused_with_policy_on() {
+        let mut s = shared("unnamed", "10.244.1.0/24");
+        let named = |id: &str| Request::Allocate {
+            attachment: att(id),
+            pod: PodRef {
+                namespace: "ns".into(),
+                name: "web".into(),
+                uid: String::new(),
+            },
+        };
+        // Policy off: the plugin may be run without Kubernetes.
+        assert!(matches!(
+            handle(&s, allocate("a")).await,
+            Response::Allocated { .. }
+        ));
+        let (sender, _receiver) = mpsc::channel(1);
+        s.attach = Some(sender);
+        let unnamed = [
+            allocate("b"),
+            Request::Allocate {
+                attachment: att("c"),
+                pod: PodRef {
+                    namespace: "ns".into(),
+                    ..PodRef::default()
+                },
+            },
+            Request::Allocate {
+                attachment: att("d"),
+                pod: PodRef {
+                    name: "web".into(),
+                    ..PodRef::default()
+                },
+            },
+        ];
+        for request in unnamed {
+            let Response::Error { kind, message } = handle(&s, request).await else {
+                panic!("allocated without the pod's name")
+            };
+            assert_eq!(kind, ErrorKind::Invalid);
+            assert!(
+                message.contains("K8S_POD_NAMESPACE or K8S_POD_NAME"),
+                "{message}"
+            );
+        }
+        let pool = s.pool.lock().await;
+        assert_eq!(pool.allocated(), 1, "only the lease made with policy off");
+        drop(pool);
+        assert!(matches!(
+            handle(&s, named("e")).await,
+            Response::Allocated { .. }
+        ));
     }
 
     #[tokio::test]
