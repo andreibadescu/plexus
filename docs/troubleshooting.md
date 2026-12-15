@@ -28,7 +28,7 @@ route sync, and exits 1 when a node is not fully served.
 | 50 | STATUS: the agent is not available | Same as 11 |
 | 100 | No address left in the node's pod CIDR | `plexus_ipam_allocated_addresses`; a bigger node CIDR (`--node-cidr-mask-size`) |
 | 101 | Creating or removing interfaces or routes failed | The details in the event; the node's kernel log |
-| 102 | The agent refused the request or failed to save its state | The agent's logs; disk space on the node |
+| 102 | The agent refused the request or failed to save its state | The agent's logs; disk space on the node; with policy on, an ADD without `K8S_POD_NAMESPACE` and `K8S_POD_NAME` in `CNI_ARGS` |
 | 1, 4, 6, 7 | Version, environment or configuration problems | The CNI configuration in `/etc/cni/net.d` |
 
 ## Pods can't reach pods on other nodes
@@ -57,9 +57,9 @@ UDP and TCP 53 to the cluster DNS pods), a selector that misses the namespace
 (`kubernetes.io/metadata.name` selects one by name), a Service with one backend the rules
 refuse, or traffic from another node's address, such as NodePort traffic, which only
 `ipBlock` rules or rules for every peer match. Connections allowed before a policy change
-stay allowed while they are active. `plexus_policy_syncs_total{result="error"}` rising means
-the agent cannot write its maps; its log says why. [Network policy](network-policy.md) lists
-what is supported.
+stay allowed while their connection entry lasts ([limits](network-policy.md#limits)).
+`plexus_policy_syncs_total{result="error"}` rising means the agent cannot write its maps;
+its log says why. [Network policy](network-policy.md) lists what is supported.
 
 ## Pods can't reach the outside
 

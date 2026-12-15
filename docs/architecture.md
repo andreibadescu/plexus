@@ -104,22 +104,25 @@ until the datapath runs with every policy written.
   identity. Prefixes nest or do not overlap, so an address's longest matching prefix decides
   which blocks contain it, and a rule for a block lists the prefixes inside it and outside
   its exceptions. Pod addresses are looked up as pods and as prefixes.
-- **One decision per connection.** The program on the pod's interface drops packets the pod
-  sends from another address, passes packets that match `CONNTRACK` (replies and later
-  packets of an allowed connection, and ICMP errors about one), passes traffic to and from
-  the node, and otherwise looks up the peer's identities in `POLICY`: its pod or Service
-  identity, its prefix and "any". `POLICY` is a longest-prefix-match trie whose keys end with
-  the protocol and the port in network order, so one entry covers every protocol, every port
-  of one, or an aligned block of a range. An allowed packet is recorded in `CONNTRACK`.
+- **One decision per connection.** The program on the pod's interface drops packets whose
+  transport header does not fit within the IPv4 packet (its total length, not the frame,
+  which can carry padding) and packets the pod sends from another address. It passes packets
+  that match `CONNTRACK` (replies and later packets of an allowed connection, and ICMP errors
+  about one) and traffic to and from the node, and otherwise looks up the peer's identities
+  in `POLICY`: its pod or Service identity, its prefix and "any". `POLICY` is a
+  longest-prefix-match trie whose keys end with the protocol and the port in network order,
+  so one entry covers every protocol, every port of one, or an aligned block of a range. An
+  allowed packet is recorded in `CONNTRACK`, an LRU table of 65,536 connections per node.
 - **Services before NAT.** Egress is decided where the pod sends, before kube-proxy rewrites
   a cluster IP, so each Service's cluster IP has an identity, allowed for a port when the
   rules allow every ready backend of it. Ingress is decided after kube-proxy, on the real
   client and port.
 - **No gaps.** The plugin's ADD asks the agent to `attach` after wiring a pod; the agent writes
   the pod's rules, attaches the programs and only then answers, so containers start
-  isolated. Changes in pods, namespaces, policies, Services or endpoint slices are gathered
-  for 200 ms, recomputed and written as a difference: new rules first, then identities and
-  isolation flags, then removals.
+  isolated. An ADD without the pod's namespace and name is refused before anything is wired,
+  since no policy could select the pod. Changes in pods, namespaces, policies, Services or
+  endpoint slices are gathered for 200 ms, recomputed and written as a difference: new rules
+  first, then identities and isolation flags, then removals.
 - **Pinned.** With policy on, the maps live under `/sys/fs/bpf/plexus/NODE/v1` and the TCX
   links under `.../links`. A restarting or missing agent leaves the last policies in force; a
   new one loads its programs against the same maps, writes the difference once its caches are
@@ -142,9 +145,10 @@ until the datapath runs with every policy written.
   up in an LRU hash table (16,384 flows) and write a 40-byte event with the verdict to a
   256 KiB ring buffer for a new flow, a flow silent for 30 seconds, or a TCP SYN, FIN or RST
   the flow has not reported. Observing never changes a packet. Frames that still carry a VLAN
-  tag and TCP headers shorter than 20 bytes are not observed. Events dropped on a full ring
-  buffer are counted per CPU and read every second. Load-time switches turn observation and
-  enforcement on or off, and the verifier removes the code that is off.
+  tag, TCP headers shorter than 20 bytes and transport headers cut short by the end of the
+  IPv4 packet are not observed. Events dropped on a full ring buffer are counted per CPU and
+  read every second. Load-time switches turn observation and enforcement on or off, and the
+  verifier removes the code that is off.
 - **Links.** The agent loads the programs with aya and attaches them through TCX links
   (Linux 6.6+), found through netlink link events and re-listed at every resync. With policy
   off, the agent holds the links: when it stops, the kernel detaches the programs, so nothing
@@ -165,7 +169,8 @@ until the datapath runs with every policy written.
   them), has a read-only root filesystem, no privilege escalation and the default seccomp
   profile. From the API it reads Nodes, and with policy on pods, namespaces, network
   policies, Services and endpoint slices; it writes nothing.
-- The programs read packet headers up to the ports and TCP flags, never payloads. The pinned
+- The programs read packet headers up to the ports and TCP flags, and the headers of the
+  packet an ICMP error reports, only within the IPv4 packet, never payloads. The pinned
   policy maps and links are in a root-only directory of the BPF file system; the flow maps
   are not pinned, so no other process can open them. Flows are visible to whoever may exec
   into the agent pods.

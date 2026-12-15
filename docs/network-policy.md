@@ -21,10 +21,17 @@ pod's interface. It is on by default (`policy.enabled`, see [configuration](conf
   under any policy.
 - **Services.** An egress rule judges a connection to a Service's cluster IP by its backends:
   it is allowed when every ready backend of that port is allowed. Egress rules can therefore
-  name the pods behind a Service, and a pod reaches it by name once DNS is allowed too.
+  name the pods behind a Service, and a pod reaches it by name once DNS is allowed too. The
+  backends are the ones kube-proxy uses: endpoint slice ports without a name, without a
+  number or numbered 0 give none, and a Service port without backends is refused.
 - **From the first packet.** A new pod's ADD returns only once its rules are in place, so its
-  containers never run unprotected. A policy created later applies as soon as each node's
-  agent has seen it.
+  containers never run unprotected. ADD needs the pod's namespace and name in `CNI_ARGS`,
+  which containerd and CRI-O always pass, and fails without them, since no policy could
+  select the pod. A policy created later applies as soon as each node's agent has seen it.
+- **Only packets that can be judged.** A TCP, UDP, SCTP or ICMP packet whose header (20, 8,
+  12 or 8 bytes) does not fit within the packet is dropped, whatever the policies: its ports
+  cannot be read, and no receiver accepts it. That includes a first fragment too short to
+  hold the header. Such packets count in `plexus_policy_drops_total` but show no flow.
 - **While the agent is away.** The programs and their state are pinned in the BPF file
   system, so a restarting or missing agent leaves the last policies in force. An agent that
   cannot enforce policy exits, and its node goes `NotReady` instead of starting pods without
@@ -92,13 +99,24 @@ so replies and the rest of a connection pass without another decision.
 - Egress to NodePorts, external IPs and load-balancer addresses is judged by the address the
   pod used. A backend added to a Service with labels the rules refuse is refused from the next
   sync, and kube-proxy may pick it before then.
-- A connection allowed once stays allowed while it is active (6 hours idle for TCP, 2 minutes
-  otherwise), even if a policy change would now refuse it.
+- A connection allowed once stays allowed while its entry in the connection table lasts,
+  even if a policy change would now refuse it. An entry lasts until 6 hours (TCP) or 2
+  minutes (other protocols) pass without a packet, or until the table, which holds 65,536
+  connections per node, needs the room for newer ones and evicts the least recently used. A
+  connection whose entry is gone is judged again at its next packet, by the policies then in
+  force.
+- Only a fragmented packet's first fragment is judged. Later fragments carry no ports and
+  pass, and without the first fragment the receiver cannot reassemble the packet.
 - Named ports in egress rules resolve per identity: if pods with the same labels name a port
   differently, every number is allowed.
-- The maps hold 65,536 rules and connections and 4,096 address prefixes per node. A sync that
-  does not fit fails (`plexus_policy_syncs_total{result="error"}`) and leaves the rules that
-  fit.
+- The maps hold 65,536 rules, 4,096 address prefixes and 1,024 pod interfaces per node, far
+  above the kubelet's default of 110 pods. A sync that does not fit fails
+  (`plexus_policy_syncs_total{result="error"}`) and leaves the entries that fit; a pod
+  interface without an entry has all its traffic dropped.
+- Rules, connections and flows are keyed by the pod interface's index. The kernel hands out
+  indexes cyclically, so one returns only after about two billion new interfaces on the node.
+  A new pod's entries are written before it starts, so only a connection entry could outlive
+  its interface, until it expires.
 - AdminNetworkPolicy, layer-7 rules and deny rules are not supported.
 
 ## Requirements and turning it off

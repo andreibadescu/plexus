@@ -24,7 +24,7 @@ as text when asked.
 | `plexus_policy_syncs_total` | counter | `result` | Network policy syncs, `ok` or `error`: the maps recomputed and written after a change or at a resync. |
 | `plexus_policy_isolated_pods` | gauge | `direction` | Pods on the node isolated by network policies, `egress` or `ingress`. |
 | `plexus_policy_rules` | gauge | | Entries in the node's policy rule map. |
-| `plexus_policy_drops_total` | counter | `direction` | Packets network policies dropped, read every second: `egress` when the pod sent them, `ingress` when it would have received them. |
+| `plexus_policy_drops_total` | counter | `direction` | Packets network policies dropped, read every second: `egress` when the pod sent them, `ingress` when it would have received them. Includes packets whose transport header is cut short. |
 
 ### Scraping
 
