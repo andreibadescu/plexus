@@ -7,7 +7,10 @@
  * IDLE_NS of silence, and for each TCP SYN, FIN or RST the flow has not reported yet.
  *
  * They only read headers, up to the ports and TCP flags, and always return TCX_NEXT: the
- * packet continues exactly as it would without them.
+ * packet continues exactly as it would without them. They read untagged Ethernet frames
+ * carrying IPv4: a frame that still has an 802.1Q or 802.1ad tag when it reaches them is not
+ * observed (plexus never tags pod traffic), and neither is a TCP segment whose header is
+ * shorter than 20 bytes.
  *
  * struct flow_event is decoded field by field in crates/plexus-agent/src/flows.rs. Change
  * both together.
@@ -170,8 +173,14 @@ static __always_inline int observe(struct __sk_buff *skb, __u8 direction)
 	key.direction = direction;
 	switch (ip->protocol) {
 	case IPPROTO_TCP:
-		/* Ports, then the flags in byte 13. */
+		/* Ports, then the data offset in byte 12 and the flags in byte 13. */
 		if (bpf_skb_load_bytes(skb, l4, header, 14) < 0)
+			return TCX_NEXT;
+		/*
+		 * A data offset below 5 words claims a header shorter than 20 bytes. Byte 13 may then
+		 * not hold the flags, and the receiving kernel drops the segment anyway.
+		 */
+		if ((header[12] >> 4) < 5)
 			return TCX_NEXT;
 		key.sport = (header[0] << 8) | header[1];
 		key.dport = (header[2] << 8) | header[3];
