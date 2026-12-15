@@ -26,6 +26,33 @@ pub enum ServiceProxy {
     Plexus,
 }
 
+/// How pod traffic reaches other nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Routing {
+    /// Each node's pod CIDR via its `InternalIP`: the network between the nodes carries pod
+    /// addresses.
+    Native,
+    /// In Geneve between the nodes' `InternalIP`s, on this UDP port.
+    Geneve {
+        /// The UDP port of the overlay.
+        port: u16,
+    },
+}
+
+impl Routing {
+    /// The mode's name, as in the settings.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Geneve { .. } => "geneve",
+        }
+    }
+}
+
+/// The Geneve port IANA assigned, the default.
+pub const GENEVE_PORT: u16 = 6081;
+
 /// Agent settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -35,8 +62,12 @@ pub struct Config {
     pub cluster_cidr: Ipv4Net,
     /// Whether to masquerade traffic leaving the cluster CIDR (`PLEXUS_MASQUERADE`, default true).
     pub masquerade: bool,
-    /// MTU of pod interfaces (`PLEXUS_MTU`); the kernel default (1500) when unset.
+    /// MTU of pod interfaces (`PLEXUS_MTU`); when unset, the kernel default (1500) with native
+    /// routing and the node's interface MTU minus the overlay's headers with Geneve.
     pub mtu: Option<u32>,
+    /// How pod traffic reaches other nodes (`PLEXUS_ROUTING`: `native`, the default, or
+    /// `geneve`; `PLEXUS_GENEVE_PORT`, default 6081).
+    pub routing: Routing,
     /// Where `/metrics` and `/healthz` are served (`PLEXUS_METRICS_ADDR`, default
     /// `0.0.0.0:9965`; `off` disables them).
     pub metrics_addr: Option<SocketAddr>,
@@ -135,6 +166,20 @@ impl Config {
             })
             .transpose()?;
 
+        let geneve_port = get("PLEXUS_GENEVE_PORT")
+            .map(|v| {
+                v.parse::<u16>().ok().filter(|p| *p > 0).with_context(|| {
+                    format!("PLEXUS_GENEVE_PORT {v:?} must be a port from 1 to 65535")
+                })
+            })
+            .transpose()?
+            .unwrap_or(GENEVE_PORT);
+        let routing = match get("PLEXUS_ROUTING").as_deref() {
+            None | Some("native") => Routing::Native,
+            Some("geneve") => Routing::Geneve { port: geneve_port },
+            Some(other) => bail!("PLEXUS_ROUTING {other:?} must be native or geneve"),
+        };
+
         let metrics_addr = match get("PLEXUS_METRICS_ADDR").as_deref() {
             None => Some(SocketAddr::from(([0, 0, 0, 0], 9965))),
             Some("off") => None,
@@ -163,6 +208,7 @@ impl Config {
             cluster_cidr,
             masquerade,
             mtu,
+            routing,
             metrics_addr,
             log_level: get("PLEXUS_LOG_LEVEL").unwrap_or_else(|| "info".into()),
             log_format,
@@ -202,6 +248,7 @@ mod tests {
         assert_eq!(c.node_name, "n1");
         assert!(c.masquerade);
         assert_eq!(c.mtu, None);
+        assert_eq!(c.routing, Routing::Native);
         assert_eq!(c.metrics_addr, Some("0.0.0.0:9965".parse().unwrap()));
         assert_eq!(c.log_level, "info");
         assert_eq!(c.log_format, LogFormat::Text);
@@ -237,6 +284,17 @@ mod tests {
         assert_eq!(c.log_format, LogFormat::Json);
         assert_eq!(c.log_level, "debug");
         assert_eq!(c.resync, Duration::from_secs(10));
+        // The port matters only with the overlay.
+        assert_eq!(c.routing, Routing::Native);
+        let c = Config::from_lookup(lookup(&[("PLEXUS_ROUTING", "geneve")])).unwrap();
+        assert_eq!(c.routing, Routing::Geneve { port: GENEVE_PORT });
+        assert_eq!(c.routing.name(), "geneve");
+        let c = Config::from_lookup(lookup(&[
+            ("PLEXUS_ROUTING", "geneve"),
+            ("PLEXUS_GENEVE_PORT", "7081"),
+        ]))
+        .unwrap();
+        assert_eq!(c.routing, Routing::Geneve { port: 7081 });
     }
 
     #[test]
@@ -263,6 +321,9 @@ mod tests {
             ("PLEXUS_FLOWS", "maybe"),
             ("PLEXUS_POLICY", "maybe"),
             ("PLEXUS_SERVICES", "maybe"),
+            ("PLEXUS_ROUTING", "vxlan"),
+            ("PLEXUS_GENEVE_PORT", "0"),
+            ("PLEXUS_GENEVE_PORT", "65536"),
         ] {
             let err = Config::from_lookup(lookup(&[(key, value)])).unwrap_err();
             assert!(err.to_string().contains(key), "{key}={value}: {err}");

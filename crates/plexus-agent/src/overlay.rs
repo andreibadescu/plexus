@@ -1,0 +1,307 @@
+//! The Geneve overlay: pod traffic to other nodes travels in UDP between the nodes' addresses,
+//! for networks that do not carry pod addresses.
+//!
+//! One device in collect-metadata mode carries IPv4 directly (no inner Ethernet header, so no
+//! MACs and no neighbour entries). Each route to another node's pod CIDR names that node's
+//! address as tunnel destination (`routes.rs`), and the kernel hands it to the device with
+//! every packet. The device holds the first host of the node's pod CIDR, so replies to the
+//! node's own traffic come back through the overlay.
+
+use std::net::{IpAddr, Ipv4Addr};
+
+use anyhow::{Context, bail};
+use futures::TryStreamExt;
+use ipnet::Ipv4Net;
+use rtnetlink::packet_route::address::AddressAttribute;
+use rtnetlink::packet_route::link::{
+    InfoData, InfoGeneve, InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
+};
+use rtnetlink::{Handle, LinkGeneve, LinkMessageBuilder, LinkUnspec};
+use tracing::info;
+
+/// The overlay device. Pod interfaces start with `plx`, so this name never looks like one.
+pub const DEVICE: &str = "plexus-geneve";
+
+/// The Geneve network identifier every route sends with. A device in collect-metadata mode
+/// accepts every identifier.
+pub const VNI: u64 = 1;
+
+/// What the overlay adds to each packet: outer IPv4 (20), UDP (8) and Geneve (8) headers.
+pub const OVERHEAD: u32 = 36;
+
+/// The TTL of the outer packets. Collect-metadata devices take it from the route as given,
+/// and 0 would be sent as 0.
+pub const TTL: u8 = 64;
+
+/// What the routes into the overlay need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tunnel {
+    /// The device's interface index.
+    pub index: u32,
+    /// The node's `InternalIP`: the outer source.
+    pub local: Ipv4Addr,
+    /// The device's address: the source of the node's own packets into the overlay.
+    pub address: Ipv4Addr,
+}
+
+/// The node-side address: the first host of the pod CIDR, which IPAM never hands out.
+#[must_use]
+pub fn address(pod_cidr: Ipv4Net) -> Ipv4Addr {
+    Ipv4Addr::from(u32::from(pod_cidr.network()).saturating_add(1))
+}
+
+/// The pod MTU that leaves room for the overlay on an interface with `underlay` MTU.
+#[must_use]
+pub const fn inner_mtu(underlay: u32) -> u32 {
+    underlay.saturating_sub(OVERHEAD)
+}
+
+/// Whether `link` is the overlay device as the agent creates it for `port`.
+#[must_use]
+pub fn is_overlay(link: &LinkMessage, port: u16) -> bool {
+    let mut geneve = false;
+    let (mut external, mut ip_inside, mut port_matches) = (false, false, false);
+    for attribute in &link.attributes {
+        let LinkAttribute::LinkInfo(infos) = attribute else {
+            continue;
+        };
+        for info in infos {
+            match info {
+                LinkInfo::Kind(InfoKind::Geneve) => geneve = true,
+                LinkInfo::Data(InfoData::Geneve(data)) => {
+                    for item in data {
+                        match item {
+                            InfoGeneve::CollectMetadata => external = true,
+                            InfoGeneve::InnerProtoInherit => ip_inside = true,
+                            InfoGeneve::Port(p) => port_matches = *p == port,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    geneve && external && ip_inside && port_matches
+}
+
+fn name(link: &LinkMessage) -> Option<&str> {
+    link.attributes.iter().find_map(|a| match a {
+        LinkAttribute::IfName(name) => Some(name.as_str()),
+        _ => None,
+    })
+}
+
+fn mtu(link: &LinkMessage) -> Option<u32> {
+    link.attributes.iter().find_map(|a| match a {
+        LinkAttribute::Mtu(mtu) => Some(*mtu),
+        _ => None,
+    })
+}
+
+async fn links(handle: &Handle) -> anyhow::Result<Vec<LinkMessage>> {
+    handle
+        .link()
+        .get()
+        .execute()
+        .try_collect()
+        .await
+        .context("listing interfaces")
+}
+
+async fn find(handle: &Handle) -> anyhow::Result<Option<LinkMessage>> {
+    Ok(links(handle)
+        .await?
+        .into_iter()
+        .find(|link| name(link) == Some(DEVICE)))
+}
+
+/// The MTU of the interface that holds `ip`, the node's `InternalIP`.
+///
+/// # Errors
+///
+/// Fails when no interface holds `ip` or netlink fails.
+pub async fn underlay_mtu(handle: &Handle, ip: Ipv4Addr) -> anyhow::Result<u32> {
+    let mut addresses = handle.address().get().execute();
+    let mut index = None;
+    while let Some(message) = addresses.try_next().await.context("listing addresses")? {
+        let holds = message.attributes.iter().any(|a| {
+            matches!(a, AddressAttribute::Address(IpAddr::V4(a))
+                | AddressAttribute::Local(IpAddr::V4(a)) if *a == ip)
+        });
+        if holds {
+            index = Some(message.header.index);
+            break;
+        }
+    }
+    let Some(index) = index else {
+        bail!("no interface holds the node's address {ip}");
+    };
+    links(handle)
+        .await?
+        .iter()
+        .find(|link| link.header.index == index)
+        .and_then(mtu)
+        .with_context(|| format!("the interface holding {ip} reports no MTU"))
+}
+
+/// Makes the overlay device exist for `port`, up, with MTU `mtu` and `address` as its only
+/// address, and returns its index. A device of that name that differs is replaced.
+///
+/// # Errors
+///
+/// Returns the first netlink failure, naming what was being done.
+pub async fn ensure(
+    handle: &Handle,
+    port: u16,
+    mtu: u32,
+    address: Ipv4Addr,
+) -> anyhow::Result<u32> {
+    let mut link = find(handle).await?;
+    if let Some(existing) = link.as_ref().filter(|l| !is_overlay(l, port)) {
+        info!(
+            device = DEVICE,
+            port, "replacing an overlay device made for other settings"
+        );
+        handle
+            .link()
+            .del(existing.header.index)
+            .execute()
+            .await
+            .with_context(|| format!("deleting the old {DEVICE}"))?;
+        link = None;
+    }
+    let link = if let Some(link) = link {
+        link
+    } else {
+        handle
+            .link()
+            .add(
+                LinkMessageBuilder::<LinkGeneve>::new(DEVICE)
+                    .collect_metadata()
+                    .inner_proto_inherit()
+                    .port(port)
+                    .mtu(mtu)
+                    .build(),
+            )
+            .execute()
+            .await
+            .with_context(|| format!("creating {DEVICE} (Geneve on UDP port {port})"))?;
+        info!(device = DEVICE, port, mtu, "created the overlay device");
+        find(handle)
+            .await?
+            .with_context(|| format!("{DEVICE} is missing after it was created"))?
+    };
+    let index = link.header.index;
+    if crate::overlay::mtu(&link) != Some(mtu) || !link.header.flags.contains(LinkFlags::Up) {
+        handle
+            .link()
+            .set(LinkUnspec::new_with_index(index).mtu(mtu).up().build())
+            .execute()
+            .await
+            .with_context(|| format!("setting the MTU of {DEVICE} and bringing it up"))?;
+    }
+    let mut present = false;
+    let mut others = Vec::new();
+    let mut addresses = handle
+        .address()
+        .get()
+        .set_link_index_filter(index)
+        .execute();
+    while let Some(message) = addresses.try_next().await.context("listing addresses")? {
+        let mine = message.header.prefix_len == 32
+            && message
+                .attributes
+                .iter()
+                .any(|a| matches!(a, AddressAttribute::Address(IpAddr::V4(a)) if *a == address));
+        if mine {
+            present = true;
+        } else {
+            others.push(message);
+        }
+    }
+    for other in others {
+        handle
+            .address()
+            .del(other)
+            .execute()
+            .await
+            .with_context(|| format!("removing another address from {DEVICE}"))?;
+    }
+    if !present {
+        handle
+            .address()
+            .add(index, IpAddr::V4(address), 32)
+            .execute()
+            .await
+            .with_context(|| format!("adding {address}/32 to {DEVICE}"))?;
+    }
+    Ok(index)
+}
+
+/// Deletes the overlay device, and with it its routes. Returns whether there was one.
+///
+/// # Errors
+///
+/// Returns netlink failures.
+pub async fn remove(handle: &Handle) -> anyhow::Result<bool> {
+    let Some(link) = find(handle).await? else {
+        return Ok(false);
+    };
+    handle
+        .link()
+        .del(link.header.index)
+        .execute()
+        .await
+        .with_context(|| format!("deleting {DEVICE}"))?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(kind: InfoKind, data: Vec<InfoGeneve>) -> LinkMessage {
+        let mut link = LinkMessage::default();
+        link.attributes.push(LinkAttribute::IfName(DEVICE.into()));
+        link.attributes.push(LinkAttribute::LinkInfo(vec![
+            LinkInfo::Kind(kind),
+            LinkInfo::Data(InfoData::Geneve(data)),
+        ]));
+        link
+    }
+
+    #[test]
+    fn the_node_side_address_is_the_first_host() {
+        assert_eq!(
+            address("10.244.1.0/24".parse().unwrap()),
+            Ipv4Addr::new(10, 244, 1, 1)
+        );
+        assert_eq!(
+            address("10.244.4.0/23".parse().unwrap()),
+            Ipv4Addr::new(10, 244, 4, 1)
+        );
+        assert_eq!(inner_mtu(1500), 1464);
+        assert_eq!(inner_mtu(9001), 8965);
+    }
+
+    #[test]
+    fn only_the_device_as_created_counts() {
+        let made = vec![
+            InfoGeneve::CollectMetadata,
+            InfoGeneve::Port(6081),
+            InfoGeneve::InnerProtoInherit,
+        ];
+        assert!(is_overlay(&link(InfoKind::Geneve, made.clone()), 6081));
+        assert!(!is_overlay(&link(InfoKind::Geneve, made.clone()), 7081));
+        assert!(!is_overlay(&link(InfoKind::Vxlan, made), 6081));
+        let ethernet = vec![InfoGeneve::CollectMetadata, InfoGeneve::Port(6081)];
+        assert!(!is_overlay(&link(InfoKind::Geneve, ethernet), 6081));
+        let one_peer = vec![
+            InfoGeneve::Id(1),
+            InfoGeneve::Port(6081),
+            InfoGeneve::InnerProtoInherit,
+        ];
+        assert!(!is_overlay(&link(InfoKind::Geneve, one_peer), 6081));
+    }
+}

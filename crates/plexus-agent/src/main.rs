@@ -1,6 +1,7 @@
 //! Entry point of the plexus agent.
 
 use std::fs::DirBuilder;
+use std::net::Ipv4Addr;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::ExitCode;
@@ -15,10 +16,12 @@ use kube::runtime::{WatchStreamExt, reflector, watcher};
 use kube::{Api, Client};
 use plexus_agent::balancer::{self, Balancer};
 use plexus_agent::cluster::Caches;
-use plexus_agent::config::{Config, LogFormat};
+use plexus_agent::config::{Config, LogFormat, Routing};
 use plexus_agent::datapath::{self, Datapath, Options};
 use plexus_agent::flows::FlowLog;
+use plexus_agent::masq::Rules;
 use plexus_agent::metrics::{self, Metrics};
+use plexus_agent::overlay::{self, Tunnel};
 use plexus_agent::server::{self, About, RouteState, Shared};
 use plexus_agent::{controller, install, masq, observer, routes, state};
 use prometheus_client::registry::Registry;
@@ -150,6 +153,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         cluster_cidr = %config.cluster_cidr,
         masquerade = config.masquerade,
         mtu = ?config.mtu,
+        routing = config.routing.name(),
         flows = config.flows,
         policy = config.policy,
         services = config.services(),
@@ -161,43 +165,19 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .await
         .context("connecting to the Kubernetes API")?;
     let nodes: Api<Node> = Api::all(client.clone());
-    let pod_cidr = wait_for_pod_cidr(&nodes, &config.node_name).await;
+    let geneve = matches!(config.routing, Routing::Geneve { .. });
+    let (pod_cidr, internal_ip) = wait_for_node(&nodes, &config.node_name, geneve).await;
     info!(%pod_cidr, "node pod CIDR");
     check_forwarding();
+    let (connection, handle, _) = rtnetlink::new_connection().context("opening netlink")?;
+    tokio::spawn(connection);
+    let overlay = set_up_routing(&config, &handle, pod_cidr, internal_ip).await?;
+    let pod_mtu = overlay
+        .as_ref()
+        .map_or(config.mtu, |o| Some(config.mtu.unwrap_or(o.mtu)));
 
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&config.state_dir)
-        .with_context(|| format!("creating {}", config.state_dir.display()))?;
-    let state_file = config.state_dir.join("ipam.json");
-    let (pool, dropped) = state::load(&state_file, pod_cidr)?;
-    for lease in &dropped {
-        warn!(ip = %lease.ip, container = %lease.attachment.container_id, "dropped an invalid saved lease");
-    }
-    info!(leases = pool.leases().len(), "IPAM state loaded");
     let (attach, attach_requests) = mpsc::channel(64);
-    let shared = Arc::new(Shared {
-        pool: Mutex::new(pool),
-        state_file,
-        metrics: Arc::clone(&metrics),
-        about: About {
-            node: config.node_name.clone(),
-            masquerade: config.masquerade,
-            mtu: config.mtu,
-        },
-        routes: std::sync::Mutex::new(RouteState::default()),
-        flows: FlowLog::default(),
-        observer: std::sync::Mutex::new(if config.flows {
-            observer::State::Starting
-        } else {
-            observer::State::Off
-        }),
-        datapath_ready: std::sync::atomic::AtomicBool::new(!config.policy),
-        attach: config.policy.then_some(attach),
-        services_ready: std::sync::atomic::AtomicBool::new(!config.services()),
-        services_unattached: std::sync::Mutex::new(Vec::new()),
-    });
+    let shared = new_shared(&config, &metrics, pod_cidr, pod_mtu, attach)?;
     server::observe_pool(&shared, &*shared.pool.lock().await);
     let loaded = load_datapath(&config, &shared)?;
     let balancer = load_balancer(&config)?;
@@ -206,8 +186,17 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let caches =
         (config.policy || config.services()).then(|| Caches::start(&client, config.policy));
 
-    let masquerade = config.masquerade.then_some(config.cluster_cidr);
-    masq::apply(masquerade, config.services()).await?;
+    // The overlay starts with the nodes the API lists now, so traffic between nodes keeps
+    // flowing while this agent replaces an earlier one's table.
+    let rules = Rules {
+        cluster: config.masquerade.then_some(config.cluster_cidr),
+        nodeports: config.services(),
+        overlay: match &overlay {
+            Some(o) => Some((o.port, list_peers(&nodes, &config.node_name).await)),
+            None => None,
+        },
+    };
+    masq::apply(&rules).await?;
     Metrics::sync(&metrics.masquerade_syncs, true);
     let listener = bind(&config.socket)?;
     let server = tokio::spawn(server::serve(listener, Arc::clone(&shared)));
@@ -215,7 +204,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
     if install::plugin(&config.plugin, &config.cni_bin_dir).context("installing the CNI plugin")? {
         info!(dir = %config.cni_bin_dir.display(), "installed the CNI plugin");
     }
-    install::config(&config.cni_conf_dir, &config.socket, config.mtu)
+    install::config(&config.cni_conf_dir, &config.socket, pod_mtu)
         .context("writing the CNI configuration")?;
     info!(socket = %config.socket.display(), "serving the plugin");
     let balancing = balancer.zip(caches.clone()).map(|(balancer, caches)| {
@@ -237,13 +226,69 @@ async fn run(config: Config) -> anyhow::Result<()> {
             config.resync,
         ))
     });
-    let following = Box::pin(follow_nodes(&config, nodes, pod_cidr, masquerade, &shared));
+    let following = Box::pin(follow_nodes(
+        &config,
+        nodes,
+        Following {
+            pod_cidr,
+            rules,
+            overlay,
+            handle,
+        },
+        &shared,
+    ));
     let following = with_balancer(balancing, following);
     let stopped = supervise(datapath, config.policy, &shared, following).await;
     server.abort();
     let _ = std::fs::remove_file(&config.socket);
     info!("stopped");
     stopped
+}
+
+/// Loads the saved addresses and builds the state the tasks share.
+fn new_shared(
+    config: &Config,
+    metrics: &Arc<Metrics>,
+    pod_cidr: Ipv4Net,
+    pod_mtu: Option<u32>,
+    attach: mpsc::Sender<controller::AttachRequest>,
+) -> anyhow::Result<Arc<Shared>> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&config.state_dir)
+        .with_context(|| format!("creating {}", config.state_dir.display()))?;
+    let state_file = config.state_dir.join("ipam.json");
+    let (pool, dropped) = state::load(&state_file, pod_cidr)?;
+    for lease in &dropped {
+        warn!(ip = %lease.ip, container = %lease.attachment.container_id, "dropped an invalid saved lease");
+    }
+    info!(leases = pool.leases().len(), "IPAM state loaded");
+    Ok(Arc::new(Shared {
+        pool: Mutex::new(pool),
+        state_file,
+        metrics: Arc::clone(metrics),
+        about: About {
+            node: config.node_name.clone(),
+            masquerade: config.masquerade,
+            mtu: pod_mtu,
+            routing: match config.routing {
+                Routing::Native => plexus_api::Routing::Native,
+                Routing::Geneve { .. } => plexus_api::Routing::Geneve,
+            },
+        },
+        routes: std::sync::Mutex::new(RouteState::default()),
+        flows: FlowLog::default(),
+        observer: std::sync::Mutex::new(if config.flows {
+            observer::State::Starting
+        } else {
+            observer::State::Off
+        }),
+        datapath_ready: std::sync::atomic::AtomicBool::new(!config.policy),
+        attach: config.policy.then_some(attach),
+        services_ready: std::sync::atomic::AtomicBool::new(!config.services()),
+        services_unattached: std::sync::Mutex::new(Vec::new()),
+    }))
 }
 
 /// Registers the metrics and serves them, unless they are off.
@@ -382,18 +427,90 @@ fn load_balancer(config: &Config) -> anyhow::Result<Option<Balancer>> {
     Ok(Some(balancer))
 }
 
-/// Keeps routes in line with the cluster's nodes and re-applies the masquerade rules, until
-/// the agent is told to stop.
+/// The overlay as set up at start: what every sync keeps in place.
+#[derive(Debug, Clone, Copy)]
+struct Overlay {
+    /// The Geneve port.
+    port: u16,
+    /// The device's MTU.
+    mtu: u32,
+    /// The node's `InternalIP`, the outer source.
+    local: Ipv4Addr,
+    /// The device's address.
+    address: Ipv4Addr,
+}
+
+/// With the overlay, creates its device; an agent that cannot exits, so its node stays
+/// `NotReady` instead of starting pods that cannot reach other nodes. With native routing,
+/// removes a device an earlier agent left, and its routes with it.
+async fn set_up_routing(
+    config: &Config,
+    handle: &rtnetlink::Handle,
+    pod_cidr: Ipv4Net,
+    internal_ip: Option<Ipv4Addr>,
+) -> anyhow::Result<Option<Overlay>> {
+    let Routing::Geneve { port } = config.routing else {
+        match overlay::remove(handle).await {
+            Ok(true) => info!(
+                device = overlay::DEVICE,
+                "removed the overlay device of an earlier agent"
+            ),
+            Ok(false) => {}
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "cannot remove the overlay device of an earlier agent");
+            }
+        }
+        return Ok(None);
+    };
+    let why =
+        "the Geneve overlay cannot be set up on this node (routing.mode=native routes without it)";
+    let local = internal_ip.context("the node has no InternalIP")?;
+    let underlay = overlay::underlay_mtu(handle, local).await.context(why)?;
+    let mtu = overlay::inner_mtu(underlay);
+    if config.mtu.is_some_and(|m| m > mtu) {
+        warn!(
+            pod_mtu = config.mtu,
+            overlay_mtu = mtu,
+            "the pod MTU leaves no room for the overlay's 36 bytes; larger packets depend on path MTU discovery"
+        );
+    }
+    let address = overlay::address(pod_cidr);
+    overlay::ensure(handle, port, mtu, address)
+        .await
+        .context(why)?;
+    info!(device = overlay::DEVICE, port, mtu, %address, %local, "overlay ready");
+    Ok(Some(Overlay {
+        port,
+        mtu,
+        local,
+        address,
+    }))
+}
+
+/// What [`follow_nodes`] keeps in place.
+struct Following {
+    pod_cidr: Ipv4Net,
+    /// The `plexus` table as last applied.
+    rules: Rules,
+    overlay: Option<Overlay>,
+    handle: rtnetlink::Handle,
+}
+
+/// Keeps routes, the overlay device and the overlay's peers in line with the cluster's nodes
+/// and re-applies the `plexus` table, until the agent is told to stop.
 async fn follow_nodes(
     config: &Config,
     nodes: Api<Node>,
-    pod_cidr: Ipv4Net,
-    masquerade: Option<Ipv4Net>,
+    following: Following,
     shared: &Shared,
 ) -> anyhow::Result<()> {
     let metrics = &shared.metrics;
-    let (connection, handle, _) = rtnetlink::new_connection().context("opening netlink")?;
-    tokio::spawn(connection);
+    let Following {
+        pod_cidr,
+        mut rules,
+        overlay,
+        handle,
+    } = following;
     let (reader, writer) = reflector::store::<Node>();
     let events = reflector(writer, watcher(nodes, watcher::Config::default())).default_backoff();
     let mut events = std::pin::pin!(events);
@@ -411,7 +528,7 @@ async fn follow_nodes(
                 None => anyhow::bail!("node watch ended"),
             },
             _ = resync.tick() => {
-                let result = masq::apply(masquerade, config.services()).await;
+                let result = masq::apply(&rules).await;
                 Metrics::sync(&metrics.masquerade_syncs, result.is_ok());
                 if let Err(e) = result {
                     warn!("{e:#}");
@@ -425,7 +542,11 @@ async fn follow_nodes(
         }
         let nodes = reader.state();
         let desired = routes::desired(&config.node_name, nodes.iter().map(AsRef::as_ref));
-        let result = routes::reconcile(&handle, pod_cidr, &desired).await;
+        if let Some(o) = &overlay {
+            let peers = routes::peers(&config.node_name, nodes.iter().map(AsRef::as_ref));
+            accept_peers(&mut rules, o.port, peers, metrics).await;
+        }
+        let result = apply_routes(&handle, pod_cidr, &desired, overlay.as_ref()).await;
         Metrics::sync(&metrics.route_syncs, result.is_ok());
         if let Ok(mut state) = shared.routes.lock() {
             state.routes = desired
@@ -453,24 +574,85 @@ async fn follow_nodes(
                     );
                 }
             }
-            Err(e) => warn!(error = %e, "updating routes failed; retrying on the next event"),
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "updating routes failed; retrying on the next event");
+            }
         }
     }
     Ok(())
 }
 
-async fn wait_for_pod_cidr(nodes: &Api<Node>, name: &str) -> Ipv4Net {
+/// Lets `peers` send into the overlay when they changed; on failure `rules` stays as applied,
+/// so the next sync tries again.
+async fn accept_peers(rules: &mut Rules, port: u16, peers: Vec<Ipv4Addr>, metrics: &Metrics) {
+    if rules
+        .overlay
+        .as_ref()
+        .is_some_and(|(_, known)| *known == peers)
+    {
+        return;
+    }
+    let mut changed = rules.clone();
+    changed.overlay = Some((port, peers));
+    let result = masq::apply(&changed).await;
+    Metrics::sync(&metrics.masquerade_syncs, result.is_ok());
+    match result {
+        Ok(()) => {
+            if let Some((_, nodes)) = &changed.overlay {
+                info!(?nodes, "the overlay accepts Geneve from these nodes");
+            }
+            *rules = changed;
+        }
+        Err(e) => warn!("{e:#}"),
+    }
+}
+
+/// Puts the overlay device back if needed and reconciles the routes to other nodes.
+async fn apply_routes(
+    handle: &rtnetlink::Handle,
+    pod_cidr: Ipv4Net,
+    desired: &std::collections::BTreeMap<Ipv4Net, Ipv4Addr>,
+    overlay: Option<&Overlay>,
+) -> anyhow::Result<(usize, usize)> {
+    let tunnel = match overlay {
+        Some(o) => Some(Tunnel {
+            index: overlay::ensure(handle, o.port, o.mtu, o.address).await?,
+            local: o.local,
+            address: o.address,
+        }),
+        None => None,
+    };
+    Ok(routes::reconcile(handle, pod_cidr, desired, tunnel.as_ref()).await?)
+}
+
+/// Waits until the node has a pod CIDR and, if `need_ip`, an `InternalIP`.
+async fn wait_for_node(
+    nodes: &Api<Node>,
+    name: &str,
+    need_ip: bool,
+) -> (Ipv4Net, Option<Ipv4Addr>) {
     loop {
         match nodes.get(name).await {
-            Ok(node) => {
-                if let Some(cidr) = routes::pod_cidr(&node) {
-                    return cidr;
-                }
-                info!("waiting for the node's pod CIDR");
-            }
+            Ok(node) => match (routes::pod_cidr(&node), routes::internal_ip(&node)) {
+                (Some(cidr), ip) if ip.is_some() || !need_ip => return (cidr, ip),
+                (None, _) => info!("waiting for the node's pod CIDR"),
+                (Some(_), _) => info!("waiting for the node's InternalIP, the overlay's address"),
+            },
             Err(e) => warn!(error = %e, "reading the node failed"),
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// The other nodes' `InternalIP`s as the API lists them now; none if it cannot be read, until
+/// the node watch has them.
+async fn list_peers(nodes: &Api<Node>, name: &str) -> Vec<Ipv4Addr> {
+    match nodes.list(&kube::api::ListParams::default()).await {
+        Ok(list) => routes::peers(name, &list.items),
+        Err(e) => {
+            warn!(error = %e, "listing nodes failed; the overlay accepts no node until the node watch catches up");
+            Vec::new()
+        }
     }
 }
 

@@ -112,6 +112,8 @@ pub struct About {
     pub masquerade: bool,
     /// The pod MTU, if set.
     pub mtu: Option<u32>,
+    /// How pod traffic reaches other nodes.
+    pub routing: plexus_api::Routing,
 }
 
 /// The routes to other nodes and the outcome of the last sync.
@@ -361,6 +363,7 @@ async fn answer(shared: &Shared, request: Request) -> Response {
                 last_sync: routes.last_sync,
                 masquerade: shared.about.masquerade,
                 mtu: shared.about.mtu,
+                routing: shared.about.routing,
             }))
         }
         Request::Observe { .. } => error(
@@ -473,6 +476,7 @@ mod tests {
                 node: "n1".into(),
                 masquerade: true,
                 mtu: None,
+                routing: plexus_api::Routing::Native,
             },
             routes: std::sync::Mutex::new(RouteState::default()),
             flows: FlowLog::default(),

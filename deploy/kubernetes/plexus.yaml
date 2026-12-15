@@ -153,6 +153,10 @@ spec:
               value: "10.244.0.0/16"
             - name: PLEXUS_MASQUERADE
               value: "true"
+            - name: PLEXUS_ROUTING
+              value: "native"
+            - name: PLEXUS_GENEVE_PORT
+              value: "6081"
             - name: PLEXUS_RESYNC_SECONDS
               value: "30"
             - name: PLEXUS_FLOWS

@@ -9,7 +9,8 @@
 - **kube-proxy** for Services, or plexus balancing them itself (`services.enabled`, which
   also needs cgroup v2; see [without kube-proxy](#without-kube-proxy)).
 - **Nodes on one L2 network**, so a node can reach another node's pod CIDR through that
-  node's address (no overlay yet). Linux nodes with nftables and IPv4 forwarding enabled.
+  node's address, or the [Geneve overlay](#nodes-on-different-networks) for networks that
+  do not carry pod addresses. Linux nodes with nftables and IPv4 forwarding enabled.
 - IPv4 only for now.
 - **Linux 6.6 or newer and the BPF file system at `/sys/fs/bpf`** for network policy and the
   flow observer. systemd mounts it on common distributions; kind nodes need the host's (see
@@ -71,6 +72,33 @@ Kubernetes conformance runs with `services.enabled` fail the session-affinity te
 cluster IPs and NodePorts, since session affinity is not implemented. Run conformance with
 kube-proxy, or skip them with the pattern `session affinity` (`--ginkgo.skip` for the e2e test
 binary, `--e2e-skip` for Sonobuoy).
+
+## Nodes on different networks
+
+When the nodes sit in different subnets, or the network between them drops packets with
+addresses it did not assign (common in clouds without routes for the pod CIDRs), carry pod
+traffic in Geneve between the nodes' `InternalIP`s
+([how](architecture.md#the-geneve-overlay)):
+
+```sh
+helm install plexus oci://ghcr.io/andreibadescu/charts/plexus --namespace kube-system \
+  --set clusterCIDR=10.244.0.0/16 --set routing.mode=geneve
+```
+
+- Open UDP 6081 (`routing.genevePort`) between the nodes' `InternalIP`s. Each node accepts it
+  from those addresses only.
+- The kernel needs the `geneve` module (Linux 5.18 or later; plexus needs 6.6 for its eBPF
+  programs anyway). An agent that cannot create its `plexus-geneve` device exits with the
+  reason, and its node stays `NotReady`.
+- Pods get an MTU 36 bytes below the node interface's unless `mtu` is set.
+- Remote pods see the node's own connections (probes, the API server calling webhooks,
+  masqueraded NodePort traffic) from the first address of the node's pod CIDR, not its
+  `InternalIP`; see [network policy](network-policy.md#limits).
+
+Switching an existing cluster between `native` and `geneve` rolls the agents one node at a
+time; until every node has switched, nodes in different modes cannot reach each other's pods
+on a network that drops pod addresses. Switch in a maintenance window, and recreate pods
+afterwards so they get the new MTU.
 
 ## Try it on kind
 
@@ -136,4 +164,5 @@ rm -f /etc/cni/net.d/05-plexus.conflist /opt/cni/bin/plexus
 rm -rf /var/lib/plexus /var/run/plexus /sys/fs/bpf/plexus
 nft delete table ip plexus
 ip route flush proto 112
+ip link del plexus-geneve   # with routing.mode=geneve
 ```

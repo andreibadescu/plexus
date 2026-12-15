@@ -103,6 +103,10 @@ so replies and the rest of a connection pass without another decision.
   refused from the next sync, while kube-proxy may pick it before then. With plexus
   balancing Services, every connection is judged on its backend. Traffic from outside that
   plexus sends to a backend on another node arrives with the first node's address.
+- With the Geneve overlay (`routing.mode: geneve`), other nodes' own traffic, NodePort
+  traffic they forward included, arrives from the first address of their pod CIDR (for
+  example `10.244.2.1`) instead of their `InternalIP`. An `ipBlock` that should admit nodes
+  needs those addresses; one for the whole cluster CIDR already covers them.
 - A connection allowed once stays allowed while its entry in the connection table lasts,
   even if a policy change would now refuse it. An entry lasts until 6 hours (TCP) or 2
   minutes (other protocols) pass without a packet, or until the table, which holds 65,536

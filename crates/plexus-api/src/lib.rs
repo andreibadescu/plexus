@@ -101,6 +101,29 @@ pub struct Inventory {
     pub masquerade: bool,
     /// The pod MTU, if set.
     pub mtu: Option<u32>,
+    /// How the routes reach other nodes; older agents, which leave it out, route natively.
+    #[serde(default)]
+    pub routing: Routing,
+}
+
+/// How pod traffic reaches other nodes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Routing {
+    /// Via each node's address, unencapsulated.
+    #[default]
+    Native,
+    /// In Geneve between the nodes' addresses.
+    Geneve,
+}
+
+impl std::fmt::Display for Routing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Native => "native",
+            Self::Geneve => "geneve",
+        })
+    }
 }
 
 /// Which way a packet went, seen from the pod whose interface it crossed.
@@ -527,11 +550,19 @@ mod tests {
             last_sync: Some(RouteSync { ok: true, at: 1 }),
             masquerade: true,
             mtu: None,
+            routing: Routing::Geneve,
         };
         let resp = Response::Inventory(Box::new(inventory));
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.starts_with(r#"{"result":"inventory","#), "{json}");
+        assert!(json.contains(r#""routing":"geneve""#), "{json}");
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), resp);
+        // An older agent's inventory has no routing mode: it routes natively.
+        let older = json.replace(r#","routing":"geneve""#, "");
+        let Response::Inventory(older) = serde_json::from_str::<Response>(&older).unwrap() else {
+            panic!("not an inventory: {older}");
+        };
+        assert_eq!(older.routing, Routing::Native);
         assert_eq!(
             serde_json::to_string(&Request::Inventory).unwrap(),
             r#"{"op":"inventory"}"#

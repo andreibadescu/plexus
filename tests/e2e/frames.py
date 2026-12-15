@@ -35,6 +35,9 @@ Usage anywhere:
   frames.py - httpfrom PORT HOST SOURCE_PORT
           GET /hostname from HOST:PORT over TCP from SOURCE_PORT and print the body, or
           "(no answer)"; the socket ends with a reset, so SOURCE_PORT is free again at once
+  frames.py - geneve PORT NODE INNER_SOURCE INNER_DESTINATION
+          a Geneve packet (VNI 1, IPv4 inside) to NODE:6081 carrying a UDP datagram from
+          INNER_SOURCE:PORT to INNER_DESTINATION:8081, sent from an ordinary UDP socket
 """
 
 import errno
@@ -133,8 +136,22 @@ def http_from(port, host, source_port):
             print("(no answer)")
 
 
+def geneve(port, node, inner_src, inner_dst):
+    payload = b"hostname"
+    datagram = struct.pack("!HHHH", port, 8081, 8 + len(payload), 0) + payload
+    inner = ipv4(17, datagram, src=socket.inet_aton(inner_src), dst=socket.inet_aton(inner_dst))
+    # Version 0, no options, protocol IPv4, VNI 1.
+    header = struct.pack("!BBH", 0, 0, 0x0800) + (1 << 8).to_bytes(4, "big")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.sendto(header + inner, (node, 6081))
+    print(f"sent a Geneve packet to {node}:6081 with {inner_src}:{port} -> {inner_dst}:8081 inside")
+
+
 def main():
     interface, kind, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+    if kind == "geneve":
+        geneve(port, sys.argv[4], sys.argv[5], sys.argv[6])
+        return
     if kind in ("udp", "udpfrom"):
         probe = udp_probe if kind == "udp" else udp_from
         probe(port, sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else "hostname")

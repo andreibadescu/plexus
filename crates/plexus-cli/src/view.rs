@@ -95,6 +95,8 @@ pub(crate) struct RouteRow {
     pub(crate) destination: String,
     /// That node's address.
     pub(crate) via: String,
+    /// How the route reaches it: `native` or `geneve`.
+    pub(crate) routing: String,
 }
 
 /// The `plexus status` rows, one per node.
@@ -160,6 +162,7 @@ pub(crate) fn routes(nodes: &[NodeAgent]) -> Vec<RouteRow> {
                 node: n.node.clone(),
                 destination: r.dst.to_string(),
                 via: r.via.to_string(),
+                routing: i.routing.to_string(),
             })
         })
         .collect();
@@ -268,10 +271,17 @@ pub(crate) fn endpoints_table(rows: &[EndpointRow]) -> String {
 #[must_use]
 pub(crate) fn routes_table(rows: &[RouteRow]) -> String {
     table(
-        &["NODE", "DESTINATION", "VIA"],
+        &["NODE", "DESTINATION", "VIA", "ROUTING"],
         &rows
             .iter()
-            .map(|r| vec![r.node.clone(), r.destination.clone(), r.via.clone()])
+            .map(|r| {
+                vec![
+                    r.node.clone(),
+                    r.destination.clone(),
+                    r.via.clone(),
+                    r.routing.clone(),
+                ]
+            })
             .collect::<Vec<_>>(),
     )
 }
@@ -314,6 +324,7 @@ pub(crate) mod tests {
             last_sync: Some(RouteSync { ok, at: 100 }),
             masquerade: true,
             mtu: None,
+            routing: plexus_api::Routing::Native,
         }
     }
 
@@ -397,10 +408,24 @@ pub(crate) mod tests {
 
     #[test]
     fn routes_list_each_nodes_routes() {
-        let rows = routes(&cluster());
+        let mut nodes = cluster();
+        if let Agent::Ready(inventory) = &mut nodes[1].agent {
+            inventory.routing = plexus_api::Routing::Geneve;
+        }
+        let rows = routes(&nodes);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].node, "a");
         assert_eq!(rows[0].destination, "10.244.9.0/24");
+        assert_eq!(
+            rows.iter().map(|r| r.routing.as_str()).collect::<Vec<_>>(),
+            ["native", "geneve"]
+        );
+        let text = routes_table(&rows);
+        assert!(
+            text.starts_with("NODE  DESTINATION    VIA         ROUTING\n"),
+            "{text}"
+        );
+        assert!(text.contains("172.18.0.9  geneve"), "{text}");
     }
 
     #[test]

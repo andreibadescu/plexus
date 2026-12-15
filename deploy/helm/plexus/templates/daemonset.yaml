@@ -71,6 +71,10 @@ spec:
             - name: PLEXUS_MTU
               value: {{ .Values.mtu | quote }}
             {{- end }}
+            - name: PLEXUS_ROUTING
+              value: {{ .Values.routing.mode | quote }}
+            - name: PLEXUS_GENEVE_PORT
+              value: {{ .Values.routing.genevePort | quote }}
             - name: PLEXUS_RESYNC_SECONDS
               value: {{ .Values.resyncSeconds | quote }}
             - name: PLEXUS_FLOWS

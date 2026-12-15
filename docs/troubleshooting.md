@@ -22,6 +22,10 @@ route sync, and exits 1 when a node is not fully served.
   (`cannot attach the Service programs`). The agent retries at every resync. An agent that
   exits with `Services cannot be balanced on this node` lacks the same, or cgroup v2 at
   `/sys/fs/cgroup`.
+- **An agent exits with `the Geneve overlay cannot be set up on this node`** (with
+  `routing.mode=geneve`): the rest of the line says why, typically a kernel without the
+  `geneve` module, or another collect-metadata Geneve device already on the port
+  (`ip -d link show type geneve`); change `routing.genevePort` or remove the other device.
 - **Agents cannot reach the API server** in a cluster without kube-proxy: set
   `apiServer.host` and `apiServer.port` ([configuration](configuration.md)).
 
@@ -49,7 +53,16 @@ ip route show proto 113   # one /32 per local pod
 
 Missing routes mean the agent can't see the other nodes' pod CIDRs or addresses, or fails to
 sync (`plexus_route_syncs_total{result="error"}`). If the routes exist, check that the nodes
-can reach each other directly: native routing needs one L2 network.
+can reach each other directly: native routing needs one L2 network. If the network between
+them drops pod addresses, use `routing.mode=geneve`
+([installation](installation.md#nodes-on-different-networks)).
+
+With the overlay, each route reads `encap ip id 1 src <this node> dst <other node> ttl 64 dev
+plexus-geneve`, and `ip -d addr show plexus-geneve` holds the first address of the node's pod
+CIDR. Then check that UDP 6081 passes between the nodes' `InternalIP`s (cloud firewalls and
+security groups), that `nft list table ip plexus` lists the other nodes in its `input`
+chain, and the device's counters (`ip -s link show plexus-geneve`): transmitted packets
+without received ones on the other node point at the network.
 
 ## A network policy refuses or allows the wrong traffic
 
@@ -128,6 +141,7 @@ With `services.enabled`:
 cat /var/lib/plexus/ipam.json          # addresses held, by container and pod
 ls -l /opt/cni/bin/plexus /etc/cni/net.d/05-plexus.conflist
 ip -d link show type veth              # one plx… interface per pod
+ip -d link show plexus-geneve          # the overlay device, with routing.mode=geneve
 ls /sys/fs/bpf/plexus/NODE             # pinned policy maps (v1) and links
 ls /sys/fs/bpf/plexus/NODE/services    # pinned Service maps (v1) and links
 curl -s localhost:9965/metrics         # the agent's metrics

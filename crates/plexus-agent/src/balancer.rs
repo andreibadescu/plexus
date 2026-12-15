@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use aya::maps::{HashMap as BpfHashMap, MapData};
@@ -98,8 +98,10 @@ pub struct Balancer {
     numbers: SetNumbers,
     /// Node interfaces with the interface programs, by index.
     attached: HashMap<u32, String>,
-    /// The backends flows could keep at the last scan; `None` until the first.
+    /// The backends flows could keep at the last sync; `None` until the first.
     kept: Option<Kept>,
+    /// When flows were last scanned.
+    scanned: Option<Instant>,
     /// The frontends from outside left out at the last sync.
     refused: Vec<Frontend>,
 }
@@ -126,6 +128,49 @@ impl Kept {
     /// Whether every backend `earlier` kept is still kept, so no flow needs clearing.
     fn covers(&self, earlier: &Self) -> bool {
         earlier.chosen.is_subset(&self.chosen) && earlier.listed.is_subset(&self.listed)
+    }
+}
+
+/// How long a scan is trusted. Iterating a least-recently-used table while the datapath adds
+/// entries can skip some, so a stale flow may survive one scan.
+const RESCAN: Duration = Duration::from_secs(300);
+
+/// Whether to scan the flows: on the first sync, when a backend stopped being kept, and when
+/// the last scan is [`RESCAN`] old.
+fn needs_scan(earlier: Option<&Kept>, kept: &Kept, scanned: Option<Instant>, now: Instant) -> bool {
+    match (earlier, scanned) {
+        (Some(earlier), Some(at)) => {
+            !kept.covers(earlier) || now.saturating_duration_since(at) >= RESCAN
+        }
+        _ => true,
+    }
+}
+
+/// What to log about the refused frontends.
+#[derive(Debug, PartialEq, Eq)]
+enum RefusalLog {
+    /// They changed and some are refused: these.
+    Refused(Vec<String>),
+    /// None is refused any more.
+    Ended,
+    /// Nothing changed.
+    Quiet,
+}
+
+fn refusal_log(earlier: &[Frontend], now: &[Frontend]) -> RefusalLog {
+    if earlier == now {
+        RefusalLog::Quiet
+    } else if now.is_empty() {
+        RefusalLog::Ended
+    } else {
+        RefusalLog::Refused(
+            now.iter()
+                .map(|f| {
+                    let protocol = if f.protocol == TCP { "tcp" } else { "udp" };
+                    format!("{}:{}/{protocol}", f.addr, f.port)
+                })
+                .collect(),
+        )
     }
 }
 
@@ -271,6 +316,7 @@ impl Balancer {
             current,
             attached: HashMap::new(),
             kept: None,
+            scanned: None,
             refused: Vec::new(),
         };
         let cgroup = File::open(&options.cgroup)
@@ -344,13 +390,12 @@ impl Balancer {
             listed: chosen.union(listed).copied().collect(),
             chosen,
         };
-        // Scanning reads every flow, so only after start and when a backend stops being kept.
-        if self
-            .kept
-            .as_ref()
-            .is_none_or(|earlier| !kept.covers(earlier))
-        {
+        // Scanning reads every flow, so only after start, when a backend stops being kept, and
+        // every few minutes for entries an earlier scan skipped.
+        let now = Instant::now();
+        if needs_scan(self.kept.as_ref(), &kept, self.scanned, now) {
             self.clear_flows(&kept);
+            self.scanned = Some(now);
         }
         self.kept = Some(kept);
         result.map(|()| changes.len())
@@ -452,18 +497,13 @@ impl Balancer {
 
     /// Records the frontends from outside left out, and logs them when they change.
     fn note_refused(&mut self, refused: Vec<Frontend>) {
-        if refused != self.refused && !refused.is_empty() {
-            let frontends: Vec<String> = refused
-                .iter()
-                .map(|f| {
-                    let protocol = if f.protocol == TCP { "tcp" } else { "udp" };
-                    format!("{}:{}/{protocol}", f.addr, f.port)
-                })
-                .collect();
-            warn!(
+        match refusal_log(&self.refused, &refused) {
+            RefusalLog::Refused(frontends) => warn!(
                 ?frontends,
                 "not serving these from outside the node: masqueraded replies and the node's own sockets use ports from {FIRST_MASQUERADE_PORT} on its addresses"
-            );
+            ),
+            RefusalLog::Ended => info!("serving every frontend from outside the node again"),
+            RefusalLog::Quiet => {}
         }
         self.refused = refused;
     }
@@ -615,8 +655,8 @@ fn decode_backend(value: [u8; 8]) -> Backend {
     }
 }
 
-/// The node's interfaces with a global IPv4 address, other than loopback and pod
-/// interfaces, with those addresses.
+/// The node's interfaces with a global IPv4 address, other than loopback, pod interfaces and
+/// the overlay device (traffic between nodes, without Ethernet headers), with those addresses.
 async fn node_interfaces(handle: &Handle) -> anyhow::Result<HashMap<u32, (String, Vec<Ipv4Addr>)>> {
     let mut names = HashMap::new();
     let mut links = handle.link().get().execute();
@@ -625,7 +665,9 @@ async fn node_interfaces(handle: &Handle) -> anyhow::Result<HashMap<u32, (String
             LinkAttribute::IfName(name) => Some(name.clone()),
             _ => None,
         });
-        if let Some(name) = name.filter(|n| n != "lo" && !n.starts_with(POD_INTERFACE)) {
+        if let Some(name) = name
+            .filter(|n| n != "lo" && n != crate::overlay::DEVICE && !n.starts_with(POD_INTERFACE))
+        {
             names.insert(link.header.index, name);
         }
     }
@@ -862,5 +904,54 @@ mod tests {
         fewer.listed.remove(&(backend(6).addr, 8080));
         assert!(kept.covers(&kept.clone()) && kept.covers(&fewer));
         assert!(!fewer.covers(&kept), "a backend stopped being listed: scan");
+    }
+
+    #[test]
+    fn a_scan_repeats_after_five_minutes() {
+        let kept = Kept {
+            chosen: [(Ipv4Addr::new(10, 244, 2, 5), 8080)].into(),
+            listed: [(Ipv4Addr::new(10, 244, 2, 5), 8080)].into(),
+        };
+        let at = Instant::now();
+        let same = Some(&kept);
+        assert!(needs_scan(None, &kept, None, at), "the first sync scans");
+        assert!(!needs_scan(same, &kept, Some(at), at));
+        assert!(!needs_scan(
+            same,
+            &kept,
+            Some(at),
+            at + Duration::from_secs(299)
+        ));
+        assert!(needs_scan(same, &kept, Some(at), at + RESCAN));
+        let fewer = Kept::default();
+        assert!(
+            needs_scan(Some(&kept), &fewer, Some(at), at + Duration::from_secs(1)),
+            "a backend left: scan at once"
+        );
+        assert!(needs_scan(same, &kept, None, at), "never scanned");
+    }
+
+    #[test]
+    fn the_end_of_refusals_is_logged() {
+        let high = Frontend {
+            addr: Ipv4Addr::new(172, 18, 0, 3),
+            port: 40000,
+            protocol: TCP,
+            scope: Scope::External,
+        };
+        let none: Vec<Frontend> = Vec::new();
+        assert_eq!(refusal_log(&none, &none), RefusalLog::Quiet);
+        assert_eq!(
+            refusal_log(&none, std::slice::from_ref(&high)),
+            RefusalLog::Refused(vec!["172.18.0.3:40000/tcp".into()])
+        );
+        assert_eq!(
+            refusal_log(std::slice::from_ref(&high), std::slice::from_ref(&high)),
+            RefusalLog::Quiet
+        );
+        assert_eq!(
+            refusal_log(std::slice::from_ref(&high), &none),
+            RefusalLog::Ended
+        );
     }
 }

@@ -8,9 +8,19 @@ clusterCIDR: 10.244.0.0/16
 # when the network outside the cluster routes pod addresses back to the nodes.
 masquerade: true
 
-# MTU of pod interfaces. 0 keeps the kernel default (1500). Lower it when the node network
-# has a smaller MTU, for example 1450 on some cloud networks.
+# MTU of pod interfaces. 0: the kernel default (1500) with native routing, and the MTU of
+# the node's interface minus the overlay's 36 bytes with routing.mode geneve. Lower it when
+# the node network has a smaller MTU, for example 1450 on some cloud networks.
 mtu: 0
+
+routing:
+  # How pod traffic reaches other nodes. "native": each node's pod CIDR via its InternalIP,
+  # for nodes on one L2 network or routers that know the pod CIDRs. "geneve": in Geneve (UDP)
+  # between the nodes' InternalIPs, for networks that do not carry pod addresses; needs the
+  # kernel's geneve module and the port open between nodes.
+  mode: native
+  # The UDP port of the Geneve overlay.
+  genevePort: 6081
 
 # How often, in seconds, routes and masquerade rules are re-applied even without changes,
 # to repair anything changed behind the agent's back. At least 5.

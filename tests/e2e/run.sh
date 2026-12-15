@@ -26,6 +26,8 @@ links_locked=false
 links_mode=
 links=
 dummy_added=false
+underlay_filtered=false
+geneve_on=false
 
 k() { kubectl --context kind-plexus "$@"; }
 pass() { passed=$((passed + 1)); echo "PASS | $1 | $2"; }
@@ -44,6 +46,10 @@ cleanup() {
     [ "$ext_route" = false ] || sudo ip route del "$ext_ip/32" 2>/dev/null || true
     [ "$links_locked" = false ] || docker exec "$w1" chmod "$links_mode" "$links" 2>/dev/null || true
     [ "$dummy_added" = false ] || docker exec "$w1" ip link del e2e0 2>/dev/null || true
+    [ "$underlay_filtered" = false ] || sudo nft delete table bridge plexus-e2e 2>/dev/null || true
+    if [ "$geneve_on" = true ]; then
+        k -n kube-system set env ds/plexus-agent -c agent PLEXUS_ROUTING=native PLEXUS_MTU=1400 >/dev/null 2>&1 || true
+    fi
     [ -z "$follower" ] || kill "$follower" 2>/dev/null || true
     [ -z "$paused_agent" ] || docker exec "$w1" kill -CONT "$paused_agent" 2>/dev/null || true
     if [ "$caps_patched" = true ]; then
@@ -960,6 +966,123 @@ k -n kube-system rollout status ds/plexus-agent --timeout=120s >/dev/null
 k -n "$ns" wait --for=condition=Ready pod/waiter --timeout=240s >/dev/null ||
     fail "Pods wait for the agent" "waiter did not start after the agent returned"
 pass "Pods wait for the agent" "without an agent: phase $phase; events: ${events:-none}; node: ${node_msg:-none}; then Running"
+
+echo "== Geneve overlay"
+# The test VM's bridge between the nodes drops frames with pod addresses, as a network that
+# does not carry them would; Geneve between node addresses passes.
+underlay_filter() {
+    sudo nft -f - <<'NFT'
+table bridge plexus-e2e
+delete table bridge plexus-e2e
+table bridge plexus-e2e {
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+        ip saddr 10.244.0.0/16 counter drop
+        ip daddr 10.244.0.0/16 counter drop
+    }
+}
+NFT
+}
+underlay_drops() { sudo nft list table bridge plexus-e2e | awk '{ for (i = 1; i < NF; i++) if ($i == "packets") s += $(i + 1) } END { print s + 0 }'; }
+# first_host CIDR: the overlay device's address, the first host of a node's pod CIDR.
+first_host() { net=${1%/*}; echo "${net%.*}.$((${net##*.} + 1))"; }
+w1_cidr=$(node_cidr "$w1")
+w2_cidr=$(node_cidr "$w2")
+w1_overlay=$(first_host "$w1_cidr")
+sb_ip=$(pod_ip server-b)
+underlay_filtered=true
+underlay_filter
+refused client-a "http://$sb_ip:8080/hostname" || fail "Pods connect across nodes over the overlay" "client-a reached server-b natively while the test VM drops pod addresses between the nodes"
+native_drops=$(underlay_drops)
+geneve_on=true
+k -n kube-system set env ds/plexus-agent -c agent PLEXUS_ROUTING=geneve PLEXUS_MTU- >/dev/null
+k -n kube-system rollout status ds/plexus-agent --timeout=180s >/dev/null
+k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
+over() { [ "$(fetch client-a "http://$sb_ip:8080/hostname")" = server-b ]; }
+retry 60 over || fail "Pods connect across nodes over the overlay" "client-a -> server-b got no answer with routing.mode=geneve"
+got=$(fetch client-a "http://$sb_ip:8080/clientip")
+[ "${got%:*}" = "$(pod_ip client-a)" ] || fail "Pods connect across nodes over the overlay" "server-b saw $got"
+pass "Pods connect across nodes over the overlay" "the test VM's bridge drops pod addresses between the nodes ($native_drops packets dropped): client-a ($w1) -> server-b ($w2) got no answer with native routing; with routing.mode=geneve server-b answered and saw ${got%:*}, client-a's own address"
+
+routes=$(docker exec "$w1" ip -4 route show proto 112)
+for n in "$cp" "$w2"; do
+    line=$(echo "$routes" | grep "^$(node_cidr "$n") ")
+    case "$line" in
+        *"encap ip id 1 "*"dst $(node_ip "$n") "*"dev plexus-geneve "*"src $w1_overlay"*) ;;
+        *) fail "Routes go through the overlay" "route to $n on $w1: ${line:-none}; all: $routes" ;;
+    esac
+done
+device=$(docker exec "$w1" ip -4 -o addr show dev plexus-geneve | awk '{ print $4 }')
+mode=$("$cli" routes | awk -v n="$w1" -v d="$w2_cidr" '$1 == n && $2 == d { print $3, $4 }')
+if [ "$device" != "$w1_overlay/32" ] || [ "$mode" != "$w2_ip geneve" ]; then
+    fail "Routes go through the overlay" "plexus-geneve on $w1 holds '$device'; plexus routes: '$mode'"
+fi
+pass "Routes go through the overlay" "$w1: $(echo "$routes" | grep "^$w2_cidr " | tr -s ' ' | cut -c1-140); plexus-geneve holds $device; plexus routes: $w1 -> $w2_cidr via $mode"
+
+server mtu-server "$w2"
+pod mtu-client "$w1" '"pause"'
+k -n "$ns" wait --for=condition=Ready pod/mtu-server pod/mtu-client --timeout=120s >/dev/null
+node_mtu=$(docker exec "$w1" cat /sys/class/net/eth0/mtu)
+client_mtu=$(k -n "$ns" exec mtu-client -- cat /sys/class/net/eth0/mtu)
+server_mtu=$(k -n "$ns" exec mtu-server -- cat /sys/class/net/eth0/mtu)
+msg=$(printf '%08000d' 0)
+echoed=$(k -n "$ns" exec mtu-client -- wget -qO- -T 10 "http://$(pod_ip mtu-server):8080/echo?msg=$msg" 2>/dev/null | wc -c | tr -d ' ')
+if [ "$client_mtu" != $((node_mtu - 36)) ] || [ "$server_mtu" != "$client_mtu" ] || [ "$echoed" != 8000 ]; then
+    fail "Pod MTU leaves room for the overlay" "node MTU $node_mtu, pod MTUs $client_mtu and $server_mtu, $echoed of 8000 bytes echoed"
+fi
+pass "Pod MTU leaves room for the overlay" "no mtu setting, node eth0 MTU $node_mtu: mtu-client ($w1) and mtu-server ($w2) got MTU $client_mtu; an 8,000-byte request to mtu-server's /echo came back whole ($echoed bytes)"
+
+by_name=$(fetch client-a "http://server-b.$ns:8080/hostname")
+from_node=$(docker exec "$w1" curl -s -m 5 "http://$sb_ip:8080/clientip" || echo "(no answer)")
+by_node_port=$(outside "http://$w1_ip:30082/clientip")
+if [ "$by_name" != server-b ] || [ "${from_node%:*}" != "$w1_overlay" ] || [ "${by_node_port%:*}" != "$w1_overlay" ]; then
+    fail "Services work over the overlay" "client-a -> server-b.$ns: $by_name; $w1 -> server-b: $from_node; test VM -> $w1_ip:30082: $by_node_port"
+fi
+pass "Services work over the overlay" "client-a ($w1) -> server-b.$ns:8080 answered $by_name from $w2; $w1 itself reached server-b, which saw ${from_node%:*}, $w1's overlay address; the test VM -> $w1_ip:30082 (solo's NodePort, backend on $w2) answered, server-b saw ${by_node_port%:*}"
+
+policy overlay-b '  podSelector: {matchLabels: {app: server-b}}
+  policyTypes: [Ingress]
+  ingress: [{from: [{podSelector: {matchLabels: {role: client}}}]}]'
+retry 20 refused mtu-client "http://$sb_ip:8080/hostname" || fail "Policies hold over the overlay" "mtu-client (no role) still reaches server-b"
+got=$(fetch client-a "http://$sb_ip:8080/hostname")
+[ "$got" = server-b ] || fail "Policies hold over the overlay" "client-a (role=client) -> server-b got '$got'"
+k -n "$ns" delete networkpolicy overlay-b --wait=true >/dev/null
+retry 20 reaches mtu-client "http://$sb_ip:8080/hostname" || fail "Policies hold over the overlay" "mtu-client cannot reach server-b after the policy went"
+pass "Policies hold over the overlay" "server-b ($w2) allows ingress from role=client only: client-a ($w1, role=client) got $got, mtu-client ($w1, no role) got no answer; without the policy mtu-client reached it"
+
+spoof_src="${w1_cidr%.*/*}.250"
+w1_pid=$(docker inspect -f '{{.State.Pid}}' "$w1")
+sudo nsenter --target "$w1_pid" --net python3 "$dir/tests/e2e/frames.py" - geneve 40201 "$w2_ip" "$spoof_src" "$sb_ip" >/dev/null
+python3 "$dir/tests/e2e/frames.py" - geneve 40202 "$w2_ip" "$spoof_src" "$sb_ip" >/dev/null
+inner_seen() { "$cli" observe --port "$1" --last 1000 2>/dev/null | awk -v n="$w2" -v s="$spoof_src:$1" 'NR > 1 && $2 == n && $4 == s { print $3 }' | sort -u; }
+from_node_seen() { [ "$(inner_seen 40201)" = ingress ]; }
+retry 20 from_node_seen || fail "Only nodes send into the overlay" "the Geneve packet from $w1 was not observed on $w2: $(inner_seen 40201)"
+sleep 2
+from_vm=$(inner_seen 40202)
+[ -z "$from_vm" ] || fail "Only nodes send into the overlay" "the Geneve packet from the test VM was observed on $w2: $from_vm"
+pass "Only nodes send into the overlay" "Geneve to $w2_ip:6081 carrying UDP $spoof_src -> server-b:8081: sent from $w1, observed on $w2 as ingress to server-b (source port 40201); sent from the test VM ($vm_ip), not observed (40202)"
+
+web1=$(pod_ip web-1)
+web1_reached() { [ "$(fetch client-b "http://$web1:8080/hostname")" = web-1 ]; }
+web1_reached || fail "The overlay device is created again" "client-b ($w2) cannot reach web-1 ($w1) before the test"
+docker exec "$w1" ip link del plexus-geneve
+deleted=$(date +%s)
+recreated() { docker exec "$w1" ip link show plexus-geneve >/dev/null 2>&1 && web1_reached; }
+retry 90 recreated || fail "The overlay device is created again" "plexus-geneve on $w1: $(docker exec "$w1" ip -br link show plexus-geneve 2>&1); client-b -> web-1: $(fetch client-b "http://$web1:8080/hostname")"
+pass "The overlay device is created again" "plexus-geneve deleted on $w1: the agent created it again and client-b ($w2) reached web-1 ($w1) $(($(date +%s) - deleted)) s later"
+
+sudo nft delete table bridge plexus-e2e
+underlay_filtered=false
+k -n kube-system set env ds/plexus-agent -c agent PLEXUS_ROUTING=native PLEXUS_MTU=1400 >/dev/null
+k -n kube-system rollout status ds/plexus-agent --timeout=180s >/dev/null
+k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
+device_gone() { ! docker exec "$w1" ip link show plexus-geneve >/dev/null 2>&1; }
+retry 60 device_gone || fail "Switching back to native routing removes the overlay" "plexus-geneve is still on $w1"
+routes=$(docker exec "$w1" ip -4 route show proto 112)
+echo "$routes" | grep -q "^$w2_cidr via $w2_ip " || fail "Switching back to native routing removes the overlay" "routes on $w1: $routes"
+retry 30 over || fail "Switching back to native routing removes the overlay" "client-a -> server-b got no answer with native routing"
+geneve_on=false
+pass "Switching back to native routing removes the overlay" "bridge filter removed, agents back on routing.mode=native: plexus-geneve gone from $w1, $w2_cidr via $w2_ip again, client-a -> server-b answered"
 
 k delete namespace "$ns" "$other" --wait=false >/dev/null
 echo "All $passed checks passed."

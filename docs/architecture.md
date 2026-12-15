@@ -32,8 +32,8 @@ plexus has three parts:
 - **Routes between nodes ("native routing").** The agent watches Nodes and installs one
   route per other node: its pod CIDR via its `InternalIP`. That is Cilium's
   `routingMode: native` with `autoDirectNodeRoutes`, and it needs the nodes on one L2
-  network. An overlay (VXLAN or Geneve) is on the roadmap for networks that don't route
-  pod addresses.
+  network. For networks that don't carry pod addresses, `routing.mode: geneve` sends the
+  same traffic through an overlay ([below](#the-geneve-overlay)).
 - **Its own CIDR unreachable.** Packets for an address in the node's CIDR that no pod holds
   are dropped instead of following the default route out of the node.
 - **Masquerade.** Traffic from pods to anything outside the cluster CIDR leaves with the
@@ -55,6 +55,43 @@ plexus has three parts:
    as the packet enters the node from pod A's veth. From there it is case 1 or 2.
 4. **Outside:** pod A → host side → default route; the nftables `postrouting` rule
    masquerades it to the node's address.
+
+## The Geneve overlay
+
+With `routing.mode: geneve`, case 2 above goes through a tunnel instead of the network
+between the nodes:
+
+```text
+ node 172.18.0.3                                                   node 172.18.0.4
+ 10.244.2.0/24 encap ip id 1 src 172.18.0.3 dst 172.18.0.4 ttl 64
+   dev plexus-geneve src 10.244.1.1  ──► UDP 172.18.0.3 → 172.18.0.4:6081 ──►  plexus-geneve
+ plexus-geneve: 10.244.1.1/32                [IPv4 10.244.1.5 → 10.244.2.7]     → 10.244.2.7/32 dev plx…
+```
+
+- **One device, one route per node.** `plexus-geneve` is a Geneve device in collect-metadata
+  mode that carries IPv4 directly, with no inner Ethernet header (Linux 5.18+): no MACs, no
+  neighbour or forwarding tables. Each route to another node's pod CIDR is a kernel
+  lightweight-tunnel route that names that node's `InternalIP` as tunnel destination, so the
+  routes are the whole state, as with native routing. Pods keep their addresses inside the
+  tunnel, so policies, flows and Services see the same packets as before.
+- **A node-side address.** The device holds the first host of the node's pod CIDR, which IPAM
+  never hands out, and the overlay routes use it as preferred source. The node's own
+  connections to remote pods, and NodePort traffic masqueraded to a backend on another node,
+  leave from it, so the replies come back through the overlay. Remote pods therefore see the
+  node's traffic from that address rather than its `InternalIP`.
+- **MTU.** The overlay adds 36 bytes (outer IPv4, UDP, Geneve). Unless `mtu` is set, pods get
+  the MTU of the node's interface holding its `InternalIP`, minus 36.
+- **Only nodes send into it.** Packets that arrive through the device enter the node as if a
+  pod sent them, so the `plexus` nftables table drops Geneve from any source other than a
+  node's `InternalIP`, updated as nodes come and go. Reverse-path filtering also drops inner
+  sources the overlay would not route back. This keeps out hosts outside the cluster, not a
+  machine that forges a node's address on the network; encryption is on the roadmap.
+- **Repair and switching.** The agent checks the device at every sync and creates it again if
+  it is gone; an agent that cannot create it at start exits, so its node stays `NotReady`.
+  Back on `native`, it deletes the device and its routes. The device, its routes and the
+  filter stay in the kernel while the agent restarts.
+- The Service interface programs are not attached to `plexus-geneve`, and its address is no
+  NodePort address: it carries traffic between nodes only.
 
 ## Addresses
 
@@ -250,6 +287,9 @@ outside (see above).
   packets for a frontend and the source of their replies.
 - A pod's packets with a source address other than its own are dropped, so no pod can take
   another's identity.
+- The Geneve overlay is not encrypted. Each node accepts Geneve only from the other nodes'
+  `InternalIP`s; a machine that can forge one of those addresses on the network between the
+  nodes can still inject packets, as with any unauthenticated overlay.
 - The socket is mode 0600 in a 0700 directory. The plugin, run by the container runtime as
   root, is the only client.
 - Images are built from static musl binaries on Alpine, scanned with Trivy, signed with
@@ -260,7 +300,7 @@ outside (see above).
 | | plexus today | Cilium |
 | --- | --- | --- |
 | Pod wiring | routed veth, static gateway neighbour | routed veth, eBPF |
-| Between nodes | native routing | native routing or VXLAN/Geneve |
+| Between nodes | native routing or Geneve (kernel tunnel routes) | native routing or VXLAN/Geneve (eBPF) |
 | Services | eBPF at the socket for cluster IPs, on node interfaces for NodePorts; or kube-proxy | eBPF kube-proxy replacement, socket or per-packet, with session affinity, Maglev and DSR |
 | NetworkPolicy | eBPF, node-local label identities, Service backends resolved before NAT | eBPF, cluster-wide identities, its own Service load balancing |
 | Visibility | Prometheus metrics, eBPF flow events with verdicts (`plexus observe`) | Hubble flows and metrics |
