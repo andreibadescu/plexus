@@ -14,9 +14,10 @@ use k8s_openapi::api::core::v1::Node;
 use kube::runtime::{WatchStreamExt, reflector, watcher};
 use kube::{Api, Client};
 use plexus_agent::config::{Config, LogFormat};
+use plexus_agent::flows::FlowLog;
 use plexus_agent::metrics::{self, Metrics};
 use plexus_agent::server::{self, About, RouteState, Shared};
-use plexus_agent::{install, masq, routes, state};
+use plexus_agent::{install, masq, observer, routes, state};
 use prometheus_client::registry::Registry;
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -27,6 +28,7 @@ fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("health") => health(),
         Some("inventory") => inventory(),
+        Some("observe") => observe(std::env::args().skip(2).any(|a| a == "--follow")),
         Some("--version" | "version") => {
             println!("plexus-agent {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -76,6 +78,37 @@ fn inventory() -> ExitCode {
     code
 }
 
+/// `plexus-agent observe [--follow]`: prints this node's flows as JSON lines, the recent ones
+/// or new ones as they happen. The `plexus` CLI runs it inside the agent's container.
+fn observe(follow: bool) -> ExitCode {
+    use std::io::Write;
+    let socket =
+        std::env::var("PLEXUS_SOCKET").unwrap_or_else(|_| plexus_api::DEFAULT_SOCKET.into());
+    match stream_flows(Path::new(&socket), follow) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "reading flows from {socket}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn stream_flows(socket: &Path, follow: bool) -> std::io::Result<()> {
+    use std::io::{BufRead, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+    // A follower hears at least a keepalive every 15 seconds; recent flows come at once.
+    stream.set_read_timeout(Some(Duration::from_secs(if follow { 60 } else { 10 })))?;
+    serde_json::to_writer(&mut stream, &plexus_api::Request::Observe { follow })?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut out = std::io::stdout().lock();
+    for line in std::io::BufReader::new(stream).lines() {
+        // Keepalives are passed on too: once the reader is gone, writing them ends this process.
+        writeln!(out, "{}", line?)?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn agent() -> ExitCode {
     let config = Config::from_env();
@@ -114,6 +147,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         cluster_cidr = %config.cluster_cidr,
         masquerade = config.masquerade,
         mtu = ?config.mtu,
+        flows = config.flows,
         "starting"
     );
     let mut registry = Registry::default();
@@ -157,6 +191,12 @@ async fn run(config: Config) -> anyhow::Result<()> {
             mtu: config.mtu,
         },
         routes: std::sync::Mutex::new(RouteState::default()),
+        flows: FlowLog::default(),
+        observer: std::sync::Mutex::new(if config.flows {
+            observer::State::Starting
+        } else {
+            observer::State::Off
+        }),
     });
     server::observe_pool(&shared, &*shared.pool.lock().await);
 
@@ -172,9 +212,16 @@ async fn run(config: Config) -> anyhow::Result<()> {
     install::config(&config.cni_conf_dir, &config.socket, config.mtu)
         .context("writing the CNI configuration")?;
     info!(socket = %config.socket.display(), "ready");
+    // The observer starts once pods can be served, and its failures never stop the agent.
+    let observing = config
+        .flows
+        .then(|| tokio::spawn(observer::run(Arc::clone(&shared), config.resync)));
 
     let stopped = follow_nodes(&config, nodes, pod_cidr, masquerade, &shared).await;
     server.abort();
+    if let Some(observing) = observing {
+        observing.abort();
+    }
     let _ = std::fs::remove_file(&config.socket);
     info!("stopped");
     stopped

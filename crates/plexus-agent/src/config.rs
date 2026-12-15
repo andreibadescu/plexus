@@ -48,6 +48,8 @@ pub struct Config {
     pub cni_conf_dir: PathBuf,
     /// The plugin binary to install (`PLEXUS_PLUGIN`).
     pub plugin: PathBuf,
+    /// Whether the eBPF flow observer runs (`PLEXUS_FLOWS`, default true).
+    pub flows: bool,
 }
 
 impl Config {
@@ -83,6 +85,12 @@ impl Config {
             None | Some("true") => true,
             Some("false") => false,
             Some(other) => bail!("PLEXUS_MASQUERADE {other:?} must be true or false"),
+        };
+
+        let flows = match get("PLEXUS_FLOWS").as_deref() {
+            None | Some("true") => true,
+            Some("false") => false,
+            Some(other) => bail!("PLEXUS_FLOWS {other:?} must be true or false"),
         };
 
         let mtu = get("PLEXUS_MTU")
@@ -131,6 +139,7 @@ impl Config {
             cni_bin_dir: path("PLEXUS_CNI_BIN_DIR", "/host/opt/cni/bin"),
             cni_conf_dir: path("PLEXUS_CNI_CONF_DIR", "/host/etc/cni/net.d"),
             plugin: path("PLEXUS_PLUGIN", "/usr/local/bin/plexus-cni"),
+            flows,
         })
     }
 }
@@ -163,6 +172,7 @@ mod tests {
         assert_eq!(c.resync, Duration::from_secs(30));
         assert_eq!(c.socket, PathBuf::from("/var/run/plexus/plexus.sock"));
         assert_eq!(c.cni_conf_dir, PathBuf::from("/host/etc/cni/net.d"));
+        assert!(c.flows);
     }
 
     #[test]
@@ -174,8 +184,10 @@ mod tests {
             ("PLEXUS_LOG_FORMAT", "json"),
             ("PLEXUS_LOG_LEVEL", "debug"),
             ("PLEXUS_RESYNC_SECONDS", "10"),
+            ("PLEXUS_FLOWS", "false"),
         ]))
         .unwrap();
+        assert!(!c.flows);
         assert!(!c.masquerade);
         assert_eq!(c.mtu, Some(1450));
         assert_eq!(c.metrics_addr, None);
@@ -205,6 +217,7 @@ mod tests {
             ("PLEXUS_METRICS_ADDR", "9965"),
             ("PLEXUS_LOG_FORMAT", "xml"),
             ("PLEXUS_RESYNC_SECONDS", "1"),
+            ("PLEXUS_FLOWS", "maybe"),
         ] {
             let err = Config::from_lookup(lookup(&[(key, value)])).unwrap_err();
             assert!(err.to_string().contains(key), "{key}={value}: {err}");

@@ -103,6 +103,153 @@ pub struct Inventory {
     pub mtu: Option<u32>,
 }
 
+/// Which way a packet went, seen from the pod whose interface it crossed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    /// The pod sent it.
+    Egress,
+    /// The pod received it.
+    Ingress,
+}
+
+/// A flow's transport protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    /// TCP.
+    Tcp,
+    /// UDP.
+    Udp,
+    /// ICMP.
+    Icmp,
+    /// Another IP protocol, by number.
+    Other(u8),
+}
+
+impl Protocol {
+    /// The protocol for an IP protocol number.
+    #[must_use]
+    pub const fn from_number(number: u8) -> Self {
+        match number {
+            6 => Self::Tcp,
+            17 => Self::Udp,
+            1 => Self::Icmp,
+            other => Self::Other(other),
+        }
+    }
+}
+
+impl std::fmt::Display for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tcp => f.write_str("TCP"),
+            Self::Udp => f.write_str("UDP"),
+            Self::Icmp => f.write_str("ICMP"),
+            Self::Other(number) => write!(f, "IP/{number}"),
+        }
+    }
+}
+
+/// Why a flow event was reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowEvent {
+    /// The flow's first packet in this direction, or the first after 30 seconds of silence.
+    New,
+    /// A TCP SYN, FIN or RST the flow had not reported yet.
+    Flags,
+}
+
+/// What happened to the flow's packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// Passed on unchanged.
+    Forwarded,
+}
+
+/// A pod, by namespace and name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodName {
+    /// Namespace.
+    pub namespace: String,
+    /// Name.
+    pub name: String,
+}
+
+impl std::fmt::Display for PodName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.namespace, self.name)
+    }
+}
+
+/// One end of a flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Endpoint {
+    /// Its address.
+    pub ip: Ipv4Addr,
+    /// Its port, 0 for protocols without ports.
+    pub port: u16,
+    /// The pod holding the address, when plexus assigned it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod: Option<PodName>,
+}
+
+/// One flow event, as an agent observed it on a pod's interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flow {
+    /// When the agent read the event, in milliseconds since the Unix epoch.
+    pub time_ms: u64,
+    /// The node it was observed on.
+    pub node: String,
+    /// The host side of the pod's veth.
+    pub interface: String,
+    /// Which way the packet went, seen from that pod.
+    pub direction: Direction,
+    /// Why it was reported.
+    pub event: FlowEvent,
+    /// Transport protocol.
+    pub protocol: Protocol,
+    /// The sender.
+    pub source: Endpoint,
+    /// The receiver.
+    pub destination: Endpoint,
+    /// The packet's TCP flags, such as `SYN,ACK`, for TCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_flags: Option<String>,
+    /// The packet's ICMP type and code, for ICMP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icmp: Option<(u8, u8)>,
+    /// Packets of the flow in this direction so far.
+    pub packets: u64,
+    /// Bytes of the flow in this direction so far, with link-layer headers.
+    pub bytes: u64,
+    /// What happened to it.
+    pub verdict: Verdict,
+}
+
+/// One line of an agent's answer to [`Request::Observe`], as newline-delimited JSON. Empty
+/// lines are keepalives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ObserveMessage {
+    /// A flow event.
+    Flow(Box<Flow>),
+    /// The agent sends new flows from now on, as they happen.
+    Following,
+    /// This many flows were dropped because the reader fell behind.
+    Lost {
+        /// How many.
+        count: u64,
+    },
+    /// Flows are not available on this node, and why.
+    Error {
+        /// The reason.
+        message: String,
+    },
+}
+
 /// Interface names for one attachment, derived from it so DEL (and people) find what ADD
 /// created without stored state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +313,12 @@ pub enum Request {
     },
     /// Report the node's addresses, routes and settings. Changes nothing.
     Inventory,
+    /// Stream the node's flows as [`ObserveMessage`] lines: the recent ones, or with
+    /// `follow` new ones as they happen. Changes nothing.
+    Observe {
+        /// Follow new flows instead of sending the recent ones.
+        follow: bool,
+    },
 }
 
 /// The agent's answer.
@@ -350,6 +503,64 @@ mod tests {
             serde_json::to_string(&Request::Inventory).unwrap(),
             r#"{"op":"inventory"}"#
         );
+    }
+
+    #[test]
+    fn observe_messages_have_a_stable_wire_format() {
+        let flow = Flow {
+            time_ms: 1,
+            node: "n1".into(),
+            interface: "plx0".into(),
+            direction: Direction::Egress,
+            event: FlowEvent::New,
+            protocol: Protocol::Tcp,
+            source: Endpoint {
+                ip: Ipv4Addr::new(10, 244, 1, 2),
+                port: 40000,
+                pod: Some(PodName {
+                    namespace: "ns".into(),
+                    name: "a".into(),
+                }),
+            },
+            destination: Endpoint {
+                ip: Ipv4Addr::new(10, 244, 2, 2),
+                port: 8080,
+                pod: None,
+            },
+            tcp_flags: Some("SYN".into()),
+            icmp: None,
+            packets: 1,
+            bytes: 74,
+            verdict: Verdict::Forwarded,
+        };
+        let json = serde_json::to_string(&ObserveMessage::Flow(Box::new(flow.clone()))).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"flow","time_ms":1,"node":"n1","interface":"plx0","direction":"egress","event":"new","protocol":"tcp","source":{"ip":"10.244.1.2","port":40000,"pod":{"namespace":"ns","name":"a"}},"destination":{"ip":"10.244.2.2","port":8080},"tcp_flags":"SYN","packets":1,"bytes":74,"verdict":"forwarded"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ObserveMessage>(&json).unwrap(),
+            ObserveMessage::Flow(Box::new(flow))
+        );
+        for message in [
+            ObserveMessage::Following,
+            ObserveMessage::Lost { count: 3 },
+            ObserveMessage::Error {
+                message: "off".into(),
+            },
+        ] {
+            let json = serde_json::to_string(&message).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ObserveMessage>(&json).unwrap(),
+                message
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&Request::Observe { follow: true }).unwrap(),
+            r#"{"op":"observe","follow":true}"#
+        );
+        assert_eq!(Protocol::from_number(17), Protocol::Udp);
+        assert_eq!(Protocol::from_number(47).to_string(), "IP/47");
     }
 
     #[test]

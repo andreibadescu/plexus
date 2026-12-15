@@ -72,6 +72,14 @@ pub struct Metrics {
     pub route_syncs: Family<ResultLabels, Counter>,
     /// Masquerade rule syncs by result.
     pub masquerade_syncs: Family<ResultLabels, Counter>,
+    /// 1 while the flow observer runs, 0 when it is off or unavailable.
+    pub flow_observer_up: Gauge,
+    /// Pod interfaces the flow observer is attached to.
+    pub flow_interfaces: Gauge,
+    /// Flow events read from the kernel.
+    pub flow_events: Counter,
+    /// Flow events the kernel dropped because the ring buffer was full.
+    pub flow_events_lost: Counter,
 }
 
 impl Metrics {
@@ -87,6 +95,10 @@ impl Metrics {
             node_routes: Gauge::default(),
             route_syncs: Family::default(),
             masquerade_syncs: Family::default(),
+            flow_observer_up: Gauge::default(),
+            flow_interfaces: Gauge::default(),
+            flow_events: Counter::default(),
+            flow_events_lost: Counter::default(),
         };
         let build = Family::<BuildLabels, Gauge>::default();
         build
@@ -130,6 +142,26 @@ impl Metrics {
             "masquerade_syncs",
             "Masquerade rule syncs by result",
             metrics.masquerade_syncs.clone(),
+        );
+        r.register(
+            "flow_observer_up",
+            "1 while the flow observer runs",
+            metrics.flow_observer_up.clone(),
+        );
+        r.register(
+            "flow_interfaces",
+            "Pod interfaces the flow observer is attached to",
+            metrics.flow_interfaces.clone(),
+        );
+        r.register(
+            "flow_events",
+            "Flow events read from the kernel",
+            metrics.flow_events.clone(),
+        );
+        r.register(
+            "flow_events_lost",
+            "Flow events dropped because the ring buffer was full",
+            metrics.flow_events_lost.clone(),
         );
         metrics
     }
@@ -246,6 +278,16 @@ mod tests {
             text.contains("plexus_agent_request_duration_seconds_bucket"),
             "{text}"
         );
+        metrics.flow_events.inc_by(3);
+        let text = render(&registry);
+        for want in [
+            "plexus_flow_observer_up 0",
+            "plexus_flow_interfaces 0",
+            "plexus_flow_events_total 3",
+            "plexus_flow_events_lost_total 0",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
         assert!(text.ends_with("# EOF\n"));
     }
 }

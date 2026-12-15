@@ -1,4 +1,5 @@
-//! The unix socket the CNI plugin talks to.
+//! The unix socket the CNI plugin talks to. The `plexus` CLI reaches it too, through
+//! `plexus-agent inventory` and `plexus-agent observe` in the agent's container.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -6,16 +7,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use plexus_api::{
-    Attachment, ErrorKind, GATEWAY, Inventory, MAX_MESSAGE, NodeRoute, Request, Response, RouteSync,
+    Attachment, ErrorKind, GATEWAY, Inventory, MAX_MESSAGE, NodeRoute, ObserveMessage, Request,
+    Response, RouteSync,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
+use tokio::sync::broadcast::error::RecvError;
 use tracing::{info, warn};
 
+use crate::flows::FlowLog;
 use crate::ipam::Pool;
 use crate::metrics::Metrics;
+use crate::observer;
 use crate::state;
+
+/// How often a follower of flows gets an empty line when nothing happens, so idle streams stay
+/// open and an `observe` process whose reader went away notices.
+const KEEPALIVE: Duration = Duration::from_secs(15);
 
 /// State shared by all connections.
 #[derive(Debug)]
@@ -30,6 +39,27 @@ pub struct Shared {
     pub about: About,
     /// The routes as last synced, for the CLI.
     pub routes: std::sync::Mutex<RouteState>,
+    /// The node's recent flows and their followers.
+    pub flows: FlowLog,
+    /// Whether the flow observer runs.
+    pub observer: std::sync::Mutex<observer::State>,
+}
+
+impl Shared {
+    /// Records the flow observer's state.
+    pub fn set_observer(&self, state: observer::State) {
+        if let Ok(mut current) = self.observer.lock() {
+            *current = state;
+        }
+    }
+
+    /// Why flows cannot be served, or `None` while the observer runs.
+    fn flow_problem(&self) -> Option<String> {
+        self.observer.lock().map_or_else(
+            |_| Some("the flow observer's state is unreadable".into()),
+            |s| s.problem(),
+        )
+    }
 }
 
 /// Facts about the agent that don't change while it runs.
@@ -77,11 +107,54 @@ async fn connection(mut stream: UnixStream, shared: &Shared) -> std::io::Result<
     )
     .await??;
     let response = match serde_json::from_slice::<Request>(&buf) {
+        Ok(Request::Observe { follow }) => {
+            shared.metrics.request("observe", "ok", Duration::ZERO);
+            return observe(stream, shared, follow).await;
+        }
         Ok(request) => handle(shared, request).await,
         Err(e) => error(ErrorKind::Invalid, format!("cannot decode request: {e}")),
     };
     stream.write_all(&serde_json::to_vec(&response)?).await?;
     stream.shutdown().await
+}
+
+/// Answers [`Request::Observe`] with [`ObserveMessage`] lines: the recent flows, or new flows
+/// as they happen until the client goes away.
+async fn observe(mut stream: UnixStream, shared: &Shared, follow: bool) -> std::io::Result<()> {
+    if let Some(message) = shared.flow_problem() {
+        send(&mut stream, &ObserveMessage::Error { message }).await?;
+        return stream.shutdown().await;
+    }
+    if !follow {
+        for flow in shared.flows.recent() {
+            send(
+                &mut stream,
+                &ObserveMessage::Flow(Box::new((*flow).clone())),
+            )
+            .await?;
+        }
+        return stream.shutdown().await;
+    }
+    let mut live = shared.flows.follow();
+    send(&mut stream, &ObserveMessage::Following).await?;
+    let mut keepalive = tokio::time::interval(KEEPALIVE);
+    keepalive.tick().await;
+    loop {
+        tokio::select! {
+            flow = live.recv() => match flow {
+                Ok(flow) => send(&mut stream, &ObserveMessage::Flow(Box::new((*flow).clone()))).await?,
+                Err(RecvError::Lagged(count)) => send(&mut stream, &ObserveMessage::Lost { count }).await?,
+                Err(RecvError::Closed) => return stream.shutdown().await,
+            },
+            _ = keepalive.tick() => stream.write_all(b"\n").await?,
+        }
+    }
+}
+
+async fn send(stream: &mut UnixStream, message: &ObserveMessage) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(message)?;
+    line.push(b'\n');
+    stream.write_all(&line).await
 }
 
 /// Answers one request and records it in the metrics.
@@ -93,6 +166,7 @@ pub async fn handle(shared: &Shared, request: Request) -> Response {
         Request::Status => "status",
         Request::Gc { .. } => "gc",
         Request::Inventory => "inventory",
+        Request::Observe { .. } => "observe",
     };
     let started = Instant::now();
     let response = answer(shared, request).await;
@@ -148,6 +222,10 @@ async fn answer(shared: &Shared, request: Request) -> Response {
                 mtu: shared.about.mtu,
             }))
         }
+        Request::Observe { .. } => error(
+            ErrorKind::Invalid,
+            "observe answers with a stream on its own connection",
+        ),
         Request::Allocate { attachment, pod } => {
             if let Some(problem) = invalid(&attachment) {
                 return error(ErrorKind::Invalid, problem);
@@ -247,6 +325,8 @@ mod tests {
                 mtu: None,
             },
             routes: std::sync::Mutex::new(RouteState::default()),
+            flows: FlowLog::default(),
+            observer: std::sync::Mutex::new(observer::State::Off),
         }
     }
 
@@ -340,6 +420,100 @@ mod tests {
         assert_eq!(inventory.routes.len(), 1);
         assert_eq!(inventory.last_sync, Some(RouteSync { ok: true, at: 7 }));
         assert!(inventory.masquerade);
+    }
+
+    fn sample_flow(time_ms: u64) -> plexus_api::Flow {
+        let bytes = [
+            7u32.to_ne_bytes().as_slice(),
+            &[10, 244, 1, 5, 10, 244, 2, 3],
+            &40312u16.to_ne_bytes(),
+            &8080u16.to_ne_bytes(),
+            &1u64.to_ne_bytes(),
+            &74u64.to_ne_bytes(),
+            &[6, 0, 1, 0x02, 0, 0, 0, 0],
+        ]
+        .concat();
+        let event = crate::flows::decode(&bytes).unwrap();
+        crate::flows::flow(
+            &event,
+            "n1",
+            "plx0",
+            time_ms,
+            &std::collections::HashMap::new(),
+        )
+    }
+
+    /// Reads one line from the agent's stream.
+    async fn line(reader: &mut tokio::io::BufReader<UnixStream>) -> String {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        line
+    }
+
+    #[tokio::test]
+    async fn a_turned_off_observer_says_so() {
+        let s = Arc::new(shared("flows-off", "10.244.1.0/24"));
+        let (agent, client) = UnixStream::pair().unwrap();
+        let server = tokio::spawn({
+            let s = Arc::clone(&s);
+            async move { observe(agent, &s, true).await }
+        });
+        let mut reader = tokio::io::BufReader::new(client);
+        let message: ObserveMessage = serde_json::from_str(&line(&mut reader).await).unwrap();
+        let ObserveMessage::Error { message } = message else {
+            panic!("expected an error, got {message:?}")
+        };
+        assert!(message.contains("the flow observer is off"), "{message}");
+        server.await.unwrap().unwrap();
+        assert_eq!(line(&mut reader).await, "", "the stream ends");
+    }
+
+    #[tokio::test]
+    async fn recent_flows_and_new_flows_are_streamed() {
+        let s = Arc::new(shared("flows", "10.244.1.0/24"));
+        s.set_observer(observer::State::Running);
+        s.flows.push(sample_flow(1));
+        s.flows.push(sample_flow(2));
+        let (agent, client) = UnixStream::pair().unwrap();
+        observe(agent, &s, false).await.unwrap();
+        let mut reader = tokio::io::BufReader::new(client);
+        for want in [1, 2] {
+            let message: ObserveMessage = serde_json::from_str(&line(&mut reader).await).unwrap();
+            assert!(
+                matches!(message, ObserveMessage::Flow(ref f) if f.time_ms == want),
+                "{message:?}"
+            );
+        }
+        assert_eq!(line(&mut reader).await, "");
+
+        let (agent, client) = UnixStream::pair().unwrap();
+        let follower = tokio::spawn({
+            let s = Arc::clone(&s);
+            async move { observe(agent, &s, true).await }
+        });
+        let mut reader = tokio::io::BufReader::new(client);
+        let message: ObserveMessage = serde_json::from_str(&line(&mut reader).await).unwrap();
+        assert_eq!(message, ObserveMessage::Following);
+        s.flows.push(sample_flow(3));
+        let message: ObserveMessage = serde_json::from_str(&line(&mut reader).await).unwrap();
+        assert!(
+            matches!(message, ObserveMessage::Flow(ref f) if f.time_ms == 3),
+            "{message:?}"
+        );
+        drop(reader);
+        s.flows.push(sample_flow(4));
+        // Writing to a closed stream ends the follower.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), follower)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[tokio::test]
