@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 plexus-api.workspace = true
 anyhow.workspace = true
+aya.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -19,6 +20,7 @@ prometheus-client.workspace = true
 futures.workspace = true
 ipnet.workspace = true
 k8s-openapi.workspace = true
+nix = { workspace = true, features = ["poll"] }
 kube.workspace = true
 rtnetlink.workspace = true
 serde.workspace = true

@@ -26,9 +26,10 @@ COPY fetch.sh /usr/local/sbin/fetch.sh
 RUN sh /usr/local/sbin/fetch.sh
 
 FROM base
+# clang and libbpf's headers compile the agent's eBPF programs (crates/plexus-agent/bpf).
 # hadolint ignore=DL3008
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl git jq musl-tools shellcheck \
+    && apt-get install -y --no-install-recommends clang curl git jq libbpf-dev musl-tools shellcheck \
     && rm -rf /var/lib/apt/lists/*
 RUN rustup component add rustfmt clippy \
     && rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
