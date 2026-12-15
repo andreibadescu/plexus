@@ -37,7 +37,7 @@ pods directly, the pods see their real addresses, and masquerade can be turned o
   interception, not only denial of service. The notes list ways to narrow this later. The
   agent now restricts an existing WireGuard key file with a wider mode to 0600 when it loads
   it, with a warning, and removes a leftover temporary file before it writes a new key.
-- **E2E**: an FRR router on the nodes' network accepts the nodes as dynamic neighbours.
+- **E2E**: an FRR router on the nodes' network accepts the nodes as passive neighbours.
   Without BGP the router cannot reach pods. With BGP it learns the three pod CIDRs with the
   nodes as next hops and reaches pods by their addresses, and the pods see the router's
   address. It keeps reaching a node's pods while that node's agent restarts. A session refused

@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 #[command(
     name = "plexus",
     version,
-    about = "Status, endpoints, routes and flows of the plexus CNI"
+    about = "Status, endpoints, routes, BGP sessions and flows of the plexus CNI"
 )]
 struct Cli {
     /// The kubeconfig context to use (default: the current one).
@@ -62,6 +62,9 @@ enum Command {
     },
     /// The routes each node keeps to the other nodes' pod CIDRs.
     Routes,
+    /// Each node's BGP sessions: peer, AS, state, prefixes announced, last error. Exits 1
+    /// unless every session is established.
+    Bgp,
     /// Recent flows on every node's pod interfaces, newest last, or new ones with --follow.
     /// Exits 1 if a node's flows could not be read.
     Observe {
@@ -159,6 +162,15 @@ async fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Routes => {
             let rows = view::routes(&nodes);
             emit(cli.output, &rows, view::routes_table(&rows))
+        }
+        Command::Bgp => {
+            let rows = view::bgp(&nodes, now);
+            let code = emit(cli.output, &rows, view::bgp_table(&rows));
+            if rows.iter().all(view::BgpRow::established) {
+                code
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Command::Observe {
             selector,

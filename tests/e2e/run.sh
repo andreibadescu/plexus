@@ -31,6 +31,8 @@ geneve_on=false
 wireguard_on=false
 mtu_changed=false
 paused_w2=
+router_on=false
+bgp_on=false
 
 k() { kubectl --context kind-plexus "$@"; }
 pass() { passed=$((passed + 1)); echo "PASS | $1 | $2"; }
@@ -38,6 +40,10 @@ fail() { echo "FAIL | $1 | $2" >&2; exit 1; }
 
 cleanup() {
     docker rm -f plexus-e2e-echo >/dev/null 2>&1 || true
+    [ "$router_on" = false ] || docker rm -f plexus-e2e-router >/dev/null 2>&1 || true
+    if [ "$bgp_on" = true ]; then
+        k -n kube-system set env ds/plexus-agent -c agent PLEXUS_BGP_ASN- PLEXUS_BGP_PEERS- >/dev/null 2>&1 || true
+    fi
     docker exec "$w1" ip netns del plexus-e2e-ghost >/dev/null 2>&1 || true
     docker exec "$w1" ip netns del plexus-e2e-unnamed >/dev/null 2>&1 || true
     if [ "$policy_off" = true ]; then
@@ -1262,6 +1268,157 @@ retry 30 over || fail "Switching back to native routing removes WireGuard" "clie
 k get clusterrole plexus -o yaml | grep -q 'nodes/status' && fail "Switching back to native routing removes WireGuard" "the ClusterRole still allows nodes/status"
 wireguard_on=false
 pass "Switching back to native routing removes WireGuard" "bridge filter removed, the native manifest applied: plexus-wg gone from $w1, $w2_cidr via $w2_ip again, client-a -> server-b answered, the ClusterRole no longer has nodes/status"
+
+echo "== BGP"
+# An FRR router on the nodes' network accepts every node as a passive eBGP neighbour (the
+# nodes in AS 64513, the router in AS 64512) and installs the routes it learns.
+frr=quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
+router=plexus-e2e-router
+mkdir -p "$dir/frr"
+cat > "$dir/frr/frr.conf" <<FRR
+frr defaults datacenter
+hostname $router
+log stdout
+!
+router bgp 64512
+ no bgp ebgp-requires-policy
+ bgp graceful-restart
+ neighbor nodes peer-group
+ neighbor nodes remote-as 64513
+ neighbor nodes passive
+ neighbor $(node_ip "$cp") peer-group nodes
+ neighbor $(node_ip "$w1") peer-group nodes
+ neighbor $(node_ip "$w2") peer-group nodes
+!
+FRR
+docker rm -f "$router" >/dev/null 2>&1 || true
+router_on=true
+docker pull -q "$frr" >/dev/null
+# FRR's daemons refuse to start without these capabilities.
+docker create --name "$router" --network kind --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN "$frr" >/dev/null
+docker cp "$router:/etc/frr/daemons" "$dir/frr/daemons"
+sed -i 's/^bgpd=no/bgpd=yes/' "$dir/frr/daemons"
+docker cp "$dir/frr/daemons" "$router:/etc/frr/daemons"
+docker cp "$dir/frr/frr.conf" "$router:/etc/frr/frr.conf"
+: > "$dir/frr/vtysh.conf"
+docker cp "$dir/frr/vtysh.conf" "$router:/etc/frr/vtysh.conf"
+docker start "$router" >/dev/null
+router_ip=$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' "$router")
+vtysh() { docker exec "$router" vtysh -c "$1"; }
+from_router() { docker exec "$router" wget -qO- -T "${2:-5}" "$1" 2>/dev/null || echo "(no answer)"; }
+# established: how many of the router's sessions are established.
+established() {
+    vtysh 'show bgp ipv4 unicast summary json' 2>/dev/null |
+        python3 -c 'import json, sys; print(sum(p.get("state") == "Established" for p in json.load(sys.stdin).get("peers", {}).values()))' 2>/dev/null || echo 0
+}
+# bgp_route CIDR: the router's kernel route to CIDR.
+bgp_route() { docker exec "$router" ip -4 route show "$1" proto bgp; }
+before=$(from_router "http://$sb_ip:8080/clientip" 3)
+[ "$before" = "(no answer)" ] || fail "Machines outside the cluster reach pods by their addresses" "the router reached server-b before BGP: $before"
+
+bgp_on=true
+k -n kube-system set env ds/plexus-agent -c agent PLEXUS_BGP_ASN=64513 "PLEXUS_BGP_PEERS=64512@$router_ip" >/dev/null
+k -n kube-system rollout status ds/plexus-agent --timeout=240s >/dev/null
+k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
+all_routes() {
+    [ "$(established)" = 3 ] || return 1
+    for n in "$cp" "$w1" "$w2"; do
+        bgp_route "$(node_cidr "$n")" | grep -q " via $(node_ip "$n") " || return 1
+    done
+}
+retry 90 all_routes || fail "Routers learn every node's pod CIDR" "router: $(established) sessions established; routes: $(docker exec "$router" ip -4 route show proto bgp | tr '\n' ';')"
+learned=$(docker exec "$router" ip -4 route show proto bgp | sed -E 's/^([^ ]+) .* via ([^ ]+) .*/\1 via \2/' | sort | paste -sd';' - | sed 's/;/; /g')
+pass "Routers learn every node's pod CIDR" "the agents speak BGP as AS 64513 to the FRR router $router_ip (AS 64512, the nodes as passive neighbours): 3 sessions established; its kernel routes: $learned"
+
+got=$(from_router "http://$sb_ip:8080/clientip")
+[ "${got%:*}" = "$router_ip" ] || fail "Machines outside the cluster reach pods by their addresses" "the router -> server-b ($sb_ip): $got"
+pass "Machines outside the cluster reach pods by their addresses" "before BGP the router got no answer from server-b ($sb_ip); with BGP server-b answered and saw ${got%:*}, the router's own address"
+
+sessions=$("$cli" bgp -o json)
+cli_rows=$(echo "$sessions" | python3 -c '
+import json, sys
+rows = json.load(sys.stdin)
+print(len(rows), sum(r["state"] == "established" for r in rows), ",".join(sorted({r["peer"] for r in rows})), ",".join(sorted(a for r in rows for a in r["announced"])))')
+"$cli" bgp >/dev/null || fail "The CLI lists BGP sessions" "plexus bgp exited $? with every session established: $sessions"
+read -r rows up peers announced <<ROWS
+$cli_rows
+ROWS
+expected_cidrs=$(for n in "$cp" "$w1" "$w2"; do node_cidr "$n"; echo; done | sort | paste -sd, -)
+if [ "$rows" != 3 ] || [ "$up" != 3 ] || [ "$peers" != "$router_ip:179" ] || [ "$announced" != "$expected_cidrs" ]; then
+    fail "The CLI lists BGP sessions" "plexus bgp: $cli_rows; expected 3 established sessions with $router_ip:179 announcing $expected_cidrs"
+fi
+session_up="plexus_bgp_session_up{peer=\"$router_ip:179\"}"
+up_before=$(metric "$w1" "$session_up")
+
+# Graceful restart: the router keeps w1's route while w1's agent restarts.
+w1_agent=$(agent_pod "$w1")
+docker exec "$router" sh -c "ok=0; failed=0; end=\$((\$(date +%s) + 40)); while [ \$(date +%s) -lt \$end ]; do if wget -qO- -T 2 http://$web1:8080/hostname >/dev/null 2>&1; then ok=\$((ok + 1)); else failed=\$((failed + 1)); fi; sleep 0.5; done; echo \$ok \$failed" > "$dir/probe.txt" &
+probing=$!
+sleep 3
+k -n kube-system delete pod "$w1_agent" --wait=false >/dev/null
+went_down=false
+saw_stale=false
+replaced() { [ "$(agent_pod "$w1")" != "$w1_agent" ] && k -n kube-system wait --for=condition=Ready "pod/$(agent_pod "$w1")" --timeout=5s >/dev/null 2>&1; }
+# peer_up NODE_IP: seconds the router's session with that node has been up.
+peer_up() {
+    vtysh 'show bgp ipv4 unicast summary json' 2>/dev/null |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["peers"][sys.argv[1]].get("peerUptimeMsec", 0) // 1000)' "$1" 2>/dev/null || echo -1
+}
+deleted_at=$(date +%s)
+watch_restart() {
+    [ "$(established)" = 3 ] || went_down=true
+    vtysh "show bgp ipv4 unicast $(node_cidr "$w1") json" 2>/dev/null | grep -q '"stale":true' && saw_stale=true
+    up_for=$(peer_up "$w1_ip")
+    replaced && [ "$(established)" = 3 ] && [ "$up_for" -ge 0 ] && [ "$up_for" -le $(($(date +%s) - deleted_at)) ]
+}
+retry 60 watch_restart || fail "Routes stay while the agent restarts" "w1's agent replaced: $(replaced && echo yes || echo no); established: $(established); the session with $w1 up for $(peer_up "$w1_ip") s, the agent deleted $(($(date +%s) - deleted_at)) s ago"
+wait "$probing"
+read -r probes_ok probes_failed < "$dir/probe.txt"
+not_stale() { ! vtysh "show bgp ipv4 unicast $(node_cidr "$w1") json" | grep -q '"stale":true'; }
+retry 30 not_stale || fail "Routes stay while the agent restarts" "$w1's route is still stale at the router"
+if [ "$probes_failed" != 0 ] || [ "$probes_ok" -lt 40 ]; then
+    fail "Routes stay while the agent restarts" "the router's requests to web-1 ($w1) during the restart: $probes_ok answered, $probes_failed not"
+fi
+pass "Routes stay while the agent restarts" "$w1's agent pod deleted while the router requested web-1 ($web1) every 0.5 s for 40 s: $probes_ok answered, $probes_failed not; the router's session with $w1 came back (up for $up_for s; seen down: $went_down, stale route seen: $saw_stale), and the route is no longer stale"
+
+# A session the router refuses: the agents speak as an AS it does not expect.
+k -n kube-system set env ds/plexus-agent -c agent PLEXUS_BGP_ASN=64999 >/dev/null
+k -n kube-system rollout status ds/plexus-agent --timeout=240s >/dev/null
+refused_all() {
+    "$cli" bgp -o json 2>/dev/null | python3 -c '
+import json, sys
+rows = json.load(sys.stdin)
+sys.exit(not (len(rows) == 3 and all(r["state"] != "established" and "bad peer AS" in (r["last_error"] or "") for r in rows)))'
+}
+retry 90 refused_all || fail "A refused session is reported and the node stays Ready" "plexus bgp: $("$cli" bgp 2>&1)"
+refused_text=$("$cli" bgp 2>&1) && fail "A refused session is reported and the node stays Ready" "plexus bgp exited 0 with refused sessions: $refused_text"
+refused_error=$("$cli" bgp -o json | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["last_error"])')
+up_refused=$(metric "$w1" "$session_up")
+# The rollout restarted every agent; once the nodes are Ready again, they stay Ready while
+# their sessions keep being refused and retried.
+k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
+ready_count() { k get nodes --no-headers | awk '$2 == "Ready"' | wc -l | tr -d ' '; }
+samples=0
+while [ "$samples" -lt 10 ]; do
+    ready=$(ready_count)
+    [ "$ready" = 3 ] || fail "A refused session is reported and the node stays Ready" "$ready of 3 nodes Ready $((samples * 3)) s after they were all Ready, with the sessions refused"
+    samples=$((samples + 1))
+    sleep 3
+done
+[ "$up_refused" = 0 ] || fail "BGP metrics are exposed" "$w1: $session_up $up_refused with the session refused"
+pass "A refused session is reported and the node stays Ready" "PLEXUS_BGP_ASN=64999, which the router does not expect: plexus bgp shows 3 sessions not established with last error '$refused_error' and exits 1; $session_up on $w1 is 0; all 3 nodes Ready at 10 samples over 30 s while the sessions kept being refused"
+[ "$up_before" = 1 ] || fail "BGP metrics are exposed" "$w1: $session_up $up_before with the session established"
+pass "BGP metrics are exposed" "$w1 /metrics: $session_up $up_before while established, $up_refused while the router refuses the session"
+
+k -n kube-system set env ds/plexus-agent -c agent PLEXUS_BGP_ASN- PLEXUS_BGP_PEERS- >/dev/null
+k -n kube-system rollout status ds/plexus-agent --timeout=240s >/dev/null
+k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
+bgp_on=false
+no_bgp=$("$cli" bgp) || fail "The CLI lists BGP sessions" "plexus bgp exited 1 without BGP: $no_bgp"
+[ "$no_bgp" = "No agent speaks BGP." ] || fail "The CLI lists BGP sessions" "plexus bgp without BGP: $no_bgp"
+pass "The CLI lists BGP sessions" "plexus bgp: 3 rows with $router_ip:179, AS 64512, established, announcing $announced, exit 0; with the sessions refused it showed their state and last error and exited 1; without BGP: '$no_bgp', exit 0"
+docker rm -f "$router" >/dev/null
+router_on=false
 
 k delete namespace "$ns" "$other" --wait=false >/dev/null
 echo "All $passed checks passed."

@@ -1,7 +1,7 @@
 # The plexus CLI
 
 `plexus` shows what every node's agent knows: readiness, version, pod CIDR, address pool usage,
-the pods' addresses, the routes between nodes and the flows the pods make.
+the pods' addresses, the routes between nodes, BGP sessions and the flows the pods make.
 
 ## Install
 
@@ -38,13 +38,19 @@ kube-system  coredns-559f6c778d-6k8g6  10.244.0.2  plexus-control-plane  plxc1b2
 $ plexus routes
 NODE                  DESTINATION    VIA         ROUTING
 plexus-control-plane  10.244.1.0/24  172.18.0.4  native
+
+$ plexus bgp
+NODE                  PEER            ASN    STATE        FOR  ANNOUNCED      LAST ERROR
+plexus-control-plane  172.18.0.9:179  64512  established  4m   10.244.0.0/24  -
+plexus-worker         172.18.0.9:179  64512  established  2m   10.244.1.0/24  the peer closed the connection
 ```
 
 | Command | Shows |
 | --- | --- |
 | `plexus status` | Every node's agent. Exits 1 if any node has no ready agent or its routes haven't synced successfully, so scripts and CI can use it. |
 | `plexus endpoints [NAMESPACE]` | Pods with their address, node and the host side of their veth (`ip link show <interface>` on the node). |
-| `plexus routes` | The routes each node keeps to the other nodes' pod CIDRs, and how they get there: `native` via the other node's address, or `geneve` through the overlay with that address as tunnel destination. |
+| `plexus routes` | The routes each node keeps to the other nodes' pod CIDRs, and how they get there: `native` via the other node's address, `geneve` through the overlay with that address as tunnel destination, or `wireguard` encrypted to it. |
+| `plexus bgp` | Each node's BGP sessions: the peer, its AS, the state and for how long, the prefixes announced and the last error. Exits 1 unless every session is established; says so when no agent speaks BGP. |
 | `plexus observe [NAMESPACE[/POD]]` | Recent flows on every node, newest last, or new ones with `--follow`. See [Flows](#flows). |
 | `plexus version` | The CLI's version and every agent's (`--client` for the CLI's only). |
 

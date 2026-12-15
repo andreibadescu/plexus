@@ -11,7 +11,7 @@ node's agent restarts.
 
 #### Scenario: Routers learn every node's pod CIDR
 
-- **WHEN** the agents speak BGP to a router that accepts the nodes as dynamic neighbours
+- **WHEN** the agents speak BGP to a router that accepts the nodes as passive neighbours
 - **THEN** the router has three established sessions and a route for each node's pod CIDR via
   that node's `InternalIP`
 

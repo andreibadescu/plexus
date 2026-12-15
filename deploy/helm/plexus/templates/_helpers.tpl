@@ -17,3 +17,10 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
 {{- end -}}
 {{- end }}
+
+{{/* BGP peers as the agent reads them: ASN@ADDRESS[:PORT], comma-separated. */}}
+{{- define "plexus.bgpPeers" -}}
+{{- range $i, $p := .Values.bgp.peers -}}
+{{- if $i }},{{ end }}{{ int64 $p.asn }}@{{ $p.address }}{{ with $p.port }}:{{ int . }}{{ end }}
+{{- end -}}
+{{- end -}}

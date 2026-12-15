@@ -106,6 +106,30 @@ nft list table ip plexus  # the masquerade rule for traffic leaving the cluster 
 The rule's CIDR must contain every pod address. If `clusterCIDR` is wrong, pod traffic to
 other nodes gets masqueraded, or traffic to the outside doesn't.
 
+## A BGP session is not established
+
+```sh
+plexus bgp                                    # every session: state, how long, last error
+kubectl -n kube-system logs <agent> | grep BGP
+```
+
+- **`connecting: Connection refused`** or **`connecting: timed out`**: the router does not
+  listen on that address and port, or a firewall drops TCP 179 from the node. The agent
+  connects from the node's own address, normally its `InternalIP`.
+- **`the peer closed the connection`** right after connecting: the router does not accept
+  the node as a neighbour (no passive neighbour or dynamic range covering its address).
+- **`received NOTIFICATION 2/2 OPEN message error: bad peer AS`**: the router expects
+  another AS from the node than `bgp.asn`. **`sent NOTIFICATION 2/2 …`**: the router speaks
+  as another AS than its `asn` in `bgp.peers`.
+- **`sent NOTIFICATION 4/0 hold timer expired`**: the router stopped sending keepalives.
+- Established, but machines behind the router still cannot reach pods: check that the
+  router installed the route (`show ip bgp`, then its routing table; an eBGP router may need
+  `no bgp ebgp-requires-policy` or a policy that accepts the prefix), that the clients route
+  through it, and that NetworkPolicy allows them.
+
+The agent retries every failed session after a delay that grows to 30 s; a session that is
+down never makes the node `NotReady`.
+
 ## `plexus observe` shows no flows for a node
 
 `plexus observe` names each node it could not read. "The flow observer is unavailable" carries

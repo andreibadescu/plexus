@@ -6,9 +6,10 @@ plexus has three parts:
   DEL, CHECK, STATUS, GC) with the pod's network namespace. It wires interfaces and holds
   no state.
 - **`plexus-agent`**, a DaemonSet with one agent per node. It owns the node's pod addresses,
-  answers the plugin over a unix socket, routes to the other nodes, masquerades traffic
-  leaving the cluster, installs the plugin and its CNI configuration on the node, and
-  enforces network policies, observes the pods' flows and balances Services with eBPF.
+  answers the plugin over a unix socket, routes to the other nodes, can announce its pod
+  CIDR to routers over BGP, masquerades traffic leaving the cluster, installs the plugin and
+  its CNI configuration on the node, and enforces network policies, observes the pods' flows
+  and balances Services with eBPF.
 - **`plexus-api`**, the JSON protocol between the two: one request and one answer per
   connection on `/var/run/plexus/plexus.sock`.
 
@@ -148,6 +149,53 @@ holding it. The agent compares the `InternalIP` at every node sync and the MTU a
 resync; when either changes it exits, naming the old and new value, and the restarted agent
 sets the overlay up from the new ones. Traffic keeps flowing on the kernel's state
 meanwhile; pods keep their MTU until they are recreated.
+
+## BGP
+
+With `bgp.enabled`, each agent announces its node's pod CIDR to the routers in `bgp.peers`,
+so the network routes pod addresses to the node that holds them:
+
+```text
+ node 172.18.0.3 (AS 64513)                 router 172.18.0.9 (AS 64512)
+ agent ──TCP 172.18.0.3:4xxxx → :179──►     10.244.1.0/24 via 172.18.0.3   (learned)
+   OPEN, KEEPALIVE, UPDATE 10.244.1.0/24    10.244.2.0/24 via 172.18.0.4   (from the next node)
+   next hop 172.18.0.3, End-of-RIB          client → 10.244.1.5: routed to 172.18.0.3
+```
+
+- **Announce only.** The agent connects to every peer from the node and listens on no port,
+  so no node opens a port and the agent needs no privilege to bind 179. Routers must accept
+  the session: a passive neighbour, or a dynamic-neighbour range covering the nodes (FRR's
+  `bgp listen range`). The agent installs nothing its peers send, so a peer cannot change
+  how the node routes, and routes between nodes stay as `routing.mode` sets them. Machines
+  outside the cluster that route through the peers reach pods by their addresses, and pods
+  see the clients' real addresses. With masquerade off, pods' own connections leave with
+  their addresses too.
+- **One prefix per node.** Each agent announces its node's pod CIDR, with the local address
+  of the connection (normally the `InternalIP`) as next hop, and the `InternalIP` as router
+  ID. For eBGP the AS path holds the node's AS; for iBGP it is empty, with local preference
+  100. 4-octet AS numbers work, and a peer without them gets `AS_TRANS` and an `AS4_PATH`.
+- **A speaker of its own** in `crates/plexus-agent/src/bgp.rs`: OPEN with capabilities for
+  IPv4 unicast, 4-octet AS numbers and graceful restart; UPDATE and End-of-RIB; KEEPALIVE
+  every third of the negotiated hold time (90 s offered); NOTIFICATION for every error it
+  detects (bad marker, length or type, another AS, an unacceptable hold time, a bad router
+  ID, an unexpected message, an expired hold timer). A failed session is retried after 1 s,
+  doubling up to 30 s.
+- **Kept while the agent restarts.** The OPEN offers graceful restart with a restart time of
+  120 s and the forwarding state kept. A peer that supports it keeps the node's route while
+  the connection is down, as the kernel keeps forwarding, and drops what the new agent does
+  not announce again by its End-of-RIB. The agent stops by closing its connections without a
+  NOTIFICATION, which would make the peer drop the route at once. The cost: a node removed
+  for good, or BGP turned off, keeps its route at the routers for up to 120 s. FRR keeps a
+  dynamic neighbour that dropped for the whole restart time and refuses its new session
+  meanwhile, so list the nodes as neighbours there
+  ([installation](installation.md#routing-pod-addresses-with-bgp)).
+- **Never in the way.** The node's readiness does not depend on BGP. Each session's state,
+  the prefixes it announced and its last error are logged, shown by `plexus bgp` and counted
+  in `plexus_bgp_session_up`.
+
+Limits: every node peers with every listed peer (no per-node peers yet); no TCP MD5 or
+TCP-AO; IPv4 only; routes from peers are not learned, so nodes on different networks still
+need Geneve or WireGuard between them; Service addresses are not announced.
 
 ## Addresses
 
@@ -333,12 +381,20 @@ outside (see above).
   them), has a read-only root filesystem, no privilege escalation and the default seccomp
   profile. From the API it reads Nodes, with policy on pods, namespaces and network
   policies, and with policy or Services on Services and endpoint slices. It writes nothing,
-  except with WireGuard its node's public key annotation, through `nodes/status`: that
-  subresource takes metadata but not the node's spec, so the agent cannot change taints or
-  pod CIDRs, but a compromised agent could annotate other nodes, and so point peers at a key
-  it holds; the agent is privileged on its node anyway.
-  With Services on it also mounts the node's cgroup hierarchy read-only, to attach the socket
-  programs to its root.
+  except with WireGuard its node's public key annotation, through `nodes/status`. That
+  subresource takes metadata and status but not the node's spec, so the agent cannot change
+  taints or pod CIDRs. With Services on it also mounts the node's cgroup hierarchy
+  read-only, to attach the socket programs to its root.
+- **`patch` on `nodes/status` is cluster-wide.** RBAC cannot limit it to the agent's own
+  node. A compromised agent can rewrite any node's key annotation and its `InternalIP` in
+  `status.addresses`, so the other nodes would encrypt that node's pod traffic to a key and
+  an address the attacker controls: redirection and interception, not only denial of
+  service. Protecting against a compromised node is out of scope (it holds its own key and
+  sees its own pods' traffic anyway). Ways to narrow it later: a ValidatingAdmissionPolicy
+  that lets the agent's service account change only the key annotation of the node its
+  token is bound to (`authentication.kubernetes.io/node-name` in the request's user info); a
+  separate key publisher with credentials scoped to one node; or peer endpoints taken from a
+  field the agent cannot write.
 - The programs read packet headers up to the ports and TCP flags, and the headers of the
   packet an ICMP error reports, only within the IPv4 packet, never payloads. The pinned
   policy maps and links are in a root-only directory of the BPF file system; the flow maps
@@ -350,8 +406,13 @@ outside (see above).
 - The Geneve overlay is not encrypted. Each node accepts Geneve only from the other nodes'
   `InternalIP`s; a machine that can forge one of those addresses on the network between the
   nodes can still inject packets, as with any unauthenticated overlay. With WireGuard, pod
-  traffic between nodes is encrypted and authenticated; each node's private key stays in
-  `/var/lib/plexus` on that node, readable only by root.
+  traffic between nodes is encrypted and authenticated. Each node's private key stays in
+  `/var/lib/plexus/wireguard.key` on that node, mode 0600; an agent that finds the file with a
+  wider mode restricts it and warns that the key may have been read.
+- BGP sessions are plain TCP, without TCP MD5 or TCP-AO. Routers should accept sessions only
+  from the node addresses, and from each node only one prefix inside the cluster CIDR of the
+  node's pod CIDR size. The agent installs nothing it learns, so a peer, or someone posing
+  as one, cannot change how a node routes.
 - The socket is mode 0600 in a 0700 directory. The plugin, run by the container runtime as
   root, is the only client.
 - Images are built from static musl binaries on Alpine, scanned with Trivy, signed with
@@ -364,6 +425,7 @@ outside (see above).
 | Pod wiring | routed veth, static gateway neighbour | routed veth, eBPF |
 | Between nodes | native routing or Geneve (kernel tunnel routes) | native routing or VXLAN/Geneve (eBPF) |
 | Encryption | WireGuard between nodes, keys in node annotations | WireGuard or IPsec, keys in its own node objects |
+| BGP | announces each node's pod CIDR to its peers, learns nothing | BGP control plane: pod CIDRs and Service addresses, peers selected per node |
 | Services | eBPF at the socket for cluster IPs, on node interfaces for NodePorts; or kube-proxy | eBPF kube-proxy replacement, socket or per-packet, with session affinity, Maglev and DSR |
 | NetworkPolicy | eBPF, node-local label identities, Service backends resolved before NAT | eBPF, cluster-wide identities, its own Service load balancing |
 | Visibility | Prometheus metrics, eBPF flow events with verdicts (`plexus observe`) | Hubble flows and metrics |

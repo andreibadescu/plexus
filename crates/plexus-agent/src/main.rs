@@ -17,16 +17,16 @@ use kube::runtime::{WatchStreamExt, reflector, watcher};
 use kube::{Api, Client};
 use plexus_agent::balancer::{self, Balancer};
 use plexus_agent::cluster::Caches;
-use plexus_agent::config::{Config, LogFormat, Routing};
+use plexus_agent::config::{Bgp, Config, LogFormat, Routing};
 use plexus_agent::datapath::{self, Datapath, Options};
 use plexus_agent::flows::FlowLog;
 use plexus_agent::masq::Rules;
-use plexus_agent::metrics::{self, Metrics};
+use plexus_agent::metrics::{self, Metrics, PeerLabels};
 use plexus_agent::overlay::{self, Tunnel};
 use plexus_agent::routes::Path as RoutePath;
 use plexus_agent::server::{self, About, RouteState, Shared};
 use plexus_agent::wireguard::{self, KeySource, PrivateKey, WireGuard};
-use plexus_agent::{controller, install, masq, observer, routes, state};
+use plexus_agent::{bgp, controller, install, masq, observer, routes, state};
 use prometheus_client::registry::Registry;
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -160,6 +160,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         flows = config.flows,
         policy = config.policy,
         services = config.services(),
+        bgp = config.bgp.is_some(),
         "starting"
     );
     let metrics = serve_metrics(&config);
@@ -169,7 +170,8 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .context("connecting to the Kubernetes API")?;
     let nodes: Api<Node> = Api::all(client.clone());
     let overlaid = !matches!(config.routing, Routing::Native);
-    let (pod_cidr, internal_ip) = wait_for_node(&nodes, &config.node_name, overlaid).await;
+    let (pod_cidr, internal_ip) =
+        wait_for_node(&nodes, &config.node_name, overlaid || config.bgp.is_some()).await;
     info!(%pod_cidr, "node pod CIDR");
     check_forwarding();
     let (connection, handle, _) = rtnetlink::new_connection().context("opening netlink")?;
@@ -181,7 +183,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .map_or(config.mtu, |o| Some(config.mtu.unwrap_or(o.mtu)));
 
     let (attach, attach_requests) = mpsc::channel(64);
-    let shared = new_shared(&config, &metrics, pod_cidr, pod_mtu, attach)?;
+    let shared = new_shared(&config, &metrics, pod_cidr, pod_mtu, attach, internal_ip)?;
     server::observe_pool(&shared, &*shared.pool.lock().await);
     let loaded = load_datapath(&config, &shared)?;
     let balancer = load_balancer(&config)?;
@@ -255,13 +257,40 @@ async fn run(config: Config) -> anyhow::Result<()> {
     stopped
 }
 
-/// Loads the saved addresses and builds the state the tasks share.
+/// Starts a BGP session with every peer, announcing the node's pod CIDR with its
+/// `InternalIP` as router ID. Sessions run on their own; the node's readiness never waits for
+/// them.
+fn start_bgp(
+    bgp: &Bgp,
+    router_id: Ipv4Addr,
+    pod_cidr: Ipv4Net,
+    metrics: &Metrics,
+) -> server::Speaking {
+    let speaker = bgp::Speaker::new(bgp.asn, router_id, vec![pod_cidr]);
+    let sessions = bgp::start(&speaker, &bgp.peers, |peer| {
+        metrics
+            .bgp_session_up
+            .get_or_create(&PeerLabels {
+                peer: peer.addr.to_string(),
+            })
+            .clone()
+    });
+    info!(asn = bgp.asn, %router_id, peers = bgp.peers.len(), %pod_cidr, "BGP speaker started");
+    server::Speaking {
+        asn: bgp.asn,
+        router_id,
+        sessions,
+    }
+}
+
+/// Loads the saved addresses, starts BGP if it is on, and builds the state the tasks share.
 fn new_shared(
     config: &Config,
     metrics: &Arc<Metrics>,
     pod_cidr: Ipv4Net,
     pod_mtu: Option<u32>,
     attach: mpsc::Sender<controller::AttachRequest>,
+    internal_ip: Option<Ipv4Addr>,
 ) -> anyhow::Result<Arc<Shared>> {
     DirBuilder::new()
         .recursive(true)
@@ -274,6 +303,9 @@ fn new_shared(
         warn!(ip = %lease.ip, container = %lease.attachment.container_id, "dropped an invalid saved lease");
     }
     info!(leases = pool.leases().len(), "IPAM state loaded");
+    // BGP needs the InternalIP as router ID, which the agent waited for.
+    let bgp = (config.bgp.as_ref().zip(internal_ip))
+        .map(|(bgp, router_id)| start_bgp(bgp, router_id, pod_cidr, metrics));
     Ok(Arc::new(Shared {
         pool: Mutex::new(pool),
         state_file,
@@ -287,6 +319,7 @@ fn new_shared(
                 Routing::Geneve { .. } => plexus_api::Routing::Geneve,
                 Routing::WireGuard { .. } => plexus_api::Routing::WireGuard,
             },
+            bgp,
         },
         routes: std::sync::Mutex::new(RouteState::default()),
         flows: FlowLog::default(),
@@ -567,6 +600,10 @@ fn private_key(config: &Config) -> anyhow::Result<PrivateKey> {
     let (key, source) = wireguard::load_key(&path)?;
     match source {
         KeySource::Kept => {}
+        KeySource::Restricted => warn!(
+            file = %path.display(),
+            "the WireGuard key file was readable or writable by others; restricted it to mode 0600. The key may have been read: to rotate it, delete the file and plexus-wg and restart the agent"
+        ),
         KeySource::Created => info!(file = %path.display(), "created the WireGuard key"),
         KeySource::Replaced => warn!(
             file = %path.display(),
@@ -886,7 +923,9 @@ async fn wait_for_node(
             Ok(node) => match (routes::pod_cidr(&node), routes::internal_ip(&node)) {
                 (Some(cidr), ip) if ip.is_some() || !need_ip => return (cidr, ip),
                 (None, _) => info!("waiting for the node's pod CIDR"),
-                (Some(_), _) => info!("waiting for the node's InternalIP, the overlay's address"),
+                (Some(_), _) => info!(
+                    "waiting for the node's InternalIP, the overlay's address and BGP router ID"
+                ),
             },
             Err(e) => warn!(error = %e, "reading the node failed"),
         }

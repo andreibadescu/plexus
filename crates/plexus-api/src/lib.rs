@@ -5,7 +5,7 @@
 //! interfaces.
 
 use std::io::{Read, Write};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -104,6 +104,66 @@ pub struct Inventory {
     /// How the routes reach other nodes; older agents, which leave it out, route natively.
     #[serde(default)]
     pub routing: Routing,
+    /// The node's BGP speaker, when BGP is on; older agents leave it out.
+    #[serde(default)]
+    pub bgp: Option<Bgp>,
+}
+
+/// A node's BGP speaker: the AS it speaks as and its sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bgp {
+    /// The AS the node speaks as.
+    pub asn: u32,
+    /// Its router ID, the node's `InternalIP`.
+    pub router_id: Ipv4Addr,
+    /// One session per configured peer.
+    pub sessions: Vec<BgpSession>,
+}
+
+/// A BGP session with one peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BgpSession {
+    /// The peer's address and port.
+    pub peer: SocketAddrV4,
+    /// The peer's AS.
+    pub asn: u32,
+    /// Where the session is.
+    pub state: BgpState,
+    /// When it entered that state, in seconds since the Unix epoch.
+    pub since: u64,
+    /// The prefixes announced to the peer while established.
+    pub announced: Vec<Ipv4Net>,
+    /// Why the last session or attempt ended, if one did.
+    pub last_error: Option<String>,
+}
+
+/// The state of a BGP session, as RFC 4271 names them (Active is not used: the agent only
+/// connects).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BgpState {
+    /// Waiting to connect again.
+    Idle,
+    /// Connecting.
+    Connect,
+    /// Connected, OPEN sent, waiting for the peer's.
+    OpenSent,
+    /// OPENs exchanged, waiting for the peer's KEEPALIVE.
+    OpenConfirm,
+    /// Up: the prefixes are announced.
+    Established,
+}
+
+impl std::fmt::Display for BgpState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Idle => "idle",
+            Self::Connect => "connect",
+            Self::OpenSent => "open_sent",
+            Self::OpenConfirm => "open_confirm",
+            Self::Established => "established",
+        })
+    }
 }
 
 /// How pod traffic reaches other nodes.
@@ -555,18 +615,35 @@ mod tests {
             masquerade: true,
             mtu: None,
             routing: Routing::Geneve,
+            bgp: Some(Bgp {
+                asn: 64513,
+                router_id: Ipv4Addr::new(172, 18, 0, 2),
+                sessions: vec![BgpSession {
+                    peer: "172.18.0.9:179".parse().unwrap(),
+                    asn: 64512,
+                    state: BgpState::OpenConfirm,
+                    since: 5,
+                    announced: Vec::new(),
+                    last_error: Some("the peer closed the connection".into()),
+                }],
+            }),
         };
         let resp = Response::Inventory(Box::new(inventory));
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.starts_with(r#"{"result":"inventory","#), "{json}");
         assert!(json.contains(r#""routing":"geneve""#), "{json}");
+        assert!(json.contains(r#""peer":"172.18.0.9:179""#), "{json}");
+        assert!(json.contains(r#""state":"open_confirm""#), "{json}");
+        assert_eq!(BgpState::OpenConfirm.to_string(), "open_confirm");
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), resp);
-        // An older agent's inventory has no routing mode: it routes natively.
+        // An older agent's inventory has no routing mode and no BGP: it routes natively.
         let older = json.replace(r#","routing":"geneve""#, "");
+        let older = format!("{}}}", &older[..older.find(r#","bgp":"#).unwrap()]);
         let Response::Inventory(older) = serde_json::from_str::<Response>(&older).unwrap() else {
             panic!("not an inventory: {older}");
         };
         assert_eq!(older.routing, Routing::Native);
+        assert_eq!(older.bgp, None);
         let encrypted = json.replace(r#""routing":"geneve""#, r#""routing":"wireguard""#);
         let Response::Inventory(encrypted) = serde_json::from_str::<Response>(&encrypted).unwrap()
         else {

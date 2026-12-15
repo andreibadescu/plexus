@@ -1,7 +1,7 @@
 //! Agent settings, read from the environment the `DaemonSet` sets. Every setting has a
 //! default except the cluster CIDR; docs/configuration.md lists them.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -63,6 +63,84 @@ pub const GENEVE_PORT: u16 = 6081;
 /// on the node does not collide with the CNI's.
 pub const WIREGUARD_PORT: u16 = 51871;
 
+/// A BGP peer: where to connect and the AS it must speak as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BgpPeer {
+    /// Its address and TCP port (179 unless set).
+    pub addr: SocketAddrV4,
+    /// Its AS number.
+    pub asn: u32,
+}
+
+/// BGP settings: the node announces its pod CIDR to these peers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bgp {
+    /// The AS every node speaks as.
+    pub asn: u32,
+    /// The routers every node peers with.
+    pub peers: Vec<BgpPeer>,
+}
+
+/// The BGP port.
+pub const BGP_PORT: u16 = 179;
+
+/// `AS_TRANS`, which stands in for 4-octet AS numbers in 2-octet fields; no speaker uses it.
+pub const AS_TRANS: u32 = 23456;
+
+/// Parses an AS number: 1 to 4294967295, except `AS_TRANS`.
+fn asn(text: &str) -> Option<u32> {
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|a| *a != 0 && *a != AS_TRANS)
+}
+
+/// Parses `ASN@ADDRESS[:PORT]`, comma-separated.
+fn bgp_peers(text: &str) -> Result<Vec<BgpPeer>, String> {
+    let mut peers: Vec<BgpPeer> = Vec::new();
+    for item in text.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        let (number, address) = item
+            .split_once('@')
+            .ok_or_else(|| format!("{item:?} is not ASN@ADDRESS[:PORT]"))?;
+        let asn = asn(number).ok_or_else(|| {
+            format!("{item:?}: the AS must be a number from 1 to 4294967295 other than 23456")
+        })?;
+        let addr = match address.parse::<SocketAddrV4>() {
+            Ok(addr) => addr,
+            Err(_) => SocketAddrV4::new(
+                address.parse::<Ipv4Addr>().map_err(|_| {
+                    format!("{item:?}: {address:?} is not an IPv4 address or IPv4:PORT")
+                })?,
+                BGP_PORT,
+            ),
+        };
+        if addr.port() == 0 || addr.ip().is_unspecified() {
+            return Err(format!(
+                "{item:?}: needs an address and a port from 1 to 65535"
+            ));
+        }
+        if peers.iter().any(|p| p.addr == addr) {
+            return Err(format!("{addr} is listed twice"));
+        }
+        peers.push(BgpPeer { addr, asn });
+    }
+    Ok(peers)
+}
+
+/// The BGP settings: on when `PLEXUS_BGP_PEERS` lists peers, which need `PLEXUS_BGP_ASN`.
+fn bgp(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Bgp>> {
+    let Some(text) = get("PLEXUS_BGP_PEERS") else {
+        return Ok(None);
+    };
+    let peers = bgp_peers(&text).map_err(|e| anyhow::anyhow!("PLEXUS_BGP_PEERS: {e}"))?;
+    let local = get("PLEXUS_BGP_ASN")
+        .context("PLEXUS_BGP_ASN is not set; BGP peers need the AS the nodes speak as")?;
+    let asn = asn(&local).with_context(|| {
+        format!("PLEXUS_BGP_ASN {local:?} must be a number from 1 to 4294967295 other than 23456")
+    })?;
+    Ok((!peers.is_empty()).then_some(Bgp { asn, peers }))
+}
+
 /// Agent settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -108,6 +186,9 @@ pub struct Config {
     pub service_proxy: ServiceProxy,
     /// The root of the node's cgroup v2 hierarchy, as mounted (`PLEXUS_CGROUP_DIR`).
     pub cgroup_dir: PathBuf,
+    /// BGP, on when `PLEXUS_BGP_PEERS` lists peers (`ASN@ADDRESS[:PORT]`, comma-separated),
+    /// spoken as AS `PLEXUS_BGP_ASN`.
+    pub bgp: Option<Bgp>,
 }
 
 impl Config {
@@ -145,24 +226,15 @@ impl Config {
             bail!("PLEXUS_CLUSTER_CIDR {cidr:?} has host bits set");
         }
 
-        let masquerade = match get("PLEXUS_MASQUERADE").as_deref() {
-            None | Some("true") => true,
-            Some("false") => false,
-            Some(other) => bail!("PLEXUS_MASQUERADE {other:?} must be true or false"),
+        // Switches that are on unless set to false.
+        let on = |key: &str| match get(key).as_deref() {
+            None | Some("true") => Ok(true),
+            Some("false") => Ok(false),
+            Some(other) => Err(anyhow::anyhow!("{key} {other:?} must be true or false")),
         };
-
-        let flows = match get("PLEXUS_FLOWS").as_deref() {
-            None | Some("true") => true,
-            Some("false") => false,
-            Some(other) => bail!("PLEXUS_FLOWS {other:?} must be true or false"),
-        };
-
-        let policy = match get("PLEXUS_POLICY").as_deref() {
-            None | Some("true") => true,
-            Some("false") => false,
-            Some(other) => bail!("PLEXUS_POLICY {other:?} must be true or false"),
-        };
-
+        let masquerade = on("PLEXUS_MASQUERADE")?;
+        let flows = on("PLEXUS_FLOWS")?;
+        let policy = on("PLEXUS_POLICY")?;
         let service_proxy = match get("PLEXUS_SERVICES").as_deref() {
             None | Some("false") => ServiceProxy::KubeProxy,
             Some("true") => ServiceProxy::Plexus,
@@ -242,6 +314,7 @@ impl Config {
             policy,
             service_proxy,
             cgroup_dir: path("PLEXUS_CGROUP_DIR", "/host/sys/fs/cgroup"),
+            bgp: bgp(&get)?,
         })
     }
 }
@@ -363,6 +436,64 @@ mod tests {
         ] {
             let err = Config::from_lookup(lookup(&[(key, value)])).unwrap_err();
             assert!(err.to_string().contains(key), "{key}={value}: {err}");
+        }
+    }
+
+    #[test]
+    fn bgp_is_off_by_default() {
+        let c = Config::from_lookup(lookup(&[])).unwrap();
+        assert_eq!(c.bgp, None);
+        // The AS alone turns nothing on.
+        let c = Config::from_lookup(lookup(&[("PLEXUS_BGP_ASN", "64513")])).unwrap();
+        assert_eq!(c.bgp, None);
+        let c = Config::from_lookup(lookup(&[
+            ("PLEXUS_BGP_ASN", "64513"),
+            (
+                "PLEXUS_BGP_PEERS",
+                "64512@192.0.2.1, 4200000000@192.0.2.2:1179",
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(
+            c.bgp,
+            Some(Bgp {
+                asn: 64513,
+                peers: vec![
+                    BgpPeer {
+                        addr: "192.0.2.1:179".parse().unwrap(),
+                        asn: 64512
+                    },
+                    BgpPeer {
+                        addr: "192.0.2.2:1179".parse().unwrap(),
+                        asn: 4_200_000_000
+                    },
+                ],
+            })
+        );
+        for (asn, peers) in [
+            ("", "64512@192.0.2.1"),
+            ("0", "64512@192.0.2.1"),
+            ("23456", "64512@192.0.2.1"),
+            ("4294967296", "64512@192.0.2.1"),
+            ("64513", "192.0.2.1"),
+            ("64513", "0@192.0.2.1"),
+            ("64513", "23456@192.0.2.1"),
+            ("64513", "64512@router"),
+            ("64513", "64512@192.0.2.1:0"),
+            ("64513", "64512@0.0.0.0"),
+            ("64513", "64512@192.0.2.1,64500@192.0.2.1:179"),
+        ] {
+            let err = Config::from_lookup(lookup(&[
+                ("PLEXUS_BGP_ASN", asn),
+                ("PLEXUS_BGP_PEERS", peers),
+            ]))
+            .unwrap_err();
+            let which = if ["", "0", "23456", "4294967296"].contains(&asn) {
+                "PLEXUS_BGP_ASN"
+            } else {
+                "PLEXUS_BGP_PEERS"
+            };
+            assert!(err.to_string().contains(which), "{asn} {peers}: {err}");
         }
     }
 }

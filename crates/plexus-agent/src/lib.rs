@@ -5,6 +5,7 @@
 //! policies, observes the pods' flows and balances Services with eBPF.
 
 pub mod balancer;
+pub mod bgp;
 pub mod cluster;
 pub mod config;
 pub mod controller;

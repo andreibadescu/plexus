@@ -103,6 +103,17 @@ impl Shared {
     }
 }
 
+/// The node's BGP speaker as the inventory shows it.
+#[derive(Debug, Clone)]
+pub struct Speaking {
+    /// The AS the node speaks as.
+    pub asn: u32,
+    /// Its router ID.
+    pub router_id: std::net::Ipv4Addr,
+    /// The sessions, as their tasks report them.
+    pub sessions: Arc<std::sync::Mutex<Vec<plexus_api::BgpSession>>>,
+}
+
 /// Facts about the agent that don't change while it runs.
 #[derive(Debug, Clone, Default)]
 pub struct About {
@@ -114,6 +125,8 @@ pub struct About {
     pub mtu: Option<u32>,
     /// How pod traffic reaches other nodes.
     pub routing: plexus_api::Routing,
+    /// The BGP speaker, when BGP is on.
+    pub bgp: Option<Speaking>,
 }
 
 /// The routes to other nodes and the outcome of the last sync.
@@ -364,6 +377,11 @@ async fn answer(shared: &Shared, request: Request) -> Response {
                 masquerade: shared.about.masquerade,
                 mtu: shared.about.mtu,
                 routing: shared.about.routing,
+                bgp: shared.about.bgp.as_ref().map(|b| plexus_api::Bgp {
+                    asn: b.asn,
+                    router_id: b.router_id,
+                    sessions: b.sessions.lock().map_or_default(|s| s.clone()),
+                }),
             }))
         }
         Request::Observe { .. } => error(
@@ -477,6 +495,7 @@ mod tests {
                 masquerade: true,
                 mtu: None,
                 routing: plexus_api::Routing::Native,
+                bgp: None,
             },
             routes: std::sync::Mutex::new(RouteState::default()),
             flows: FlowLog::default(),

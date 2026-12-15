@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::{Context, anyhow, bail};
@@ -70,6 +70,9 @@ impl fmt::Debug for PrivateKey {
 pub enum KeySource {
     /// The key file held a valid key.
     Kept,
+    /// The key file held a valid key but group or others could read or write it; its mode
+    /// is now 0600.
+    Restricted,
     /// There was no key file; a new key was written.
     Created,
     /// The key file did not hold a valid key; a new key replaced it.
@@ -107,7 +110,7 @@ fn clamp(mut key: Key) -> Key {
 pub fn load_key(path: &Path) -> anyhow::Result<(PrivateKey, KeySource)> {
     let source = match std::fs::read_to_string(path) {
         Ok(text) => match decode(&text) {
-            Some(key) => return Ok((PrivateKey(key), KeySource::Kept)),
+            Some(key) => return Ok((PrivateKey(key), restrict(path)?)),
             None => KeySource::Replaced,
         },
         Err(e) if e.kind() == io::ErrorKind::InvalidData => KeySource::Replaced,
@@ -121,6 +124,12 @@ pub fn load_key(path: &Path) -> anyhow::Result<(PrivateKey, KeySource)> {
     let key = clamp(random);
     let tmp = path.with_extension("tmp");
     let write = || -> io::Result<()> {
+        // A leftover temporary file would keep its mode: the mode below applies only to a
+        // file that is created.
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -138,6 +147,21 @@ pub fn load_key(path: &Path) -> anyhow::Result<(PrivateKey, KeySource)> {
     };
     write().with_context(|| format!("writing {}", path.display()))?;
     Ok((PrivateKey(key), source))
+}
+
+/// Restricts the key file at `path` to mode 0600 if group or others may read or write it.
+fn restrict(path: &Path) -> anyhow::Result<KeySource> {
+    let mode = std::fs::metadata(path)
+        .with_context(|| format!("reading the mode of {}", path.display()))?
+        .permissions()
+        .mode();
+    let others = mode & 0o077;
+    if others == 0 {
+        return Ok(KeySource::Kept);
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("restricting {} to mode 0600", path.display()))?;
+    Ok(KeySource::Restricted)
 }
 
 /// A peer as the device holds it.
@@ -644,6 +668,30 @@ mod tests {
         std::fs::write(&path, [0xff, 0xfe]).unwrap();
         assert_eq!(load_key(&path).unwrap().1, KeySource::Replaced);
         assert!(!path.with_extension("tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_readable_key_file_is_restricted() {
+        let dir = std::env::temp_dir().join(format!("plexus-wg-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(KEY_FILE);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let wide = std::fs::Permissions::from_mode(0o644);
+        std::fs::write(&path, format!("{}\n", encode(&key(9)))).unwrap();
+        std::fs::set_permissions(&path, wide.clone()).unwrap();
+        let (kept, source) = load_key(&path).unwrap();
+        assert_eq!((kept, source), (PrivateKey(key(9)), KeySource::Restricted));
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(load_key(&path).unwrap().1, KeySource::Kept);
+        // A new key while a temporary file with a wider mode is left over.
+        std::fs::write(&path, "corrupt").unwrap();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, "old").unwrap();
+        std::fs::set_permissions(&tmp, wide).unwrap();
+        assert_eq!(load_key(&path).unwrap().1, KeySource::Replaced);
+        assert_eq!(mode(&path), 0o600);
+        assert!(!tmp.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

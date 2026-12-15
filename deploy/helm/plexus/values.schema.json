@@ -22,6 +22,32 @@
         "wireguardPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
       }
     },
+    "bgp": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "asn": { "$ref": "#/$defs/asn" },
+        "peers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["address", "asn"],
+            "properties": {
+              "address": {
+                "type": "string",
+                "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"
+              },
+              "asn": { "$ref": "#/$defs/asn" },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            }
+          }
+        }
+      },
+      "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+      "then": { "properties": { "peers": { "minItems": 1 } } }
+    },
     "resyncSeconds": { "type": "integer", "minimum": 5 },
     "flows": {
       "type": "object",
@@ -103,5 +129,13 @@
     "updateStrategy": { "type": "object" },
     "podAnnotations": { "type": "object" },
     "podLabels": { "type": "object" }
+  },
+  "$defs": {
+    "asn": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295,
+      "not": { "const": 23456 }
+    }
   }
 }

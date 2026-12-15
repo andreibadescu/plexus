@@ -286,6 +286,94 @@ pub(crate) fn routes_table(rows: &[RouteRow]) -> String {
     )
 }
 
+/// A row of `plexus bgp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct BgpRow {
+    /// The node speaking.
+    pub(crate) node: String,
+    /// The peer's address and port.
+    pub(crate) peer: String,
+    /// The peer's AS.
+    pub(crate) asn: u32,
+    /// The session's state.
+    pub(crate) state: String,
+    /// Seconds in that state.
+    pub(crate) seconds: u64,
+    /// The prefixes announced to the peer.
+    pub(crate) announced: Vec<String>,
+    /// Why the last session or attempt ended.
+    pub(crate) last_error: Option<String>,
+}
+
+impl BgpRow {
+    /// Whether the session is established.
+    #[must_use]
+    pub(crate) fn established(&self) -> bool {
+        self.state == plexus_api::BgpState::Established.to_string()
+    }
+}
+
+/// The `plexus bgp` rows, sorted by node and peer: every session of every agent that speaks
+/// BGP.
+#[must_use]
+pub(crate) fn bgp(nodes: &[NodeAgent], now: u64) -> Vec<BgpRow> {
+    let mut rows: Vec<BgpRow> = nodes
+        .iter()
+        .filter_map(|n| n.inventory().and_then(|i| i.bgp.as_ref()).map(|b| (n, b)))
+        .flat_map(|(n, b)| {
+            b.sessions.iter().map(move |s| BgpRow {
+                node: n.node.clone(),
+                peer: s.peer.to_string(),
+                asn: s.asn,
+                state: s.state.to_string(),
+                seconds: now.saturating_sub(s.since),
+                announced: s.announced.iter().map(ToString::to_string).collect(),
+                last_error: s.last_error.clone(),
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| (&a.node, &a.peer).cmp(&(&b.node, &b.peer)));
+    rows
+}
+
+/// The BGP table, or a line saying no agent speaks BGP.
+#[must_use]
+pub(crate) fn bgp_table(rows: &[BgpRow]) -> String {
+    if rows.is_empty() {
+        return "No agent speaks BGP.\n".into();
+    }
+    let dash = || "-".to_string();
+    table(
+        &[
+            "NODE",
+            "PEER",
+            "ASN",
+            "STATE",
+            "FOR",
+            "ANNOUNCED",
+            "LAST ERROR",
+        ],
+        &rows
+            .iter()
+            .map(|r| {
+                vec![
+                    r.node.clone(),
+                    r.peer.clone(),
+                    r.asn.to_string(),
+                    r.state.clone(),
+                    age(r.seconds),
+                    if r.announced.is_empty() {
+                        dash()
+                    } else {
+                        r.announced.join(",")
+                    },
+                    r.last_error.clone().unwrap_or_else(dash),
+                ]
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -325,6 +413,7 @@ pub(crate) mod tests {
             masquerade: true,
             mtu: None,
             routing: plexus_api::Routing::Native,
+            bgp: None,
         }
     }
 
@@ -435,5 +524,62 @@ pub(crate) mod tests {
         assert_eq!(age(5), "5s");
         assert_eq!(age(125), "2m");
         assert_eq!(age(7300), "2h");
+    }
+
+    #[test]
+    fn bgp_lists_each_nodes_sessions() {
+        let mut nodes = cluster();
+        // No agent speaks BGP, or predates it.
+        assert_eq!(bgp(&nodes, 100), Vec::new());
+        assert_eq!(bgp_table(&[]), "No agent speaks BGP.\n");
+        let session = |state, announced: &[&str], error: Option<&str>| plexus_api::BgpSession {
+            peer: "172.18.0.9:179".parse().unwrap(),
+            asn: 64512,
+            state,
+            since: 40,
+            announced: announced.iter().map(|a| a.parse().unwrap()).collect(),
+            last_error: error.map(Into::into),
+        };
+        for (n, cidr) in nodes.iter_mut().zip(["10.244.1.0/24", "10.244.2.0/24"]) {
+            if let Agent::Ready(inventory) = &mut n.agent {
+                inventory.bgp = Some(plexus_api::Bgp {
+                    asn: 64513,
+                    router_id: "172.18.0.2".parse().unwrap(),
+                    sessions: vec![session(plexus_api::BgpState::Established, &[cidr], None)],
+                });
+            }
+        }
+        let rows = bgp(&nodes, 100);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(BgpRow::established));
+        assert_eq!(rows[0].announced, ["10.244.1.0/24"]);
+        assert_eq!(rows[0].seconds, 60);
+        let text = bgp_table(&rows);
+        assert!(
+            text.starts_with(
+                "NODE  PEER            ASN    STATE        FOR  ANNOUNCED      LAST ERROR\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("a     172.18.0.9:179  64512  established  1m   10.244.1.0/24  -\n"),
+            "{text}"
+        );
+        if let Agent::Ready(inventory) = &mut nodes[1].agent
+            && let Some(b) = &mut inventory.bgp
+        {
+            b.sessions[0] = session(
+                plexus_api::BgpState::Connect,
+                &[],
+                Some("received NOTIFICATION 2/2 OPEN message error: bad peer AS"),
+            );
+        }
+        let rows = bgp(&nodes, 100);
+        assert!(!rows[1].established());
+        let text = bgp_table(&rows);
+        assert!(
+            text.contains("connect      1m   -              received NOTIFICATION 2/2"),
+            "{text}"
+        );
     }
 }

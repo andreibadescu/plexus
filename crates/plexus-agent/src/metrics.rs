@@ -53,6 +53,13 @@ pub struct DirectionLabels {
     pub direction: String,
 }
 
+/// Labels naming a BGP peer.
+#[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct PeerLabels {
+    /// The peer's address and port.
+    pub peer: String,
+}
+
 /// Labels of the build information metric.
 #[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct BuildLabels {
@@ -77,6 +84,8 @@ pub struct Metrics {
     pub node_routes: Gauge,
     /// WireGuard peers configured: other nodes that published a key.
     pub wireguard_peers: Gauge,
+    /// 1 for each BGP peer whose session is established, 0 for the others.
+    pub bgp_session_up: Family<PeerLabels, Gauge>,
     /// Route syncs by result.
     pub route_syncs: Family<ResultLabels, Counter>,
     /// Masquerade rule syncs by result.
@@ -111,6 +120,17 @@ pub struct Metrics {
     pub service_frontends_refused: Gauge,
 }
 
+/// The build information metric: the version as a label, always 1.
+fn build_info() -> Family<BuildLabels, Gauge> {
+    let build = Family::<BuildLabels, Gauge>::default();
+    build
+        .get_or_create(&BuildLabels {
+            version: env!("CARGO_PKG_VERSION").into(),
+        })
+        .set(1);
+    build
+}
+
 impl Metrics {
     /// Creates the metrics and registers them under the `plexus` prefix.
     pub fn register(registry: &mut Registry) -> Self {
@@ -123,6 +143,7 @@ impl Metrics {
             ipam_allocated: Gauge::default(),
             node_routes: Gauge::default(),
             wireguard_peers: Gauge::default(),
+            bgp_session_up: Family::default(),
             route_syncs: Family::default(),
             masquerade_syncs: Family::default(),
             flow_observer_up: Gauge::default(),
@@ -140,14 +161,8 @@ impl Metrics {
             service_interfaces_failed: Gauge::default(),
             service_frontends_refused: Gauge::default(),
         };
-        let build = Family::<BuildLabels, Gauge>::default();
-        build
-            .get_or_create(&BuildLabels {
-                version: env!("CARGO_PKG_VERSION").into(),
-            })
-            .set(1);
         let r = registry.sub_registry_with_prefix("plexus");
-        r.register("build_info", "plexus version (always 1)", build);
+        r.register("build_info", "plexus version (always 1)", build_info());
         r.register(
             "agent_requests",
             "Plugin requests by operation and result",
@@ -177,6 +192,11 @@ impl Metrics {
             "wireguard_peers",
             "WireGuard peers configured: other nodes that published a key",
             metrics.wireguard_peers.clone(),
+        );
+        r.register(
+            "bgp_session_up",
+            "1 for each BGP peer whose session is established",
+            metrics.bgp_session_up.clone(),
         );
         r.register(
             "route_syncs",

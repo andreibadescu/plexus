@@ -13,6 +13,8 @@
   [WireGuard](#encrypting-traffic-between-nodes) for networks that do not carry pod
   addresses. Linux nodes with nftables and IPv4 forwarding enabled.
 - IPv4 only for now.
+- **Routers that speak BGP**, only to [route pod addresses](#routing-pod-addresses-with-bgp)
+  outside the cluster (`bgp.enabled`).
 - **Linux 6.6 or newer and the BPF file system at `/sys/fs/bpf`** for network policy and the
   flow observer. systemd mounts it on common distributions; kind nodes need the host's (see
   below). Without them, an agent with `policy.enabled` (the default) exits and its node stays
@@ -125,6 +127,44 @@ helm install plexus oci://ghcr.io/andreibadescu/charts/plexus --namespace kube-s
 
 Switching works as between `native` and `geneve`: in a maintenance window, recreating pods
 afterwards.
+
+## Routing pod addresses with BGP
+
+To let the network route pod addresses, so machines outside the cluster reach pods directly,
+have every node announce its pod CIDR to your routers over BGP
+([how](architecture.md#bgp)):
+
+```sh
+helm install plexus oci://ghcr.io/andreibadescu/charts/plexus --namespace kube-system \
+  --set clusterCIDR=10.244.0.0/16 --set bgp.enabled=true --set bgp.asn=64513 \
+  --set bgp.peers[0].address=192.0.2.1 --set bgp.peers[0].asn=64512
+```
+
+- Each agent connects to every peer on TCP 179 (or the peer's `port`) from its node and
+  listens on no port. Configure the routers to accept the nodes: a passive neighbour per
+  node, or a dynamic-neighbour range covering the node addresses. For FRR:
+
+  ```text
+  router bgp 64512
+   neighbor nodes peer-group
+   neighbor nodes remote-as 64513
+   neighbor nodes passive
+   neighbor 192.0.2.11 peer-group nodes
+   neighbor 192.0.2.12 peer-group nodes
+  ```
+
+  FRR's dynamic neighbours (`bgp listen range 192.0.2.0/24 peer-group nodes`) work too, but
+  FRR refuses a restarted agent's new session until the restart time ends (120 s). The
+  route is kept until then, then withdrawn until the agent's next retry, which is at most
+  30 s later. Neighbours listed one by one come back at once.
+
+- Accept from each node only a prefix inside the cluster CIDR, of the node's pod CIDR size,
+  and at most one; sessions are not authenticated (no TCP MD5 or TCP-AO).
+- Graceful restart keeps a node's route at routers that support it while its agent
+  restarts. A node removed for good keeps its route there for up to 120 s.
+- With the routers carrying pod addresses, `masquerade=false` lets pods reach the outside
+  with their own addresses.
+- `plexus bgp` shows every session. A session that is down never makes a node `NotReady`.
 
 ## Try it on kind
 

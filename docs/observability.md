@@ -16,6 +16,7 @@ as text when asked.
 | `plexus_ipam_allocated_addresses` | gauge | | Addresses held by pods. |
 | `plexus_node_routes` | gauge | | Routes to other nodes' pod CIDRs. |
 | `plexus_wireguard_peers` | gauge | | With `routing.mode=wireguard`: WireGuard peers configured, the other nodes that published a key. |
+| `plexus_bgp_session_up` | gauge | `peer` | With `bgp.enabled`: 1 for each peer (`ADDRESS:PORT`) whose BGP session is established, 0 otherwise. |
 | `plexus_route_syncs_total` | counter | `result` | Route syncs, `ok` or `error`. |
 | `plexus_masquerade_syncs_total` | counter | `result` | Masquerade rule syncs, `ok` or `error`. |
 | `plexus_flow_observer_up` | gauge | | 1 while the flow observer runs; 0 when it is off or could not load. |
@@ -62,6 +63,8 @@ histogram_quantile(0.99, sum by (le) (rate(plexus_agent_request_duration_seconds
 sum by (instance) (rate(plexus_route_syncs_total{result="error"}[5m])) > 0
 # Nodes whose flow observer is not running
 plexus_flow_observer_up == 0
+# BGP sessions that are down, per node and peer
+plexus_bgp_session_up == 0
 # Packets network policies drop, per node
 sum by (instance, direction) (rate(plexus_policy_drops_total[5m]))
 # Agents failing to write their policy maps

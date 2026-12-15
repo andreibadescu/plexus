@@ -84,6 +84,12 @@ routers for up to 120 s, and traffic for its pods goes to a node that no longer 
 them. The pod CIDR is not handed to another node in that time (Kubernetes frees it with the
 Node object).
 
+FRR, as helper, keeps a dynamic neighbour (`bgp listen range`) that dropped for the whole
+restart time, and refuses its new connection meanwhile ("not fully closed down yet"). The
+route stays, but the session only comes back once the 120 s are over, plus up to one retry
+delay. Neighbours configured one by one reconnect at once. The installation guide says so,
+and the E2E router lists the nodes.
+
 ## Failures and visibility
 
 BGP never touches readiness. A node whose sessions are down still serves its pods, and
@@ -138,6 +144,6 @@ Unit tests cover the messages byte by byte, the checks on the peer's OPEN, and w
 sessions against a peer on loopback: establishment, the UPDATE and End-of-RIB, keepalives,
 a NOTIFICATION, a closed connection, an expired hold timer and the retry. The E2E test runs
 FRR, a widely deployed routing suite, in a container on the kind network, accepting the
-nodes as dynamic eBGP neighbours. That shows the speaker works with a real implementation,
+nodes as passive eBGP neighbours. That shows the speaker works with a real implementation,
 including graceful restart, and lets the test reach pods from outside the cluster through
 the routes FRR learned.

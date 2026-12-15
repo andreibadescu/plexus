@@ -9,8 +9,9 @@ clusterCIDR: 10.244.0.0/16
 masquerade: true
 
 # MTU of pod interfaces. 0: the kernel default (1500) with native routing, and the MTU of
-# the node's interface minus the overlay's 36 bytes with routing.mode geneve. Lower it when
-# the node network has a smaller MTU, for example 1450 on some cloud networks.
+# the node's interface minus the overlay's headers with routing.mode geneve (36 bytes) or
+# wireguard (60 bytes). Lower it when the node network has a smaller MTU, for example 1450
+# on some cloud networks.
 mtu: 0
 
 routing:
@@ -26,6 +27,23 @@ routing:
   genevePort: 6081
   # The UDP port WireGuard listens on, on every node.
   wireguardPort: 51871
+
+bgp:
+  # Announce each node's pod CIDR to routers over BGP, so the network routes pod addresses
+  # to the node that holds them and machines outside the cluster reach pods directly. Each
+  # agent connects to every peer from its node (it listens on no port) and installs nothing
+  # the peers send. Routers must accept the nodes as neighbours, for example with a
+  # dynamic-neighbour range covering the node addresses.
+  enabled: false
+  # The AS every node speaks as. The same as a peer's AS: iBGP; another: eBGP.
+  asn: 64512
+  # The routers every node peers with: an IPv4 address, its AS and optionally a port (179).
+  peers: []
+  # - address: 192.0.2.1
+  #   asn: 64500
+  # - address: 192.0.2.2
+  #   asn: 64500
+  #   port: 1179
 
 # How often, in seconds, routes and masquerade rules are re-applied even without changes,
 # to repair anything changed behind the agent's back. At least 5.
