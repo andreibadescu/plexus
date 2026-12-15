@@ -155,6 +155,7 @@ fn agent(conf: &NetConf, request: &Request) -> Result<Response, CniError> {
         Ok(Response::Error { kind, message }) => Err(match kind {
             ErrorKind::Exhausted => CniError::new(ErrorCode::Exhausted, message),
             ErrorKind::Invalid | ErrorKind::Internal => CniError::new(ErrorCode::Agent, message),
+            ErrorKind::Unavailable => CniError::new(ErrorCode::TryAgainLater, message),
         }),
         Ok(response) => Ok(response),
         Err(e @ ClientError::Unavailable { .. }) => Err(CniError::new(

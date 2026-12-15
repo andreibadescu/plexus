@@ -10,7 +10,7 @@ as text when asked.
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `plexus_build_info` | gauge | `version` | Always 1; the running version. |
-| `plexus_agent_requests_total` | counter | `op`, `result` | Plugin requests: `op` is `allocate`, `release`, `lookup`, `status` or `gc`; `result` is `ok`, `exhausted`, `invalid` or `internal`. |
+| `plexus_agent_requests_total` | counter | `op`, `result` | Requests on the agent's socket: `op` is `allocate`, `release`, `lookup`, `status`, `gc` or `attach` from the plugin, `inventory` or `observe` from the CLI; `result` is `ok`, `exhausted`, `invalid`, `internal` or `unavailable`. |
 | `plexus_agent_request_duration_seconds` | histogram | `op` | Time to answer plugin requests. |
 | `plexus_ipam_capacity_addresses` | gauge | | Addresses the node's pod CIDR can hand out. |
 | `plexus_ipam_allocated_addresses` | gauge | | Addresses held by pods. |

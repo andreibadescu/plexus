@@ -167,6 +167,8 @@ pub enum FlowEvent {
 pub enum Verdict {
     /// Passed on unchanged.
     Forwarded,
+    /// Dropped by a network policy.
+    Dropped,
 }
 
 /// A pod, by namespace and name.
@@ -319,6 +321,12 @@ pub enum Request {
         /// Follow new flows instead of sending the recent ones.
         follow: bool,
     },
+    /// Attach the datapath to the attachment's host interface, with the pod's network policy
+    /// rules in place, and answer once it is done. The plugin sends it after wiring a pod.
+    Attach {
+        /// The attachment whose interface to attach to.
+        attachment: Attachment,
+    },
 }
 
 /// The agent's answer.
@@ -351,6 +359,8 @@ pub enum Response {
     },
     /// The node's inventory.
     Inventory(Box<Inventory>),
+    /// The datapath is attached to the attachment's interface.
+    Attached,
     /// The request failed.
     Error {
         /// What kind of failure.
@@ -370,6 +380,8 @@ pub enum ErrorKind {
     Invalid,
     /// The agent failed internally, for example while saving its state.
     Internal,
+    /// The agent cannot do it yet; the caller should retry later.
+    Unavailable,
 }
 
 /// Why a call to the agent failed.
@@ -435,6 +447,22 @@ mod tests {
             serde_json::to_string(&Request::Status).unwrap(),
             r#"{"op":"status"}"#
         );
+        let attach = Request::Attach {
+            attachment: Attachment {
+                container_id: "abc".into(),
+                ifname: "eth0".into(),
+            },
+        };
+        let json = serde_json::to_string(&attach).unwrap();
+        assert_eq!(
+            json,
+            r#"{"op":"attach","attachment":{"container_id":"abc","ifname":"eth0"}}"#
+        );
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), attach);
+        assert_eq!(
+            serde_json::to_string(&Response::Attached).unwrap(),
+            r#"{"result":"attached"}"#
+        );
     }
 
     #[test]
@@ -449,6 +477,11 @@ mod tests {
                 message: "full".into(),
             },
             Response::Found { ip: None },
+            Response::Attached,
+            Response::Error {
+                kind: ErrorKind::Unavailable,
+                message: "not synced".into(),
+            },
         ] {
             let json = serde_json::to_string(&resp).unwrap();
             assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), resp);
@@ -558,6 +591,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Request::Observe { follow: true }).unwrap(),
             r#"{"op":"observe","follow":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Verdict::Dropped).unwrap(),
+            r#""dropped""#
         );
         assert_eq!(Protocol::from_number(17), Protocol::Udp);
         assert_eq!(Protocol::from_number(47).to_string(), "IP/47");

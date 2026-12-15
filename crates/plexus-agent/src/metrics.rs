@@ -26,9 +26,9 @@ use tracing::debug;
 /// Labels of a plugin request.
 #[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct RequestLabels {
-    /// `allocate`, `release`, `lookup`, `status` or `gc`.
+    /// `allocate`, `release`, `lookup`, `status`, `gc`, `inventory`, `observe` or `attach`.
     pub op: String,
-    /// `ok`, or the error kind (`exhausted`, `invalid`, `internal`).
+    /// `ok`, or the error kind (`exhausted`, `invalid`, `internal`, `unavailable`).
     pub result: String,
 }
 

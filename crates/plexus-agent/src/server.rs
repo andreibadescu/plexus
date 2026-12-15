@@ -209,6 +209,7 @@ pub async fn handle(shared: &Shared, request: Request) -> Response {
         Request::Gc { .. } => "gc",
         Request::Inventory => "inventory",
         Request::Observe { .. } => "observe",
+        Request::Attach { .. } => "attach",
     };
     let started = Instant::now();
     let response = answer(shared, request).await;
@@ -225,6 +226,10 @@ pub async fn handle(shared: &Shared, request: Request) -> Response {
             kind: ErrorKind::Internal,
             ..
         } => "internal",
+        Response::Error {
+            kind: ErrorKind::Unavailable,
+            ..
+        } => "unavailable",
         _ => "ok",
     };
     shared.metrics.request(op, result, started.elapsed());
@@ -268,6 +273,8 @@ async fn answer(shared: &Shared, request: Request) -> Response {
             ErrorKind::Invalid,
             "observe answers with a stream on its own connection",
         ),
+        // The observer attaches to new interfaces from link events.
+        Request::Attach { .. } => Response::Attached,
         Request::Allocate { attachment, pod } => {
             if let Some(problem) = invalid(&attachment) {
                 return error(ErrorKind::Invalid, problem);
