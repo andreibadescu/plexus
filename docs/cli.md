@@ -55,10 +55,10 @@ plexus is installed, default `kube-system`, or `PLEXUS_NAMESPACE`).
 
 ```console
 $ plexus observe plexus-e2e/client-a --protocol tcp --port 8080
-TIME (UTC)    NODE            DIRECTION  SOURCE                      DESTINATION                PROTO  EVENT
-14:02:11.084  plexus-worker   egress     plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    SYN
-14:02:11.085  plexus-worker2  ingress    plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    SYN
-14:02:11.086  plexus-worker   egress     plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    FIN,ACK (5 packets, 412 bytes)
+TIME (UTC)    NODE            DIRECTION  SOURCE                      DESTINATION                PROTO  VERDICT    EVENT
+14:02:11.084  plexus-worker   egress     plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    forwarded  SYN
+14:02:11.085  plexus-worker2  ingress    plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    forwarded  SYN
+14:02:11.086  plexus-worker   egress     plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    forwarded  FIN,ACK (5 packets, 412 bytes)
 
 $ plexus observe kube-system --follow
 plexus: following flows on 3 nodes; Ctrl-C to stop
@@ -69,16 +69,18 @@ plexus: following flows on 3 nodes; Ctrl-C to stop
 | `NAMESPACE` or `NAMESPACE/POD` | Only flows with a pod of that namespace, or that pod, at either end. |
 | `--protocol tcp\|udp\|icmp` | Only that protocol. |
 | `--port N` | Only flows with port N at either end. |
+| `--verdict forwarded\|dropped` | Only flows network policies let through, or only those they dropped. |
 | `--last N` | How many recent flows to show (default 20). Each node keeps its last 1,024. |
 | `-f`, `--follow` | Print new flows as they happen, until Ctrl-C. |
 | `-o json` | Flows as JSON: an array, or one object per line with `--follow`. |
 
 Each row is one flow event, observed on a pod's interface: `egress` when the pod sent it,
-`ingress` when it received it. `EVENT` is the packet's TCP flags, an ICMP message or `new`,
-and for a TCP state change after the first packet the flow's packets and bytes so far.
-Addresses plexus assigned are shown as `namespace/pod`. [Observability](observability.md#flows)
-explains what is reported. The command exits 1 if a node's flows could not be read, and says
-why on stderr.
+`ingress` when it received it. `VERDICT` is `dropped` when a
+[network policy](network-policy.md) refused the packet. `EVENT` is the packet's TCP flags, an
+ICMP message or `new`, and for a TCP state change after the first packet the flow's packets
+and bytes so far. Addresses plexus assigned are shown as `namespace/pod`.
+[Observability](observability.md#flows) explains what is reported. The command exits 1 if a
+node's flows could not be read, and says why on stderr.
 
 ## How it works and what it needs
 

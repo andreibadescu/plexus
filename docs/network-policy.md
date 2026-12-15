@@ -1,0 +1,109 @@
+# Network policy
+
+plexus enforces Kubernetes NetworkPolicy (`networking.k8s.io/v1`) with eBPF programs on every
+pod's interface. It is on by default (`policy.enabled`, see [configuration](configuration.md)).
+
+## What is enforced
+
+- **Isolation as Kubernetes defines it.** A pod selected by a policy with `Ingress` (or
+  `Egress`) in its `policyTypes` accepts (or opens) only the connections some such policy
+  allows; a pod no policy selects for a direction is unrestricted in it. Policies add up.
+  Without `policyTypes`, a policy covers ingress, and egress if it has egress rules.
+- **Peers** by `podSelector`, `namespaceSelector`, both together, or `ipBlock` with `except`.
+  Selectors support `matchLabels` and the `In`, `NotIn`, `Exists` and `DoesNotExist`
+  expressions; `kubernetes.io/metadata.name` selects a namespace by name. Address blocks
+  match pod addresses too.
+- **Ports** by protocol (TCP, UDP, SCTP), number, name and range (`endPort`). A rule without
+  ports allows every port and protocol, ICMP included.
+- **Replies pass.** Replies to an allowed connection, and ICMP errors about it, pass in both
+  directions whatever the other side's policies.
+- **The pod's node** can always reach the pod and be reached from it, so kubelet probes work
+  under any policy.
+- **Services.** An egress rule judges a connection to a Service's cluster IP by its backends:
+  it is allowed when every ready backend of that port is allowed. Egress rules can therefore
+  name the pods behind a Service, and a pod reaches it by name once DNS is allowed too.
+- **From the first packet.** A new pod's ADD returns only once its rules are in place, so its
+  containers never run unprotected. A policy created later applies as soon as each node's
+  agent has seen it.
+- **While the agent is away.** The programs and their state are pinned in the BPF file
+  system, so a restarting or missing agent leaves the last policies in force. An agent that
+  cannot enforce policy exits, and its node goes `NotReady` instead of starting pods without
+  their policies.
+
+## Examples
+
+```yaml
+# Only pods labelled role=frontend reach the database, on its port named "postgres".
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: db, namespace: shop}
+spec:
+  podSelector: {matchLabels: {app: db}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {role: frontend}}}]
+      ports: [{port: postgres}]
+---
+# The frontend may resolve names and reach the database's Service, nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: frontend-egress, namespace: shop}
+spec:
+  podSelector: {matchLabels: {role: frontend}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}},
+            podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to: [{podSelector: {matchLabels: {app: db}}}]
+      ports: [{port: 5432}]
+```
+
+## Seeing what policies do
+
+```console
+$ plexus observe shop --verdict dropped
+TIME (UTC)    NODE           DIRECTION  SOURCE               DESTINATION     PROTO  VERDICT  EVENT
+14:20:03.512  plexus-worker  ingress    shop/scanner:51234   shop/db:5432    TCP    dropped  SYN
+```
+
+A dropped connection shows on the node of the pod whose policy refused it: as `ingress` on the
+server's node, or `egress` on the client's. The agents export `plexus_policy_drops_total`,
+`plexus_policy_isolated_pods`, `plexus_policy_rules` and `plexus_policy_syncs_total`
+([observability](observability.md#metrics)).
+
+## How it works
+
+Every distinct label set (a pod's labels, its namespace's labels and the namespace) is one
+**identity**. Each agent numbers the identities it knows, maps every pod address and Service
+cluster IP to one, and every `ipBlock` prefix to another. For each local pod and direction it
+writes the allowed identity, protocol and port blocks into a longest-prefix-match map. The
+programs on the pod's interface look up the peer's identities and that map: a few lookups per
+new connection, whatever the number of policies. A connection table records what was allowed,
+so replies and the rest of a connection pass without another decision.
+[Architecture](architecture.md#network-policy) has the details.
+
+## Limits
+
+- IPv4 only. Other traffic is not filtered; plexus routes only IPv4.
+- Host-network pods are not selected: their traffic is their node's, and other nodes'
+  addresses are matched by `ipBlock` rules or rules for every peer. NodePort traffic that
+  kube-proxy rewrote to a node's address counts as that node's.
+- Egress to NodePorts, external IPs and load-balancer addresses is judged by the address the
+  pod used. A backend added to a Service with labels the rules refuse is refused from the next
+  sync, and kube-proxy may pick it before then.
+- A connection allowed once stays allowed while it is active (6 hours idle for TCP, 2 minutes
+  otherwise), even if a policy change would now refuse it.
+- Named ports in egress rules resolve per identity: if pods with the same labels name a port
+  differently, every number is allowed.
+- The maps hold 65,536 rules and connections and 4,096 address prefixes per node. A sync that
+  does not fit fails (`plexus_policy_syncs_total{result="error"}`) and leaves the rules that
+  fit.
+- AdminNetworkPolicy, layer-7 rules and deny rules are not supported.
+
+## Requirements and turning it off
+
+Linux 6.6 or later, the agent's `BPF` capability and the BPF file system mounted at
+`/sys/fs/bpf` (systemd mounts it on common distributions; kind nodes need the host's, see
+[installation](installation.md#try-it-on-kind)). With `policy.enabled=false` the agent
+removes the pinned programs at its next start and policies have no effect.

@@ -18,9 +18,13 @@ as text when asked.
 | `plexus_route_syncs_total` | counter | `result` | Route syncs, `ok` or `error`. |
 | `plexus_masquerade_syncs_total` | counter | `result` | Masquerade rule syncs, `ok` or `error`. |
 | `plexus_flow_observer_up` | gauge | | 1 while the flow observer runs; 0 when it is off or could not load. |
-| `plexus_flow_interfaces` | gauge | | Pod interfaces the flow observer is attached to. |
+| `plexus_flow_interfaces` | gauge | | Pod interfaces the datapath programs are attached to. |
 | `plexus_flow_events_total` | counter | | Flow events read from the kernel. |
 | `plexus_flow_events_lost_total` | counter | | Flow events the kernel dropped because the ring buffer was full, read every second. |
+| `plexus_policy_syncs_total` | counter | `result` | Network policy syncs, `ok` or `error`: the maps recomputed and written after a change or at a resync. |
+| `plexus_policy_isolated_pods` | gauge | `direction` | Pods on the node isolated by network policies, `egress` or `ingress`. |
+| `plexus_policy_rules` | gauge | | Entries in the node's policy rule map. |
+| `plexus_policy_drops_total` | counter | `direction` | Packets network policies dropped, read every second: `egress` when the pod sent them, `ingress` when it would have received them. |
 
 ### Scraping
 
@@ -51,6 +55,10 @@ histogram_quantile(0.99, sum by (le) (rate(plexus_agent_request_duration_seconds
 sum by (instance) (rate(plexus_route_syncs_total{result="error"}[5m])) > 0
 # Nodes whose flow observer is not running
 plexus_flow_observer_up == 0
+# Packets network policies drop, per node
+sum by (instance, direction) (rate(plexus_policy_drops_total[5m]))
+# Agents failing to write their policy maps
+sum by (instance) (rate(plexus_policy_syncs_total{result="error"}[5m])) > 0
 ```
 
 ## Logs
@@ -73,10 +81,13 @@ packets the pod sends, the other the packets it receives. They keep a table of f
 kernel and report:
 
 - a flow's first packet in each direction, and the first after 30 seconds of silence,
-- each TCP SYN, FIN or RST the flow has not reported yet, with its packets and bytes so far.
+- each TCP SYN, FIN or RST the flow has not reported yet, with its packets and bytes so far,
 
-They read headers only, up to the ports and TCP flags, never payloads, and never change or
-drop a packet. They read untagged Ethernet frames carrying IPv4: a frame that still carries an
+each with its verdict: `forwarded`, or `dropped` when a [network policy](network-policy.md)
+refused it. A flow whose verdict changes is reported again.
+
+They read headers only, up to the ports and TCP flags, never payloads, and observing never
+changes a packet. They read untagged Ethernet frames carrying IPv4: a frame that still carries an
 802.1Q or 802.1ad VLAN tag at the pod interface is not observed (plexus never tags pod
 traffic), and neither is a TCP segment whose header claims fewer than 20 bytes, which the
 receiving kernel drops. The agent keeps the node's last 1,024 flows in memory and names the
@@ -84,11 +95,11 @@ addresses of its own pods. [`plexus observe`](cli.md#flows) reads them from ever
 
 ```console
 $ plexus observe plexus-e2e --port 8080
-TIME (UTC)    NODE            DIRECTION  SOURCE                      DESTINATION                PROTO  EVENT
-14:02:11.084  plexus-worker   egress     plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    SYN
-14:02:11.085  plexus-worker2  ingress    plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    SYN
-14:02:11.085  plexus-worker2  egress     plexus-e2e/server-b:8080    plexus-e2e/client-a:40312  TCP    SYN,ACK
-14:02:11.086  plexus-worker   egress     plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    FIN,ACK (5 packets, 412 bytes)
+TIME (UTC)    NODE            DIRECTION  SOURCE                      DESTINATION                PROTO  VERDICT    EVENT
+14:02:11.084  plexus-worker   egress     plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    forwarded  SYN
+14:02:11.085  plexus-worker2  ingress    plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    forwarded  SYN
+14:02:11.085  plexus-worker2  egress     plexus-e2e/server-b:8080    plexus-e2e/client-a:40312  TCP    forwarded  SYN,ACK
+14:02:11.086  plexus-worker   egress     plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    forwarded  FIN,ACK (5 packets, 412 bytes)
 ```
 
 `DIRECTION` is seen from the pod whose interface the packet crossed, so a connection between
@@ -97,9 +108,9 @@ reaches the server. Packets are counted as the kernel handles them, so a segment
 batch counts once, and bytes include the Ethernet header. Times are when the agent read the
 event, within milliseconds of the packet.
 
-What it does not show yet: traffic of host-network pods, IPv6, and verdicts other than
-forwarded (they come with NetworkPolicy). Flows live in memory, so an agent restart starts
-with none, and the next packets of existing connections show up as new flows.
+What it does not show yet: traffic of host-network pods and IPv6. Flows live in memory, so an
+agent restart starts with none, and the next packets of existing connections show up as new
+flows.
 
 When events arrive faster than the agent reads them, the ring buffer fills and the kernel
 drops the excess. The agent reads that count every second and adds it to
@@ -109,5 +120,7 @@ follower that cannot take a line for 10 seconds, such as a suspended
 `plexus observe --follow`, loses its stream so it cannot hold the agent.
 
 The observer needs Linux 6.6 or later and the agent's `BPF` capability. When it is off
-(`flows.enabled=false`) or cannot load, pods are unaffected, `plexus_flow_observer_up` is 0
-and `plexus observe` names the reason for that node.
+(`flows.enabled=false`), `plexus_flow_observer_up` is 0 and `plexus observe` says so for that
+node. With network policy off, an observer that cannot load leaves pods unaffected and
+`plexus observe` names the reason; with policy on, such an agent exits instead (see
+[network policy](network-policy.md)).

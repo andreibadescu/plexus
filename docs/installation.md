@@ -10,8 +10,11 @@
 - **Nodes on one L2 network**, so a node can reach another node's pod CIDR through that
   node's address (no overlay yet). Linux nodes with nftables and IPv4 forwarding enabled.
 - IPv4 only for now.
-- **Linux 6.6 or newer** for the flow observer (`plexus observe`). On older kernels pods are
-  networked as usual and the agent reports the observer unavailable.
+- **Linux 6.6 or newer and the BPF file system at `/sys/fs/bpf`** for network policy and the
+  flow observer. systemd mounts it on common distributions; kind nodes need the host's (see
+  below). Without them, an agent with `policy.enabled` (the default) exits and its node stays
+  `NotReady`. With `policy.enabled=false`, older kernels network pods as usual and the agent
+  reports the observer unavailable.
 
 Tested on kind (Kubernetes 1.37, containerd 2.3) on arm64 and amd64.
 
@@ -48,7 +51,11 @@ apiVersion: kind.x-k8s.io/v1alpha4
 networking:
   disableDefaultCNI: true
   podSubnet: 10.244.0.0/16
-nodes: [{role: control-plane}, {role: worker}, {role: worker}]
+# kind nodes have no BPF file system of their own; they share the host's.
+nodes:
+  - {role: control-plane, extraMounts: [{hostPath: /sys/fs/bpf, containerPath: /sys/fs/bpf}]}
+  - {role: worker, extraMounts: [{hostPath: /sys/fs/bpf, containerPath: /sys/fs/bpf}]}
+  - {role: worker, extraMounts: [{hostPath: /sys/fs/bpf, containerPath: /sys/fs/bpf}]}
 YAML
 kind create cluster --config kind.yaml
 kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/download/plexus.yaml
@@ -77,7 +84,8 @@ Each release also lists `SHA256SUMS` for its files.
 
 `helm upgrade` or `kubectl apply` with the new manifest. Agents roll one node at a time.
 Running pods keep their addresses: the agent keeps them in `/var/lib/plexus/ipam.json` on
-the node.
+the node. Network policies stay enforced while an agent is replaced: the programs and their
+maps are pinned in the BPF file system, and the new agent swaps in its programs atomically.
 
 ## Uninstall
 
@@ -86,11 +94,12 @@ helm uninstall plexus -n kube-system   # or: kubectl delete -f plexus.yaml
 ```
 
 The plugin and its configuration stay on the nodes, so existing pods keep working until they
-are replaced. To remove plexus from a node completely, after its pods are gone, run on it:
+are replaced, and so do the pinned policy programs on their interfaces. To remove plexus
+from a node completely, after its pods are gone, run on it:
 
 ```sh
 rm -f /etc/cni/net.d/05-plexus.conflist /opt/cni/bin/plexus
-rm -rf /var/lib/plexus /var/run/plexus
+rm -rf /var/lib/plexus /var/run/plexus /sys/fs/bpf/plexus
 nft delete table ip plexus
 ip route flush proto 112
 ```

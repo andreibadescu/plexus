@@ -8,7 +8,7 @@ plexus has three parts:
 - **`plexus-agent`**, a DaemonSet with one agent per node. It owns the node's pod addresses,
   answers the plugin over a unix socket, routes to the other nodes, masquerades traffic
   leaving the cluster, installs the plugin and its CNI configuration on the node, and
-  observes the pods' flows with eBPF.
+  enforces network policies and observes the pods' flows with eBPF.
 - **`plexus-api`**, the JSON protocol between the two: one request and one answer per
   connection on `/var/run/plexus/plexus.sock`.
 
@@ -78,47 +78,99 @@ starting without a network.
 
 The agent writes the CNI configuration last: after it knows the pod CIDR, has applied the
 masquerade rules, listens on its socket and has installed the plugin. A node becomes
-`Ready` only when pods can actually be wired.
+`Ready` only when pods can actually be wired: with network policy on, STATUS also waits
+until the datapath runs with every policy written.
+
+## Network policy
+
+```text
+ pod ──► from_pod (TCX ingress of plx…)              to_pod (TCX egress of plx…) ──► pod
+         the pod's egress rules, peer = destination   the pod's ingress rules, peer = source
+              │                                             │
+              ▼  IDENTITIES  address → identity (pods, Service IPs, the node = host)
+                 CIDRS       longest prefix → identity (every ipBlock and exception)
+                 POLICY      interface, identity, direction, protocol, port block → allowed
+                 CONNTRACK   interface, tuple → last seen (replies, later packets)
+                 ENDPOINTS   interface → the pod's address, isolation flags
+```
+
+- **Label identities.** Every distinct label set (a pod's labels, its namespace's labels and
+  the namespace) is one identity. Policies select by labels only, so the agent writes rules
+  per identity, not per address, and maps every pod address to its identity. Numbers are
+  local to each node: nothing on the wire carries them, since plexus routes pod addresses
+  unchanged. A number is never reused while an agent runs, and a new agent numbers above
+  those its maps already hold.
+- **Address blocks as prefixes.** Every `ipBlock` CIDR and exception is a prefix with an
+  identity. Prefixes nest or do not overlap, so an address's longest matching prefix decides
+  which blocks contain it, and a rule for a block lists the prefixes inside it and outside
+  its exceptions. Pod addresses are looked up as pods and as prefixes.
+- **One decision per connection.** The program on the pod's interface drops packets the pod
+  sends from another address, passes packets that match `CONNTRACK` (replies and later
+  packets of an allowed connection, and ICMP errors about one), passes traffic to and from
+  the node, and otherwise looks up the peer's identities in `POLICY`: its pod or Service
+  identity, its prefix and "any". `POLICY` is a longest-prefix-match trie whose keys end with
+  the protocol and the port in network order, so one entry covers every protocol, every port
+  of one, or an aligned block of a range. An allowed packet is recorded in `CONNTRACK`.
+- **Services before NAT.** Egress is decided where the pod sends, before kube-proxy rewrites
+  a cluster IP, so each Service's cluster IP has an identity, allowed for a port when the
+  rules allow every ready backend of it. Ingress is decided after kube-proxy, on the real
+  client and port.
+- **No gaps.** The plugin's ADD asks the agent to `attach` after wiring a pod; the agent writes
+  the pod's rules, attaches the programs and only then answers, so containers start
+  isolated. Changes in pods, namespaces, policies, Services or endpoint slices are gathered
+  for 200 ms, recomputed and written as a difference: new rules first, then identities and
+  isolation flags, then removals.
+- **Pinned.** With policy on, the maps live under `/sys/fs/bpf/plexus/NODE/v1` and the TCX
+  links under `.../links`. A restarting or missing agent leaves the last policies in force; a
+  new one loads its programs against the same maps, writes the difference once its caches are
+  synced and swaps the program of each link atomically (`bpf_link_update`). An agent that
+  cannot load or pin them exits, so its node goes `NotReady` rather than start pods
+  unprotected.
 
 ## The flow observer
 
 ```text
  pod netns          host side plx… (both TCX hooks)              agent
- eth0  ───────────► ingress: flow_from_pod ──┐                  ring buffer reader
-       ◄─────────── egress:  flow_to_pod  ───┤ LRU flow table   → recent flows (1,024)
-                                             └► ring buffer ───► followers, plexus observe
+ eth0  ───────────► ingress: from_pod ──┐                       ring buffer reader
+       ◄─────────── egress:  to_pod  ───┤ LRU flow table        → recent flows (1,024)
+                                        └► ring buffer ────────► followers, plexus observe
 ```
 
-- **Two traffic-control programs per pod interface** (`crates/plexus-agent/bpf/datapath.bpf.c`,
-  C compiled with clang, MIT OR GPL-2.0). They parse Ethernet, IPv4 and the TCP, UDP or ICMP
-  header, look the flow up in an LRU hash table (16,384 flows) and write a 40-byte event to a
+- **The same two traffic-control programs per pod interface** that enforce network policy
+  (`crates/plexus-agent/bpf/datapath.bpf.c`, C compiled with clang, MIT OR GPL-2.0). They
+  parse Ethernet, IPv4 and the TCP, UDP, SCTP or ICMP header once, decide, then look the flow
+  up in an LRU hash table (16,384 flows) and write a 40-byte event with the verdict to a
   256 KiB ring buffer for a new flow, a flow silent for 30 seconds, or a TCP SYN, FIN or RST
-  the flow has not reported. They always return `TCX_NEXT`: packets continue unchanged.
-  Frames that still carry a VLAN tag and TCP headers shorter than 20 bytes are skipped.
-  Events dropped on a full ring buffer are counted per CPU and read every second.
-- **Links the agent holds.** The agent loads the programs with aya and attaches them through
-  TCX links (Linux 6.6+), found through netlink link events and re-listed at every resync.
-  When the agent stops, its links close and the kernel detaches the programs, so nothing is
-  left running that nobody reads.
+  the flow has not reported. Observing never changes a packet. Frames that still carry a VLAN
+  tag and TCP headers shorter than 20 bytes are not observed. Events dropped on a full ring
+  buffer are counted per CPU and read every second. Load-time switches turn observation and
+  enforcement on or off, and the verifier removes the code that is off.
+- **Links.** The agent loads the programs with aya and attaches them through TCX links
+  (Linux 6.6+), found through netlink link events and re-listed at every resync. With policy
+  off, the agent holds the links: when it stops, the kernel detaches the programs, so nothing
+  is left running that nobody reads. With policy on, the links are pinned (above).
 - **To the CLI.** The agent reads the ring buffer on a thread woken by the kernel, names its
   own pods' addresses, keeps the last 1,024 flows and streams them, as JSON lines, to
   `plexus-agent observe` over its socket, ending a stream whose client cannot take a line for
   10 seconds. The CLI runs that command in each agent pod and names the remaining addresses
   from the agents' inventories.
-- **Isolated failures.** The observer starts after the agent serves the plugin. If it cannot
-  load or attach, the agent logs why, reports it to flow requests and to
-  `plexus_flow_observer_up`, and carries on. Addresses, routes and readiness never depend on
-  it.
+- **Isolated failures.** With policy off, if the observer cannot load or attach, the agent
+  logs why, reports it to flow requests and to `plexus_flow_observer_up`, and carries on.
+  Addresses, routes and readiness never depend on it.
 
 ## Security
 
 - The agent runs as root, because it writes the node's CNI directories. It drops every
-  capability except `NET_ADMIN` (routes, nftables, attaching programs) and `BPF` (loading the
-  flow observer), has a read-only root filesystem, no privilege escalation and the default
-  seccomp profile. It can only read Nodes from the API.
-- The flow observer reads packet headers up to the ports and TCP flags, never payloads. Its
-  maps are not pinned, so no other process can open them. Flows are visible to whoever may
-  exec into the agent pods.
+  capability except `NET_ADMIN` (routes, nftables, attaching programs) and `BPF` (loading
+  them), has a read-only root filesystem, no privilege escalation and the default seccomp
+  profile. From the API it reads Nodes, and with policy on pods, namespaces, network
+  policies, Services and endpoint slices; it writes nothing.
+- The programs read packet headers up to the ports and TCP flags, never payloads. The pinned
+  policy maps and links are in a root-only directory of the BPF file system; the flow maps
+  are not pinned, so no other process can open them. Flows are visible to whoever may exec
+  into the agent pods.
+- A pod's packets with a source address other than its own are dropped, so no pod can take
+  another's identity.
 - The socket is mode 0600 in a 0700 directory. The plugin, run by the container runtime as
   root, is the only client.
 - Images are built from static musl binaries on Alpine, scanned with Trivy, signed with
@@ -131,6 +183,6 @@ masquerade rules, listens on its socket and has installed the plugin. A node bec
 | Pod wiring | routed veth, static gateway neighbour | routed veth, eBPF |
 | Between nodes | native routing | native routing or VXLAN/Geneve |
 | Services | kube-proxy | eBPF kube-proxy replacement |
-| NetworkPolicy | not yet (roadmap: eBPF, label identities) | eBPF, identities |
-| Visibility | Prometheus metrics, eBPF flow events (`plexus observe`) | Hubble flows and metrics |
+| NetworkPolicy | eBPF, node-local label identities, Service backends resolved before NAT | eBPF, cluster-wide identities, its own Service load balancing |
+| Visibility | Prometheus metrics, eBPF flow events with verdicts (`plexus observe`) | Hubble flows and metrics |
 | IPAM | per-node CIDR from Kubernetes | several modes |

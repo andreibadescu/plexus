@@ -12,7 +12,11 @@ route sync, and exits 1 when a node is not fully served.
   the agent's logs. An agent waiting with `waiting for the node's pod CIDR` means the
   controller manager allocates no pod CIDRs (`--allocate-node-cidrs`).
 - **`the plexus agent is not available`**: the configuration exists, but the agent is not
-  running or not answering on its socket.
+  running or not answering on its socket, or, with network policy on, its datapath is not
+  running yet. An agent that exits with `network policies cannot be enforced on this node`
+  lacks Linux 6.6, the `BPF` capability or the BPF file system at `/sys/fs/bpf` (kind nodes
+  need the host's, see [installation](installation.md#try-it-on-kind)); the rest of its log
+  line says which. Fix that, or set `policy.enabled=false`.
 
 ## Pods stay in ContainerCreating
 
@@ -20,7 +24,7 @@ route sync, and exits 1 when a node is not fully served.
 
 | Code | Meaning | What to check |
 | --- | --- | --- |
-| 11 | The agent is not running on the node | The agent's pod and logs on that node |
+| 11 | The agent is not running on the node, or could not attach the datapath yet | The agent's pod and logs on that node; a pod the agent's caches do not know yet (`refusing to attach`) |
 | 50 | STATUS: the agent is not available | Same as 11 |
 | 100 | No address left in the node's pod CIDR | `plexus_ipam_allocated_addresses`; a bigger node CIDR (`--node-cidr-mask-size`) |
 | 101 | Creating or removing interfaces or routes failed | The details in the event; the node's kernel log |
@@ -39,6 +43,23 @@ ip route show proto 113   # one /32 per local pod
 Missing routes mean the agent can't see the other nodes' pod CIDRs or addresses, or fails to
 sync (`plexus_route_syncs_total{result="error"}`). If the routes exist, check that the nodes
 can reach each other directly: native routing needs one L2 network.
+
+## A network policy refuses or allows the wrong traffic
+
+```sh
+plexus observe NAMESPACE --verdict dropped   # what policies dropped, and on which side
+kubectl describe networkpolicy -n NAMESPACE  # how Kubernetes read the policy
+```
+
+A connection is refused on the node of the pod whose policy refused it: `ingress` on the
+server's node, `egress` on the client's. Common causes: an egress policy without DNS (allow
+UDP and TCP 53 to the cluster DNS pods), a selector that misses the namespace
+(`kubernetes.io/metadata.name` selects one by name), a Service with one backend the rules
+refuse, or traffic from another node's address, such as NodePort traffic, which only
+`ipBlock` rules or rules for every peer match. Connections allowed before a policy change
+stay allowed while they are active. `plexus_policy_syncs_total{result="error"}` rising means
+the agent cannot write its maps; its log says why. [Network policy](network-policy.md) lists
+what is supported.
 
 ## Pods can't reach the outside
 
@@ -60,8 +81,9 @@ the reason, also in the agent's log (`flow observer unavailable`):
 - **A verifier error**: the kernel rejected the programs; please report it with the kernel
   version.
 
-`plexus_flow_interfaces` should equal the number of `plx…` interfaces on the node. Pod
-networking never depends on the observer.
+`plexus_flow_interfaces` should equal the number of `plx…` interfaces on the node. With
+network policy off, pod networking never depends on the observer; with it on, an agent whose
+programs cannot load exits instead (see [Nodes stay NotReady](#nodes-stay-notready)).
 
 `plexus observe --follow` printing `the agent ended the stream` for a node after the CLI was
 suspended or stuck: the agent ends a stream whose client takes no data for 10 seconds, and
@@ -74,5 +96,6 @@ up in `plexus_flow_events_lost_total`, and a frame with a VLAN tag is never obse
 cat /var/lib/plexus/ipam.json          # addresses held, by container and pod
 ls -l /opt/cni/bin/plexus /etc/cni/net.d/05-plexus.conflist
 ip -d link show type veth              # one plx… interface per pod
+ls /sys/fs/bpf/plexus/NODE             # pinned policy maps (v1) and links
 curl -s localhost:9965/metrics         # the agent's metrics
 ```

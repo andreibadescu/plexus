@@ -8,10 +8,10 @@
 A Kubernetes CNI written in Rust.
 Overview: [stack.andreibadescu.com/cni](https://stack.andreibadescu.com/cni).
 
-plexus gives every pod an address, connects pods across nodes, and shows the flows pods make
-through eBPF programs on their interfaces. Network policy in eBPF comes next. It is small
-enough to read in a weekend: about 6,000 lines of Rust with its tests and 200 lines of eBPF C,
-and every design choice written down with its trade-offs.
+plexus gives every pod an address, connects pods across nodes, and enforces NetworkPolicy and
+shows the flows pods make through eBPF programs on their interfaces. It is small enough to read
+in a weekend: about 9,500 lines of Rust with its tests and 600 lines of eBPF C, and every
+design choice written down with its trade-offs.
 
 ```sh
 kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/download/plexus.yaml
@@ -25,16 +25,19 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
 - **Safe by construction.** One agent per node owns its addresses and saves them atomically.
   It refuses to start on state it can't trust. Failed operations roll back. Nodes report
   `NotReady` while the agent is down instead of starting pods without a network.
+- **NetworkPolicy in eBPF.** Pod and namespace selectors, address blocks, named ports and
+  ranges, ingress and egress, decided by label identities with a few map lookups per new
+  connection. Stateful, enforced from a pod's first packet, and kept in force while the agent
+  restarts.
 - **Flow visibility.** eBPF programs on every pod interface report new connections, TCP
-  handshakes and closes with pod names. `plexus observe` shows them from every node or
-  follows them live. They never change or drop a packet, and pod networking never depends
-  on them.
+  handshakes and closes with pod names, and whether a policy dropped them. `plexus observe`
+  shows them from every node or follows them live.
 - **Operable.** A `plexus` CLI for status, endpoints, routes and flows. Prometheus metrics,
   JSON logs, health probes, and a Helm chart with a validated schema and documented defaults.
 - **Supply chain.** Multi-architecture images (amd64, arm64) from static binaries, scanned
   with Trivy, signed with cosign, with SBOMs. Dependencies are pinned and at least 7 days old.
-- **Tested for real.** Every push runs the end-to-end test on a three-node cluster: 29
-  checks, from "pods on different nodes connect" to "a connection is observed on both nodes".
+- **Tested for real.** Every push runs the end-to-end test on a three-node cluster: 47
+  checks, from "pods on different nodes connect" to "policy holds while the agent is away".
 
 ## How it works
 
@@ -49,12 +52,12 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
 | Part | Role |
 | --- | --- |
 | `plexus-cni` | The plugin the container runtime runs for each pod: creates the veth pair, the pod's /32 address, its link-local gateway and the node's route to it. Stateless. |
-| `plexus-agent` | A DaemonSet: owns each node's pod addresses, answers the plugin over a unix socket, routes between nodes, masquerades, observes flows with eBPF, exports metrics, installs the plugin. |
+| `plexus-agent` | A DaemonSet: owns each node's pod addresses, answers the plugin over a unix socket, routes between nodes, masquerades, enforces network policies and observes flows with eBPF, exports metrics, installs the plugin. |
 | `plexus-api` | The small JSON protocol between them. |
 | `plexus` | The CLI: reads every agent through the Kubernetes API. |
 
-More: [architecture](docs/architecture.md), including packet walks, the flow observer and a
-comparison with Cilium.
+More: [architecture](docs/architecture.md), including packet walks, network policy, the flow
+observer and a comparison with Cilium.
 
 ## Install
 
@@ -87,7 +90,8 @@ plexus-worker         ready  0.2.0    10.244.1.0/24  2/253      2       ok, 12s 
 | [Installation](docs/installation.md) | Requirements, kubectl, Helm, kind, verifying signatures, upgrades |
 | [Configuration](docs/configuration.md) | Every setting with its default |
 | [CLI](docs/cli.md) | `plexus status`, `endpoints`, `routes`, `observe`: install and permissions |
-| [Architecture](docs/architecture.md) | Datapath, addresses, failure handling, security, Cilium comparison |
+| [Network policy](docs/network-policy.md) | What is enforced, examples, seeing drops, limits |
+| [Architecture](docs/architecture.md) | Datapath, addresses, network policy, failure handling, security, Cilium comparison |
 | [Observability](docs/observability.md) | Metrics, scraping, queries, logs, flows |
 | [Troubleshooting](docs/troubleshooting.md) | NotReady nodes, stuck pods, CNI error codes, inspecting a node |
 | [Development](docs/development.md) | Building, checks, the test cluster, releasing |
@@ -100,8 +104,8 @@ plexus-worker         ready  0.2.0    10.244.1.0/24  2/253      2       ok, 12s 
 | Distribution: Helm, manifest, signed multi-arch images, metrics, settings, docs | done |
 | `plexus` CLI: status, endpoints, routes | done |
 | Flow observer in eBPF: `plexus observe` | done |
-| NetworkPolicy in eBPF with label identities | next |
-| kube-proxy replacement in eBPF | planned |
+| NetworkPolicy in eBPF with label identities | done |
+| kube-proxy replacement in eBPF | next |
 | Overlay (VXLAN/Geneve) and WireGuard encryption | planned |
 | BGP | planned |
 
