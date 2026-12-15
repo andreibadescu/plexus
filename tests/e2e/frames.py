@@ -6,6 +6,10 @@ Usage: frames.py INTERFACE KIND PORT [COUNT]
   syn     a well-formed TCP SYN from 192.0.2.1:PORT to 192.0.2.2:80
   short   the same SYN with a data offset of 4, a header claiming 16 bytes
   tagged  the same SYN behind an 802.1Q tag (VLAN 100)
+  cut     a UDP packet from 192.0.2.1:PORT to 192.0.2.2:9 whose total length ends after 2 bytes
+          of its header; the frame carries the rest of the header after the packet's end
+  tinyfrag  the first fragment of the SYN, holding only 8 bytes of its TCP header
+  laterfrag the SYN's second fragment, the rest of its TCP header at offset 8
   flood   COUNT UDP packets from 192.0.2.1 to 192.0.2.2:9, from source port PORT upwards,
           each a new flow
 
@@ -40,8 +44,13 @@ def checksum(data):
     return ~total & 0xFFFF
 
 
-def ipv4(protocol, payload, src=SRC, dst=DST):
-    header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 0, 0, 64, protocol, 0, src, dst)
+MORE_FRAGMENTS = 0x2000
+
+
+def ipv4(protocol, payload, src=SRC, dst=DST, total=None, fragment=0, ident=0):
+    """An IPv4 packet; total overrides its total length, fragment holds flags and offset."""
+    length = 20 + len(payload) if total is None else total
+    header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, length, ident, fragment, 64, protocol, 0, src, dst)
     return header[:10] + struct.pack("!H", checksum(header)) + header[12:] + payload
 
 
@@ -89,6 +98,12 @@ def main():
         frames = [ethernet(ipv4(6, tcp_syn(port, 4)))]
     elif kind == "tagged":
         frames = [ethernet(ipv4(6, tcp_syn(port, 5)), vlan=100)]
+    elif kind == "cut":
+        frames = [ethernet(ipv4(17, udp(port), total=20 + 2))]
+    elif kind == "tinyfrag":
+        frames = [ethernet(ipv4(6, tcp_syn(port, 5)[:8], fragment=MORE_FRAGMENTS, ident=port))]
+    elif kind == "laterfrag":
+        frames = [ethernet(ipv4(6, tcp_syn(port, 5)[8:], fragment=1, ident=port))]
     elif kind == "flood":
         frames = (ethernet(ipv4(17, udp(port + i))) for i in range(count))
     else:

@@ -26,6 +26,7 @@ fail() { echo "FAIL | $1 | $2" >&2; exit 1; }
 cleanup() {
     docker rm -f plexus-e2e-echo >/dev/null 2>&1 || true
     docker exec "$w1" ip netns del plexus-e2e-ghost >/dev/null 2>&1 || true
+    docker exec "$w1" ip netns del plexus-e2e-unnamed >/dev/null 2>&1 || true
     if [ "$policy_off" = true ]; then
         k -n kube-system set env ds/plexus-agent -c agent PLEXUS_POLICY=true >/dev/null 2>&1 || true
     fi
@@ -148,7 +149,8 @@ k -n kube-system wait --for=condition=Ready pod -l k8s-app=kube-dns --timeout=18
 echo "== Workloads"
 k delete namespace "$ns" "$other" --ignore-not-found --wait=true >/dev/null
 k create namespace "$ns" >/dev/null
-# server NAME NODE: agnhost netexec answering HTTP on TCP 8080 ("http") and UDP 8081 ("udp").
+# server NAME NODE: agnhost netexec answering HTTP on TCP 8080 ("http"), UDP 8081 ("udp") and
+# SCTP 8082 ("sctp").
 server() {
     k apply -f - >/dev/null <<YAML
 apiVersion: v1
@@ -163,8 +165,9 @@ spec:
   containers:
     - name: main
       image: $agnhost
-      args: ["netexec", "--http-port=8080", "--udp-port=8081"]
-      ports: [{name: http, containerPort: 8080}, {name: udp, containerPort: 8081, protocol: UDP}]
+      args: ["netexec", "--http-port=8080", "--udp-port=8081", "--sctp-port=8082"]
+      ports: [{name: http, containerPort: 8080}, {name: udp, containerPort: 8081, protocol: UDP},
+              {name: sctp, containerPort: 8082, protocol: SCTP}]
 ---
 apiVersion: v1
 kind: Service
@@ -323,6 +326,25 @@ tagged=$(crafted 40003)
 [ -z "$tagged" ] || fail "Tagged frames are not reported" "the tagged SYN was observed: $tagged"
 pass "Tagged frames are not reported" "on $client_if ($w1): no flow for the SYN behind 802.1Q tag 100 from 192.0.2.1:40003"
 
+# No policy isolates client-a yet, so only a cut-short header can be dropped here.
+drops_in() { metric "$w1" 'plexus_policy_drops_total{direction="ingress"}'; }
+cut_before=$(drops_in)
+frames cut 40004
+frames tinyfrag 40005
+frames laterfrag 40006
+frames syn 40007
+marker_seen() { [ "$(crafted 40007)" = "ingress SYN" ]; }
+retry 20 marker_seen || fail "A cut-short transport header is dropped" "the well-formed SYN from 192.0.2.1:40007 was not observed: $(crafted 40007)"
+two_dropped() { [ "$(drops_in)" -ge $((${cut_before:-0} + 2)) ]; }
+retry 10 two_dropped || fail "A cut-short transport header is dropped" "ingress drops on $w1 $cut_before -> $(drops_in)"
+sleep 2 # the counters are read every second: a third drop would show by now
+cut_after=$(drops_in)
+cut_flows=$(crafted 40004)$(crafted 40005)$(crafted 40006)
+if [ "$cut_after" != $((${cut_before:-0} + 2)) ] || [ -n "$cut_flows" ]; then
+    fail "A cut-short transport header is dropped" "ingress drops on $w1 $cut_before -> $cut_after (2 expected); flows: $cut_flows"
+fi
+pass "A cut-short transport header is dropped" "on $client_if ($w1), no policy: the UDP packet ending 2 bytes into its header, the rest of a header after it (192.0.2.1:40004), and the TCP first fragment with 8 header bytes (:40005) raised ingress drops $cut_before -> $cut_after and showed no flow; the later fragment (:40006) went uncounted"
+
 # Pause w1's agent so the ring buffer (about 5,400 events) overflows, then time the metric.
 ms() { date +%s%3N; }
 lost_before=$(metric "$w1" plexus_flow_events_lost_total)
@@ -365,7 +387,10 @@ reaches() { [ "$(fetch "$1" "$2")" != "(no answer)" ]; }
 # isolated DIRECTION COUNT: the agent on w1 isolates COUNT pods for DIRECTION.
 isolated() { [ "$(metric "$w1" "plexus_policy_isolated_pods{direction=\"$1\"}")" = "$2" ]; }
 outsider_refused() { [ "$(k -n "$other" exec outsider -- wget -qO- -T 3 "$1" 2>/dev/null || echo "(no answer)")" = "(no answer)" ]; }
+# sctp_connects POD HOST: an SCTP association to HOST:8082 is established within 3 seconds.
+sctp_connects() { k -n "$ns" exec "$1" -- /agnhost connect "$2:8082" --protocol=sctp --timeout=3s >/dev/null 2>&1; }
 [ "$(udp_probe client-a "$w1" "$sa" 8081)" = answered ] || fail "Named ports and protocols are honoured" "server-a's UDP 8081 does not answer without a policy"
+sctp_connects client-a "$sa" || fail "SCTP ports are honoured" "no SCTP association to server-a:8082 without a policy (does the kernel have the sctp module?)"
 
 policy deny-server-a '  podSelector: {matchLabels: {app: server-a}}
   policyTypes: [Ingress]'
@@ -398,6 +423,7 @@ pass "Ingress is allowed by pod and namespace labels" "from role=client in team=
 udp=$(udp_probe client-a "$w1" "$sa" 8081)
 [ "$udp" = timeout ] || fail "Named ports and protocols are honoured" "UDP 8081 under a TCP http-only rule: $udp"
 pass "Named ports and protocols are honoured" "only TCP port \"http\" allowed: client-a reached TCP 8080; UDP 8081 timed out (it answered before the policy)"
+! sctp_connects client-a "$sa" || fail "SCTP ports are honoured" "SCTP 8082 associated under a TCP http-only rule"
 isolated=$(metric "$w1" 'plexus_policy_isolated_pods{direction="ingress"}')
 rules=$(metric "$w1" plexus_policy_rules)
 syncs=$(metric "$w1" 'plexus_policy_syncs_total{result="ok"}')
@@ -406,6 +432,13 @@ if [ "$isolated" != 1 ] || [ "${rules:-0}" -le 0 ] || [ "${syncs:-0}" -le 0 ] ||
     fail "Policy metrics are exposed" "isolated $isolated, rules $rules, syncs $syncs, ingress drops $drops_before -> $drops_after"
 fi
 pass "Policy metrics are exposed" "$w1 /metrics: $syncs ok syncs, $isolated pod isolated for ingress, $rules rules, ingress drops $drops_before -> $drops_after"
+
+policy deny-server-a '  podSelector: {matchLabels: {app: server-a}}
+  policyTypes: [Ingress]
+  ingress: [{from: [{podSelector: {matchLabels: {role: client}}}], ports: [{protocol: SCTP, port: 8082}]}]'
+retry 20 sctp_connects client-a "$sa" || fail "SCTP ports are honoured" "no SCTP association to server-a:8082 under a rule for it"
+refused client-a "http://$sa:8080/hostname" || fail "SCTP ports are honoured" "TCP 8080 answered under an SCTP-only rule"
+pass "SCTP ports are honoured" "only TCP port \"http\" allowed: client-a's SCTP association to $sa:8082 failed (it associated before the policy); only SCTP 8082 allowed: it associated, and TCP 8080 got no answer"
 
 policy deny-server-a '  podSelector: {matchLabels: {app: server-a}}
   policyTypes: [Ingress]
@@ -511,6 +544,22 @@ if [ "$code" != 11 ] || [ "$leftover" != 0 ] || [ "$(plx_links "$w1")" != "$link
     fail "ADD fails until the datapath is attached" "ADD for an unknown pod: $ghost; leases left: $leftover; pod interfaces $links_before -> $(plx_links "$w1")"
 fi
 pass "ADD fails until the datapath is attached" "ADD for plexus-e2e/ghost, unknown to the API: CNI error $code, no lease or interface left on $w1"
+
+unnamed=$(docker exec "$w1" sh -c 'ip netns del plexus-e2e-unnamed 2>/dev/null; ip netns add plexus-e2e-unnamed
+echo "{\"cniVersion\":\"1.1.0\",\"name\":\"plexus\",\"type\":\"plexus\"}" |
+    CNI_COMMAND=ADD CNI_CONTAINERID=plexus-e2e-unnamed CNI_NETNS=/var/run/netns/plexus-e2e-unnamed CNI_IFNAME=eth0 \
+    CNI_PATH=/opt/cni/bin /opt/cni/bin/plexus
+echo " exit=$?"
+ip netns del plexus-e2e-unnamed' 2>/dev/null)
+cni_field() { echo "$unnamed" | python3 -c 'import json, sys; print(json.JSONDecoder().raw_decode(sys.stdin.read())[0].get(sys.argv[1]))' "$1" 2>/dev/null || echo none; }
+code=$(cni_field code)
+msg=$(cni_field msg)
+leftover=$(docker exec "$w1" sh -c 'grep -c plexus-e2e-unnamed /var/lib/plexus/ipam.json || true')
+if [ "$code" != 102 ] || [ "$leftover" != 0 ] || [ "$(plx_links "$w1")" != "$links_before" ] ||
+    echo "$unnamed" | grep -q ' exit=0' || ! echo "$msg" | grep -q K8S_POD_NAME; then
+    fail "ADD without the pod's name is refused" "ADD without CNI_ARGS: $unnamed; leases left: $leftover; pod interfaces $links_before -> $(plx_links "$w1")"
+fi
+pass "ADD without the pod's name is refused" "ADD without CNI_ARGS, policy on: CNI error $code ($msg), no lease or interface left on $w1"
 
 # Kept for the checks below: server-a refuses new connections while the agents change.
 policy deny-server-a '  podSelector: {matchLabels: {app: server-a}}
