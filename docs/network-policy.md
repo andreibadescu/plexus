@@ -107,3 +107,7 @@ Linux 6.6 or later, the agent's `BPF` capability and the BPF file system mounted
 `/sys/fs/bpf` (systemd mounts it on common distributions; kind nodes need the host's, see
 [installation](installation.md#try-it-on-kind)). With `policy.enabled=false` the agent
 removes the pinned programs at its next start and policies have no effect.
+
+Each agent caches every pod, namespace, network policy, Service and endpoint slice in the
+cluster. On large clusters, raise `resources.limits.memory` (128 MiB by default) if agents are
+killed for memory.
