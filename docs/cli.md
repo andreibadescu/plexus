@@ -1,7 +1,7 @@
 # The plexus CLI
 
 `plexus` shows what every node's agent knows: readiness, version, pod CIDR, address pool usage,
-the pods' addresses and the routes between nodes.
+the pods' addresses, the routes between nodes and the flows the pods make.
 
 ## Install
 
@@ -45,16 +45,47 @@ plexus-control-plane  10.244.1.0/24  172.18.0.4
 | `plexus status` | Every node's agent. Exits 1 if any node has no ready agent or its routes haven't synced successfully, so scripts and CI can use it. |
 | `plexus endpoints [NAMESPACE]` | Pods with their address, node and the host side of their veth (`ip link show <interface>` on the node). |
 | `plexus routes` | The routes each node keeps to the other nodes' pod CIDRs. |
+| `plexus observe [NAMESPACE[/POD]]` | Recent flows on every node, newest last, or new ones with `--follow`. See [Flows](#flows). |
 | `plexus version` | The CLI's version and every agent's (`--client` for the CLI's only). |
 
 Every command takes `-o json`, `--context` (a kubeconfig context) and `--namespace` (where
 plexus is installed, default `kube-system`, or `PLEXUS_NAMESPACE`).
 
+## Flows
+
+```console
+$ plexus observe plexus-e2e/client-a --protocol tcp --port 8080
+TIME (UTC)    NODE            DIRECTION  SOURCE                      DESTINATION                PROTO  EVENT
+14:02:11.084  plexus-worker   egress     plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    SYN
+14:02:11.085  plexus-worker2  ingress    plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    SYN
+14:02:11.086  plexus-worker   egress     plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    FIN,ACK (5 packets, 412 bytes)
+
+$ plexus observe kube-system --follow
+plexus: following flows on 3 nodes; Ctrl-C to stop
+```
+
+| Option | Effect |
+| --- | --- |
+| `NAMESPACE` or `NAMESPACE/POD` | Only flows with a pod of that namespace, or that pod, at either end. |
+| `--protocol tcp\|udp\|icmp` | Only that protocol. |
+| `--port N` | Only flows with port N at either end. |
+| `--last N` | How many recent flows to show (default 20). Each node keeps its last 1,024. |
+| `-f`, `--follow` | Print new flows as they happen, until Ctrl-C. |
+| `-o json` | Flows as JSON: an array, or one object per line with `--follow`. |
+
+Each row is one flow event, observed on a pod's interface: `egress` when the pod sent it,
+`ingress` when it received it. `EVENT` is the packet's TCP flags, an ICMP message or `new`,
+and for a TCP state change after the first packet the flow's packets and bytes so far.
+Addresses plexus assigned are shown as `namespace/pod`. [Observability](observability.md#flows)
+explains what is reported. The command exits 1 if a node's flows could not be read, and says
+why on stderr.
+
 ## How it works and what it needs
 
 The CLI uses your kubeconfig, like kubectl. It lists nodes and the agent pods, then runs
-`plexus-agent inventory` inside each ready agent pod (as `kubectl exec` would). That command
-asks the agent over its root-only socket, so the agents open no port for the CLI.
+`plexus-agent inventory` inside each ready agent pod (as `kubectl exec` would), and for flows
+`plexus-agent observe`. These commands ask the agent over its root-only socket, so the agents
+open no port for the CLI.
 
 Permissions needed: `list` on nodes, `list` on pods and `create` on `pods/exec` in the plexus
 namespace. Cluster administrators have them.

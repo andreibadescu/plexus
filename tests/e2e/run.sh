@@ -13,6 +13,8 @@ w1=plexus-worker
 w2=plexus-worker2
 passed=0
 agent_patched=false
+caps_patched=false
+follower=
 
 k() { kubectl --context kind-plexus "$@"; }
 pass() { passed=$((passed + 1)); echo "PASS | $1 | $2"; }
@@ -20,6 +22,10 @@ fail() { echo "FAIL | $1 | $2" >&2; exit 1; }
 
 cleanup() {
     docker rm -f plexus-e2e-echo >/dev/null 2>&1 || true
+    [ -z "$follower" ] || kill "$follower" 2>/dev/null || true
+    if [ "$caps_patched" = true ]; then
+        k -n kube-system patch ds plexus-agent --type json -p "$restore_caps" >/dev/null 2>&1 || true
+    fi
     if [ "$agent_patched" = true ]; then
         k -n kube-system patch ds plexus-agent --type json \
             -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector"}]' >/dev/null 2>&1 || true
@@ -49,6 +55,13 @@ fetch() { k -n "$ns" exec "$1" -- wget -qO- -T 5 "$2" || echo "(no answer)"; }
 plx_links() { docker exec "$1" ip -o link show | grep -c ': plx' || true; }
 leased() { docker exec "$1" cat /var/lib/plexus/ipam.json | grep -q "\"ip\": \"$2\""; }
 agents_gone() { [ -z "$(k -n kube-system get pods -l app.kubernetes.io/name=plexus-agent -o name)" ]; }
+metric() { docker exec "$1" curl -sf "http://localhost:9965/metrics" | awk -v m="$2" '$1 == m { print $2 }'; }
+# Every pod interface on the node is observed.
+observed_all() { [ "$(metric "$1" plexus_flow_interfaces)" = "$(plx_links "$1")" ] && [ "$(metric "$1" plexus_flow_observer_up)" = 1 ]; }
+# plexus observe table rows: TIME NODE DIRECTION SOURCE DESTINATION PROTO EVENT...
+observe_to() { "$cli" observe "$ns" --protocol tcp --port "$2" --last 1000 2>/dev/null | awk -v dst="$1" 'NR > 1 && $5 == dst'; }
+caps() { printf '[{"op":"replace","path":"/spec/template/spec/containers/0/securityContext/capabilities/add","value":%s}]' "$1"; }
+restore_caps=$(caps '["NET_ADMIN","BPF"]')
 
 # pod NAME NODE ARGS: an agnhost pod pinned to NODE.
 pod() {
@@ -103,6 +116,9 @@ YAML
 k -n "$ns" wait --for=condition=Ready pod --all --timeout=180s >/dev/null
 
 echo "== Checks"
+for n in "$cp" "$w1" "$w2"; do
+    retry 60 observed_all "$n" || fail "Pods connect while observed" "$n observes $(metric "$n" plexus_flow_interfaces) of $(plx_links "$n") pod interfaces"
+done
 for p in server-a:$w1 server-b:$w2 client-a:$w1; do
     name=${p%%:*} node=${p#*:} ip=$(pod_ip "${p%%:*}") cidr=$(node_cidr "${p#*:}")
     in_cidr "$ip" "$cidr" || fail "Pod gets an address from its node's CIDR" "$name $ip not in $node $cidr"
@@ -183,6 +199,44 @@ if [ "$routes_rows" -ne 6 ] || [ "$via" != "$(node_ip "$w2")" ]; then
 fi
 pass "The CLI lists routes" "6 routes; $w1 reaches $(node_cidr "$w2") via $via"
 
+echo "== Flows"
+sb=$ns/server-b:8080
+fetch client-a "http://$(pod_ip server-b):8080/hostname" >/dev/null
+# The newest SYN client-a sent to server-b, and the same connection arriving on server-b's node.
+syn_seen() {
+    rows=$(observe_to "$sb" 8080)
+    src=$(echo "$rows" | awk -v n="$w1" -v c="$ns/client-a:" '$2 == n && $3 == "egress" && index($4, c) == 1 && $7 == "SYN" { s = $4 } END { print s }')
+    [ -n "$src" ] && echo "$rows" | awk -v n="$w2" -v s="$src" '$2 == n && $3 == "ingress" && $4 == s && $7 == "SYN" { ok = 1 } END { exit !ok }'
+}
+retry 20 syn_seen || fail "A connection between pods on different nodes is observed on both nodes" "rows to $sb: $(observe_to "$sb" 8080 | tail -5)"
+pass "A connection between pods on different nodes is observed on both nodes" "$src -> $sb: SYN egress on $w1 and ingress on $w2"
+
+fin_seen() {
+    fin=$(observe_to "$sb" 8080 | awk -v n="$w1" -v s="$src" '$2 == n && $3 == "egress" && $4 == s && $7 ~ /^FIN/ && $8 ~ /^\([0-9]+$/ && $10 > 0 { print $7, $8, $9, $10, $11 }' | tail -1)
+    [ -n "$fin" ]
+}
+retry 20 fin_seen || fail "The end of a connection is reported" "no FIN with counts for $src"
+pass "The end of a connection is reported" "$src -> $sb on $w1: $fin"
+
+"$cli" observe "$ns" --protocol tcp --follow > "$dir/follow.out" 2> "$dir/follow.err" &
+follower=$!
+following() { grep -q 'following flows on 3 nodes' "$dir/follow.err"; }
+retry 30 following || fail "Following shows new flows" "never followed: $(cat "$dir/follow.err")"
+fetch client-a "http://$(pod_ip server-a):8080/hostname" >/dev/null
+followed() { awk -v c="$ns/client-a:" -v d="$ns/server-a:8080" 'index($4, c) == 1 && $5 == d && $7 == "SYN" { ok = 1 } END { exit !ok }' "$dir/follow.out"; }
+retry 20 followed || fail "Following shows new flows" "no SYN to server-a in: $(tail -5 "$dir/follow.out")"
+kill "$follower" 2>/dev/null || true
+follower=
+pass "Following shows new flows" "plexus observe --follow printed client-a -> server-a:8080 SYN on $w1 while running"
+
+events=$(metric "$w1" plexus_flow_events_total)
+if [ "$(metric "$w1" plexus_flow_observer_up)" != 1 ] || [ "$(metric "$w1" plexus_flow_interfaces)" != "$(plx_links "$w1")" ] ||
+    [ "${events:-0}" -le 0 ]; then
+    fail "Flow metrics are exposed" "up $(metric "$w1" plexus_flow_observer_up), interfaces $(metric "$w1" plexus_flow_interfaces) of $(plx_links "$w1"), events $events"
+fi
+pass "Flow metrics are exposed" "$w1 /metrics: observer up, $(plx_links "$w1") of $(plx_links "$w1") pod interfaces observed, $events events"
+pass "Pods connect while observed" "every pod interface observed on all 3 nodes while same-node, cross-node, service and egress checks passed"
+
 docker exec "$w1" ip route add 10.244.250.0/24 via "$(node_ip "$w2")" proto 112
 stale_gone() { [ -z "$(docker exec "$w1" ip -4 route show 10.244.250.0/24)" ]; }
 retry 60 stale_gone || fail "Stale routes are removed" "10.244.250.0/24 still present after 60s"
@@ -209,6 +263,30 @@ pod tmp2 "$w2" '"pause"'
 k -n "$ns" wait --for=condition=Ready pod/tmp2 --timeout=120s >/dev/null
 [ "$(pod_ip tmp2)" != "$server_b" ] || fail "Agent restart keeps pod addresses" "new pod reused $server_b"
 pass "Agent restart keeps pod addresses" "after restarting $w2's agent server-b kept $server_b; a new pod got $(pod_ip tmp2)"
+
+# The restarted agent's flows are new, so a SYN on w2 to server-b comes from after the restart.
+retry 60 observed_all "$w2" || fail "A restarted agent observes existing pods" "$w2 observes $(metric "$w2" plexus_flow_interfaces) of $(plx_links "$w2") pod interfaces"
+fetch client-a "http://$server_b:8080/hostname" >/dev/null
+syn_after_restart() { observe_to "$sb" 8080 | awk -v n="$w2" '$2 == n && $3 == "ingress" && $7 == "SYN" { ok = 1 } END { exit !ok }'; }
+retry 20 syn_after_restart || fail "A restarted agent observes existing pods" "no SYN to server-b on $w2 after the restart"
+pass "A restarted agent observes existing pods" "$w2 observes all $(plx_links "$w2") pod interfaces again; a new connection to server-b was observed there"
+
+caps_patched=true
+k -n kube-system patch ds plexus-agent --type json -p "$(caps '["NET_ADMIN"]')" >/dev/null
+k -n kube-system rollout status ds/plexus-agent --timeout=180s >/dev/null
+k wait --for=condition=Ready nodes --all --timeout=60s >/dev/null || fail "An observer that cannot load leaves pod networking working" "a node is not Ready"
+got=$(fetch client-a "http://$server_b:8080/hostname")
+[ "$got" = server-b ] || fail "An observer that cannot load leaves pod networking working" "client-a -> server-b got '$got'"
+unavailable() { [ "$(metric "$w1" plexus_flow_observer_up)" = 0 ]; }
+retry 30 unavailable || fail "An observer that cannot load leaves pod networking working" "observer still up on $w1"
+out=$("$cli" observe 2>&1) && fail "An observer that cannot load leaves pod networking working" "plexus observe exited 0: $out"
+count=$(echo "$out" | grep -c 'the flow observer is unavailable' || true)
+[ "$count" = 3 ] || fail "An observer that cannot load leaves pod networking working" "$count nodes unavailable: $out"
+reason=$(echo "$out" | grep -m1 'unavailable' | sed 's/.*unavailable: //' | cut -c1-80)
+k -n kube-system patch ds plexus-agent --type json -p "$restore_caps" >/dev/null
+caps_patched=false
+k -n kube-system rollout status ds/plexus-agent --timeout=180s >/dev/null
+pass "An observer that cannot load leaves pod networking working" "without BPF: nodes Ready, client-a -> server-b answered; plexus observe exit 1, 3 nodes unavailable ($reason)"
 
 for verb in DEL DEL STATUS; do
     docker exec "$w1" sh -c "echo '{\"cniVersion\":\"1.1.0\",\"name\":\"plexus\",\"type\":\"plexus\"}' |

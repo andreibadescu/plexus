@@ -17,6 +17,10 @@ as text when asked.
 | `plexus_node_routes` | gauge | | Routes to other nodes' pod CIDRs. |
 | `plexus_route_syncs_total` | counter | `result` | Route syncs, `ok` or `error`. |
 | `plexus_masquerade_syncs_total` | counter | `result` | Masquerade rule syncs, `ok` or `error`. |
+| `plexus_flow_observer_up` | gauge | | 1 while the flow observer runs; 0 when it is off or could not load. |
+| `plexus_flow_interfaces` | gauge | | Pod interfaces the flow observer is attached to. |
+| `plexus_flow_events_total` | counter | | Flow events read from the kernel. |
+| `plexus_flow_events_lost_total` | counter | | Flow events the kernel dropped because the ring buffer was full. |
 
 ### Scraping
 
@@ -45,6 +49,8 @@ sum(rate(plexus_agent_requests_total{op="allocate", result!="ok"}[5m]))
 histogram_quantile(0.99, sum by (le) (rate(plexus_agent_request_duration_seconds_bucket{op="allocate"}[5m])))
 # Agents failing to sync routes
 sum by (instance) (rate(plexus_route_syncs_total{result="error"}[5m])) > 0
+# Nodes whose flow observer is not running
+plexus_flow_observer_up == 0
 ```
 
 ## Logs
@@ -62,5 +68,36 @@ The plugin logs nothing: its errors reach the runtime and show up in the pod's e
 
 ## Flows
 
-A flow observer, with eBPF programs on each pod's interface and a `plexus observe` command
-that shows the connections pods make, is the next milestone.
+Every agent attaches two small eBPF programs to the host side of each pod's veth: one sees the
+packets the pod sends, the other the packets it receives. They keep a table of flows in the
+kernel and report:
+
+- a flow's first packet in each direction, and the first after 30 seconds of silence,
+- each TCP SYN, FIN or RST the flow has not reported yet, with its packets and bytes so far.
+
+They read headers only, up to the ports and TCP flags, never payloads, and never change or
+drop a packet. The agent keeps the node's last 1,024 flows in memory and names the addresses
+of its own pods. [`plexus observe`](cli.md#flows) reads them from every node:
+
+```console
+$ plexus observe plexus-e2e --port 8080
+TIME (UTC)    NODE            DIRECTION  SOURCE                      DESTINATION                PROTO  EVENT
+14:02:11.084  plexus-worker   egress     plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    SYN
+14:02:11.085  plexus-worker2  ingress    plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    SYN
+14:02:11.085  plexus-worker2  egress     plexus-e2e/server-b:8080    plexus-e2e/client-a:40312  TCP    SYN,ACK
+14:02:11.086  plexus-worker   egress     plexus-e2e/client-a:40312   plexus-e2e/server-b:8080   TCP    FIN,ACK (5 packets, 412 bytes)
+```
+
+`DIRECTION` is seen from the pod whose interface the packet crossed, so a connection between
+two pods appears on both nodes: as egress where it leaves the client and as ingress where it
+reaches the server. Packets are counted as the kernel handles them, so a segmentation-offloaded
+batch counts once, and bytes include the Ethernet header. Times are when the agent read the
+event, within milliseconds of the packet.
+
+What it does not show yet: traffic of host-network pods, IPv6, and verdicts other than
+forwarded (they come with NetworkPolicy). Flows live in memory, so an agent restart starts
+with none, and the next packets of existing connections show up as new flows.
+
+The observer needs Linux 6.6 or later and the agent's `BPF` capability. When it is off
+(`flows.enabled=false`) or cannot load, pods are unaffected, `plexus_flow_observer_up` is 0
+and `plexus observe` names the reason for that node.

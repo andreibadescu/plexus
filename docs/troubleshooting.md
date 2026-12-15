@@ -49,6 +49,20 @@ nft list table ip plexus  # the masquerade rule for traffic leaving the cluster 
 The rule's CIDR must contain every pod address. If `clusterCIDR` is wrong, pod traffic to
 other nodes gets masqueraded, or traffic to the outside doesn't.
 
+## `plexus observe` shows no flows for a node
+
+`plexus observe` names each node it could not read. "The flow observer is unavailable" carries
+the reason, also in the agent's log (`flow observer unavailable`):
+
+- **Linux older than 6.6**: the observer attaches through TCX links, which need 6.6.
+- **`Operation not permitted`**: the agent lacks the `BPF` capability, for example because a
+  policy removed it.
+- **A verifier error**: the kernel rejected the programs; please report it with the kernel
+  version.
+
+`plexus_flow_interfaces` should equal the number of `plx…` interfaces on the node. Pod
+networking never depends on the observer.
+
 ## Inspecting a node
 
 ```sh

@@ -13,7 +13,7 @@ helm install plexus oci://@CHARTS@/plexus --version @VERSION@ \
 
 Image: `@IMAGE@:@VERSION@` (`@DIGEST@`), linux/amd64 and linux/arm64.
 
-The `plexus` CLI (status, endpoints, routes):
+The `plexus` CLI (status, endpoints, routes, flows):
 
 ```sh
 os=$(uname -s | tr '[:upper:]' '[:lower:]'); arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')

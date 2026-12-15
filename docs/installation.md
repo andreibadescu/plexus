@@ -10,6 +10,8 @@
 - **Nodes on one L2 network**, so a node can reach another node's pod CIDR through that
   node's address (no overlay yet). Linux nodes with nftables and IPv4 forwarding enabled.
 - IPv4 only for now.
+- **Linux 6.6 or newer** for the flow observer (`plexus observe`). On older kernels pods are
+  networked as usual and the agent reports the observer unavailable.
 
 Tested on kind (Kubernetes 1.37, containerd 2.3) on arm64 and amd64.
 

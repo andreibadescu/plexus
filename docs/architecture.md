@@ -7,7 +7,8 @@ plexus has three parts:
   no state.
 - **`plexus-agent`**, a DaemonSet with one agent per node. It owns the node's pod addresses,
   answers the plugin over a unix socket, routes to the other nodes, masquerades traffic
-  leaving the cluster, and installs the plugin and its CNI configuration on the node.
+  leaving the cluster, installs the plugin and its CNI configuration on the node, and
+  observes the pods' flows with eBPF.
 - **`plexus-api`**, the JSON protocol between the two: one request and one answer per
   connection on `/var/run/plexus/plexus.sock`.
 
@@ -27,7 +28,7 @@ plexus has three parts:
   to the host side's MAC, so every packet from the pod enters the node's routing table. The
   host side has no address; a /32 route sends the pod's address into it. Calico routes the
   same way (with proxy ARP), and Cilium attaches its eBPF programs to this host-side
-  interface, which is where plexus's own eBPF will go.
+  interface, which is where plexus's flow observer runs too.
 - **Routes between nodes ("native routing").** The agent watches Nodes and installs one
   route per other node: its pod CIDR via its `InternalIP`. That is Cilium's
   `routingMode: native` with `autoDirectNodeRoutes`, and it needs the nodes on one L2
@@ -79,11 +80,42 @@ The agent writes the CNI configuration last: after it knows the pod CIDR, has ap
 masquerade rules, listens on its socket and has installed the plugin. A node becomes
 `Ready` only when pods can actually be wired.
 
+## The flow observer
+
+```text
+ pod netns          host side plx… (both TCX hooks)              agent
+ eth0  ───────────► ingress: flow_from_pod ──┐                  ring buffer reader
+       ◄─────────── egress:  flow_to_pod  ───┤ LRU flow table   → recent flows (1,024)
+                                             └► ring buffer ───► followers, plexus observe
+```
+
+- **Two traffic-control programs per pod interface** (`crates/plexus-agent/bpf/flow.bpf.c`,
+  C compiled with clang, MIT OR GPL-2.0). They parse Ethernet, IPv4 and the TCP, UDP or ICMP
+  header, look the flow up in an LRU hash table (16,384 flows) and write a 40-byte event to a
+  256 KiB ring buffer for a new flow, a flow silent for 30 seconds, or a TCP SYN, FIN or RST
+  the flow has not reported. They always return `TCX_NEXT`: packets continue unchanged.
+- **Links the agent holds.** The agent loads the programs with aya and attaches them through
+  TCX links (Linux 6.6+), found through netlink link events and re-listed at every resync.
+  When the agent stops, its links close and the kernel detaches the programs, so nothing is
+  left running that nobody reads.
+- **To the CLI.** The agent reads the ring buffer on a thread woken by the kernel, names its
+  own pods' addresses, keeps the last 1,024 flows and streams them, as JSON lines, to
+  `plexus-agent observe` over its socket. The CLI runs that command in each agent pod and
+  names the remaining addresses from the agents' inventories.
+- **Isolated failures.** The observer starts after the agent serves the plugin. If it cannot
+  load or attach, the agent logs why, reports it to flow requests and to
+  `plexus_flow_observer_up`, and carries on. Addresses, routes and readiness never depend on
+  it.
+
 ## Security
 
 - The agent runs as root, because it writes the node's CNI directories. It drops every
-  capability except `NET_ADMIN`, has a read-only root filesystem, no privilege escalation and
-  the default seccomp profile. It can only read Nodes from the API.
+  capability except `NET_ADMIN` (routes, nftables, attaching programs) and `BPF` (loading the
+  flow observer), has a read-only root filesystem, no privilege escalation and the default
+  seccomp profile. It can only read Nodes from the API.
+- The flow observer reads packet headers up to the ports and TCP flags, never payloads. Its
+  maps are not pinned, so no other process can open them. Flows are visible to whoever may
+  exec into the agent pods.
 - The socket is mode 0600 in a 0700 directory. The plugin, run by the container runtime as
   root, is the only client.
 - Images are built from static musl binaries on Alpine, scanned with Trivy, signed with
@@ -97,5 +129,5 @@ masquerade rules, listens on its socket and has installed the plugin. A node bec
 | Between nodes | native routing | native routing or VXLAN/Geneve |
 | Services | kube-proxy | eBPF kube-proxy replacement |
 | NetworkPolicy | not yet (roadmap: eBPF, label identities) | eBPF, identities |
-| Visibility | Prometheus metrics | Hubble flows and metrics |
+| Visibility | Prometheus metrics, eBPF flow events (`plexus observe`) | Hubble flows and metrics |
 | IPAM | per-node CIDR from Kubernetes | several modes |

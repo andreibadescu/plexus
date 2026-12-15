@@ -14,6 +14,13 @@
       "anyOf": [{ "const": 0 }, { "minimum": 576, "maximum": 9216 }]
     },
     "resyncSeconds": { "type": "integer", "minimum": 5 },
+    "flows": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
     "logging": {
       "type": "object",
       "additionalProperties": false,
