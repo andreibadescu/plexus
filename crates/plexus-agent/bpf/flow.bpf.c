@@ -16,9 +16,6 @@
 #include <linux/if_ether.h>
 #include <linux/in.h>
 #include <linux/ip.h>
-#include <linux/tcp.h>
-#include <linux/udp.h>
-#include <linux/icmp.h>
 #include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
 
@@ -126,6 +123,21 @@ static __always_inline void emit(const struct flow_key *key, __u64 packets, __u6
 	bpf_ringbuf_submit(event, 0);
 }
 
+/* Records a flow's first packet and reports it. */
+static __always_inline void start(const struct flow_key *key, __u64 now, __u32 len,
+				  __u8 reportable, __u8 tcp_flags, __u8 icmp_type, __u8 icmp_code)
+{
+	struct flow_state fresh = {
+		.last_seen = now,
+		.packets = 1,
+		.bytes = len,
+		.flags_seen = reportable,
+	};
+
+	bpf_map_update_elem(&FLOWS, key, &fresh, BPF_ANY);
+	emit(key, 1, len, KIND_NEW, tcp_flags, icmp_type, icmp_code);
+}
+
 static __always_inline int observe(struct __sk_buff *skb, __u8 direction)
 {
 	void *data = (void *)(long)skb->data;
@@ -143,7 +155,13 @@ static __always_inline int observe(struct __sk_buff *skb, __u8 direction)
 	/* Later fragments carry no ports and belong to a flow the first one reported. */
 	if (ip->frag_off & bpf_htons(IP_OFFSET_MASK))
 		return TCX_NEXT;
-	void *l4 = (void *)ip + ip->ihl * 4;
+	/*
+	 * The transport header follows the IP options, at a variable offset. Copying it with a
+	 * helper keeps pointer arithmetic out of the program, which the kernel allows only with
+	 * CAP_PERFMON.
+	 */
+	__u32 l4 = sizeof(*eth) + ip->ihl * 4;
+	__u8 header[14];
 
 	key.ifindex = skb->ifindex;
 	key.saddr = ip->saddr;
@@ -151,34 +169,26 @@ static __always_inline int observe(struct __sk_buff *skb, __u8 direction)
 	key.protocol = ip->protocol;
 	key.direction = direction;
 	switch (ip->protocol) {
-	case IPPROTO_TCP: {
-		struct tcphdr *tcp = l4;
-
-		if ((void *)(tcp + 1) > data_end)
+	case IPPROTO_TCP:
+		/* Ports, then the flags in byte 13. */
+		if (bpf_skb_load_bytes(skb, l4, header, 14) < 0)
 			return TCX_NEXT;
-		key.sport = bpf_ntohs(tcp->source);
-		key.dport = bpf_ntohs(tcp->dest);
-		tcp_flags = ((__u8 *)tcp)[13];
+		key.sport = (header[0] << 8) | header[1];
+		key.dport = (header[2] << 8) | header[3];
+		tcp_flags = header[13];
 		break;
-	}
-	case IPPROTO_UDP: {
-		struct udphdr *udp = l4;
-
-		if ((void *)(udp + 1) > data_end)
+	case IPPROTO_UDP:
+		if (bpf_skb_load_bytes(skb, l4, header, 4) < 0)
 			return TCX_NEXT;
-		key.sport = bpf_ntohs(udp->source);
-		key.dport = bpf_ntohs(udp->dest);
+		key.sport = (header[0] << 8) | header[1];
+		key.dport = (header[2] << 8) | header[3];
 		break;
-	}
-	case IPPROTO_ICMP: {
-		struct icmphdr *icmp = l4;
-
-		if ((void *)(icmp + 1) > data_end)
+	case IPPROTO_ICMP:
+		if (bpf_skb_load_bytes(skb, l4, header, 2) < 0)
 			return TCX_NEXT;
-		icmp_type = icmp->type;
-		icmp_code = icmp->code;
+		icmp_type = header[0];
+		icmp_code = header[1];
 		break;
-	}
 	default:
 		break;
 	}
@@ -186,20 +196,20 @@ static __always_inline int observe(struct __sk_buff *skb, __u8 direction)
 	__u64 now = bpf_ktime_get_ns();
 	__u8 reportable = tcp_flags & (TCP_SYN | TCP_FIN | TCP_RST);
 	struct flow_state *state = bpf_map_lookup_elem(&FLOWS, &key);
-	/* A SYN after FIN or RST is a new connection on a reused port. */
-	int reused = state && (reportable & TCP_SYN) && !(tcp_flags & TCP_ACK) &&
-		     (state->flags_seen & (TCP_FIN | TCP_RST));
 
-	if (!state || now > state->last_seen + IDLE_NS || reused) {
-		struct flow_state fresh = {
-			.last_seen = now,
-			.packets = 1,
-			.bytes = skb->len,
-			.flags_seen = reportable,
-		};
-
-		bpf_map_update_elem(&FLOWS, &key, &fresh, BPF_ANY);
-		emit(&key, 1, skb->len, KIND_NEW, tcp_flags, icmp_type, icmp_code);
+	/*
+	 * Each test on state stays on its own path: without CAP_PERFMON the verifier also checks
+	 * mispredicted branches, and a merged path that tests state again fails that check.
+	 */
+	if (!state) {
+		start(&key, now, skb->len, reportable, tcp_flags, icmp_type, icmp_code);
+		return TCX_NEXT;
+	}
+	/* Silent too long, or a SYN after FIN or RST: a new connection on a reused port. */
+	if (now > state->last_seen + IDLE_NS ||
+	    ((reportable & TCP_SYN) && !(tcp_flags & TCP_ACK) &&
+	     (state->flags_seen & (TCP_FIN | TCP_RST)))) {
+		start(&key, now, skb->len, reportable, tcp_flags, icmp_type, icmp_code);
 		return TCX_NEXT;
 	}
 	state->last_seen = now;
