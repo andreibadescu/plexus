@@ -2,6 +2,7 @@
 //! Kubernetes API with your kubeconfig, like kubectl, so it needs no ports or credentials of
 //! its own: permission to list nodes and pods and to exec into the agent pods.
 
+mod flows;
 mod gather;
 mod view;
 
@@ -13,13 +14,15 @@ use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::{Client, Config};
+use plexus_api::{Flow, ObserveMessage};
 use serde::Serialize;
+use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "plexus",
     version,
-    about = "Status, endpoints and routes of the plexus CNI"
+    about = "Status, endpoints, routes and flows of the plexus CNI"
 )]
 struct Cli {
     /// The kubeconfig context to use (default: the current one).
@@ -59,6 +62,25 @@ enum Command {
     },
     /// The routes each node keeps to the other nodes' pod CIDRs.
     Routes,
+    /// Recent flows on every node's pod interfaces, newest last, or new ones with --follow.
+    /// Exits 1 if a node's flows could not be read.
+    Observe {
+        /// Only flows with a pod of this namespace, or this pod, at either end.
+        #[arg(value_name = "NAMESPACE[/POD]")]
+        selector: Option<String>,
+        /// Only flows of this protocol.
+        #[arg(long, value_enum)]
+        protocol: Option<flows::ProtocolFilter>,
+        /// Only flows with this port at either end.
+        #[arg(long)]
+        port: Option<u16>,
+        /// How many recent flows to show.
+        #[arg(long, default_value_t = 20, conflicts_with = "follow")]
+        last: usize,
+        /// Print new flows as they happen, until interrupted.
+        #[arg(short, long)]
+        follow: bool,
+    },
     /// The CLI's version and every agent's.
     Version {
         /// Only the CLI's version, without contacting the cluster.
@@ -135,6 +157,16 @@ async fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             let rows = view::routes(&nodes);
             emit(cli.output, &rows, view::routes_table(&rows))
         }
+        Command::Observe {
+            selector,
+            protocol,
+            port,
+            last,
+            follow,
+        } => {
+            let filter = flows::Filter::new(selector.as_deref(), *protocol, *port);
+            observe(cli, &client, &nodes, &filter, *last, *follow).await
+        }
         Command::Version { .. } => {
             let rows = view::status(&nodes, now);
             let versions = Versions {
@@ -164,6 +196,103 @@ async fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             emit(cli.output, &versions, text)
         }
     })
+}
+
+/// `plexus observe`: recent flows from every node as one table, or new flows as they come.
+async fn observe(
+    cli: &Cli,
+    client: &Client,
+    nodes: &[view::NodeAgent],
+    filter: &flows::Filter,
+    last: usize,
+    follow: bool,
+) -> ExitCode {
+    let pods = flows::pods(nodes);
+    let mut failed = false;
+    for node in nodes.iter().filter(|n| n.agent_pod.is_none()) {
+        warn(&format!("{}: no ready agent, so no flows", node.node));
+        failed = true;
+    }
+    let (sender, mut updates) = mpsc::unbounded_channel();
+    gather::observe(client, &cli.namespace, nodes, follow, &sender);
+    drop(sender);
+    let mut streams = nodes.iter().filter(|n| n.agent_pod.is_some()).count();
+    let mut waiting = streams;
+    let widths = flows::widths(nodes);
+    if follow && cli.output == Output::Table {
+        print_line(&flows::line(&flows::HEADER.map(String::from), &widths));
+    }
+    let mut collected: Vec<Flow> = Vec::new();
+    while let Some(update) = updates.recv().await {
+        match update {
+            gather::FlowUpdate::Message(_, ObserveMessage::Flow(mut flow)) => {
+                flows::label(&mut flow, &pods);
+                if !filter.matches(&flow) {
+                    continue;
+                }
+                if !follow {
+                    collected.push(*flow);
+                } else if cli.output == Output::Json {
+                    print_line(&serde_json::to_string(&flow).unwrap_or_default());
+                } else {
+                    print_line(&flows::line(&flows::cells(&flow), &widths));
+                }
+            }
+            gather::FlowUpdate::Message(_, ObserveMessage::Following) => {
+                waiting = waiting.saturating_sub(1);
+                if waiting == 0 {
+                    warn(&format!(
+                        "following flows on {streams} nodes; Ctrl-C to stop"
+                    ));
+                }
+            }
+            gather::FlowUpdate::Message(node, ObserveMessage::Lost { count }) => {
+                warn(&format!(
+                    "{node}: {count} flows dropped, the CLI fell behind"
+                ));
+            }
+            gather::FlowUpdate::Message(node, ObserveMessage::Error { message }) => {
+                warn(&format!("{node}: {message}"));
+                failed = true;
+            }
+            gather::FlowUpdate::Ended(node, failure) => {
+                streams -= 1;
+                if let Some(failure) = failure {
+                    warn(&format!("{node}: {failure}"));
+                    failed = true;
+                } else if follow {
+                    warn(&format!("{node}: the agent ended the stream"));
+                }
+                if streams == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    if !follow {
+        collected.sort_by_key(|f| f.time_ms);
+        let skip = collected.len().saturating_sub(last);
+        let shown = &collected[skip..];
+        let rows: Vec<Vec<String>> = shown.iter().map(flows::cells).collect();
+        if emit(cli.output, &shown, view::table(&flows::HEADER, &rows)) != ExitCode::SUCCESS {
+            failed = true;
+        }
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn print_line(line: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+fn warn(message: &str) {
+    let _ = writeln!(std::io::stderr(), "plexus: {message}");
 }
 
 fn emit(output: Output, value: &impl Serialize, text: String) -> ExitCode {
@@ -199,6 +328,36 @@ mod tests {
         );
         let cli = Cli::try_parse_from(["plexus", "endpoints", "web"]).unwrap();
         assert_eq!(cli.namespace, "kube-system");
+    }
+
+    #[test]
+    fn observe_takes_a_selector_and_filters() {
+        let cli = Cli::try_parse_from([
+            "plexus",
+            "observe",
+            "web/client",
+            "--protocol",
+            "tcp",
+            "--port",
+            "8080",
+            "-f",
+        ])
+        .unwrap();
+        let Command::Observe {
+            selector,
+            protocol,
+            port,
+            follow,
+            ..
+        } = cli.command
+        else {
+            panic!("not observe")
+        };
+        assert_eq!(selector.as_deref(), Some("web/client"));
+        assert_eq!(protocol, Some(flows::ProtocolFilter::Tcp));
+        assert_eq!(port, Some(8080));
+        assert!(follow);
+        assert!(Cli::try_parse_from(["plexus", "observe", "--last", "5", "-f"]).is_err());
     }
 
     #[test]

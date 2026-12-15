@@ -27,10 +27,12 @@ pub(crate) struct NodeAgent {
     pub(crate) pod_cidr: Option<String>,
     /// Its agent.
     pub(crate) agent: Agent,
+    /// The agent's pod, when it is ready.
+    pub(crate) agent_pod: Option<String>,
 }
 
 impl NodeAgent {
-    fn inventory(&self) -> Option<&Inventory> {
+    pub(crate) fn inventory(&self) -> Option<&Inventory> {
         match &self.agent {
             Agent::Ready(inventory) => Some(inventory),
             _ => None,
@@ -275,11 +277,16 @@ pub(crate) fn routes_table(rows: &[RouteRow]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use plexus_api::{Attachment, Lease, NodeRoute, PodRef, RouteSync};
 
-    fn inventory(node: &str, cidr: &str, pods: &[(&str, &str, [u8; 4])], ok: bool) -> Inventory {
+    pub(crate) fn inventory(
+        node: &str,
+        cidr: &str,
+        pods: &[(&str, &str, [u8; 4])],
+        ok: bool,
+    ) -> Inventory {
         Inventory {
             node: node.into(),
             version: "0.2.0".into(),
@@ -310,7 +317,7 @@ mod tests {
         }
     }
 
-    fn cluster() -> Vec<NodeAgent> {
+    pub(crate) fn cluster() -> Vec<NodeAgent> {
         vec![
             NodeAgent {
                 node: "a".into(),
@@ -324,6 +331,7 @@ mod tests {
                     ],
                     true,
                 ))),
+                agent_pod: Some("plexus-agent-a".into()),
             },
             NodeAgent {
                 node: "b".into(),
@@ -334,11 +342,13 @@ mod tests {
                     &[("db", "c-pod", [10, 244, 2, 2])],
                     false,
                 ))),
+                agent_pod: Some("plexus-agent-b".into()),
             },
             NodeAgent {
                 node: "c".into(),
                 pod_cidr: Some("10.244.3.0/24".into()),
                 agent: Agent::Missing,
+                agent_pod: None,
             },
         ]
     }

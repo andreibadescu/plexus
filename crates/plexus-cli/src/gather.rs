@@ -1,14 +1,15 @@
-//! Asking the cluster: the nodes, the agent pods, and each ready agent's inventory, which
-//! the agent prints inside its container (`plexus-agent inventory`, the way `kubectl exec`
-//! runs it).
+//! Asking the cluster: the nodes, the agent pods, and each ready agent's inventory and flows,
+//! which the agent prints inside its container (`plexus-agent inventory` and `plexus-agent
+//! observe`, the way `kubectl exec` runs them).
 
 use anyhow::Context;
 use futures::future::join_all;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use kube::api::{AttachParams, ListParams};
 use kube::{Api, Client};
-use plexus_api::Inventory;
-use tokio::io::AsyncReadExt;
+use plexus_api::{Inventory, ObserveMessage};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::sync::mpsc;
 
 use crate::view::{Agent, NodeAgent};
 
@@ -51,13 +52,17 @@ pub(crate) async fn cluster(client: &Client, namespace: &str) -> anyhow::Result<
         let pods = pods.clone();
         let pod = pod.cloned();
         async move {
+            let mut agent_pod = None;
             let agent = match pod {
                 None => Agent::Missing,
                 Some(pod) => {
                     if let Some(why) = not_ready(&pod) {
                         Agent::NotReady(why)
                     } else {
-                        ask(&pods, pod.metadata.name.as_deref().unwrap_or_default()).await
+                        let name = pod.metadata.name.clone().unwrap_or_default();
+                        let agent = ask(&pods, &name).await;
+                        agent_pod = Some(name);
+                        agent
                     }
                 }
             };
@@ -65,6 +70,7 @@ pub(crate) async fn cluster(client: &Client, namespace: &str) -> anyhow::Result<
                 node: name,
                 pod_cidr,
                 agent,
+                agent_pod,
             }
         }
     }))
@@ -135,4 +141,105 @@ async fn inventory(pods: &Api<Pod>, pod: &str) -> anyhow::Result<Inventory> {
         );
     }
     serde_json::from_str(stdout.trim()).context("decoding the agent's inventory")
+}
+
+/// What one agent's flow stream produced.
+#[derive(Debug)]
+pub(crate) enum FlowUpdate {
+    /// A line of the agent's answer.
+    Message(String, ObserveMessage),
+    /// The stream ended, with the reason if it failed.
+    Ended(String, Option<String>),
+}
+
+/// Runs `plexus-agent observe` in every ready agent and sends each line it prints, decoded, to
+/// `updates`. Without `follow` every agent's stream is limited to [`EXEC_TIMEOUT`].
+pub(crate) fn observe(
+    client: &Client,
+    namespace: &str,
+    nodes: &[NodeAgent],
+    follow: bool,
+    updates: &mpsc::UnboundedSender<FlowUpdate>,
+) {
+    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    for node in nodes {
+        let Some(pod) = node.agent_pod.clone() else {
+            continue;
+        };
+        let (pods, name, updates) = (pods.clone(), node.node.clone(), updates.clone());
+        tokio::spawn(async move {
+            let stream = stream_flows(&pods, &pod, &name, follow, &updates);
+            let failure = if follow {
+                stream.await.err()
+            } else {
+                match tokio::time::timeout(EXEC_TIMEOUT, stream).await {
+                    Ok(result) => result.err(),
+                    Err(_) => Some(anyhow::anyhow!(
+                        "no answer within {}s",
+                        EXEC_TIMEOUT.as_secs()
+                    )),
+                }
+            };
+            let _ = updates.send(FlowUpdate::Ended(name, failure.map(|e| format!("{e:#}"))));
+        });
+    }
+}
+
+async fn stream_flows(
+    pods: &Api<Pod>,
+    pod: &str,
+    node: &str,
+    follow: bool,
+    updates: &mpsc::UnboundedSender<FlowUpdate>,
+) -> anyhow::Result<()> {
+    let params = AttachParams::default()
+        .container("agent")
+        .stdin(false)
+        .stdout(true)
+        .stderr(true);
+    let command: &[&str] = if follow {
+        &["plexus-agent", "observe", "--follow"]
+    } else {
+        &["plexus-agent", "observe"]
+    };
+    let mut process = pods
+        .exec(pod, command.iter().copied(), &params)
+        .await
+        .with_context(|| format!("running plexus-agent observe in {pod}"))?;
+    let stdout = process.stdout().context("no output from the agent")?;
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message = serde_json::from_str(&line).context("decoding the agent's flows")?;
+        if updates
+            .send(FlowUpdate::Message(node.to_string(), message))
+            .is_err()
+        {
+            return Ok(());
+        }
+    }
+    let mut stderr = String::new();
+    if let Some(mut err) = process.stderr() {
+        err.read_to_string(&mut stderr).await?;
+    }
+    let status = match process.take_status() {
+        Some(status) => status.await,
+        None => None,
+    };
+    process.join().await.ok();
+    if let Some(status) = status
+        && status.status.as_deref() != Some("Success")
+    {
+        anyhow::bail!(
+            "{}",
+            stderr
+                .trim()
+                .lines()
+                .last()
+                .unwrap_or("the agent did not answer")
+        );
+    }
+    Ok(())
 }
