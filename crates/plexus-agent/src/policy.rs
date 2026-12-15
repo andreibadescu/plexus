@@ -356,8 +356,20 @@ fn port(port: &networking::NetworkPolicyPort) -> Option<PortSpec> {
     Some(PortSpec { protocol, port })
 }
 
+/// The target port an endpoint slice gives the Service port named `name`, as kube-proxy reads
+/// it: a slice port with that name and protocol and a number other than 0.
+pub(crate) fn slice_port(slice: &EndpointSlice, name: &str, proto: u8) -> Option<u16> {
+    slice.ports.iter().flatten().find_map(|p| {
+        (p.name.as_deref() == Some(name) && protocol(p.protocol.as_deref()) == Some(proto))
+            .then_some(p.port)
+            .flatten()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&n| n != 0)
+    })
+}
+
 /// The protocol number for a Kubernetes protocol name; TCP when unset.
-fn protocol(name: Option<&str>) -> Option<u8> {
+pub(crate) fn protocol(name: Option<&str>) -> Option<u8> {
     match name.unwrap_or("TCP") {
         "TCP" => Some(TCP),
         "UDP" => Some(UDP),
@@ -414,14 +426,7 @@ impl Service {
                 let mut ready = Vec::new();
                 let mut serving = Vec::new();
                 for slice in slices.iter().filter(|s| s.address_type == "IPv4") {
-                    let Some(number) = slice.ports.iter().flatten().find_map(|p| {
-                        (p.name.as_deref() == Some(name.as_str())
-                            && protocol(p.protocol.as_deref()) == Some(proto))
-                        .then_some(p.port)
-                        .flatten()
-                        .and_then(|n| u16::try_from(n).ok())
-                        .filter(|&n| n != 0)
-                    }) else {
+                    let Some(number) = slice_port(slice, &name, proto) else {
                         continue;
                     };
                     for endpoint in &slice.endpoints {

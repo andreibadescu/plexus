@@ -1,8 +1,9 @@
 //! The plexus node agent. One runs on every node (a `DaemonSet`). It owns the node's pod
 //! addresses, answers the CNI plugin over a unix socket, routes to the other nodes' pod
 //! CIDRs, masquerades traffic leaving the cluster, installs the plugin and its configuration,
-//! and observes the pods' flows with eBPF.
+//! enforces network policies, observes the pods' flows and balances Services with eBPF.
 
+pub mod balancer;
 pub mod cluster;
 pub mod config;
 pub mod controller;
@@ -16,4 +17,5 @@ pub mod observer;
 pub mod policy;
 pub mod routes;
 pub mod server;
+pub mod services;
 pub mod state;

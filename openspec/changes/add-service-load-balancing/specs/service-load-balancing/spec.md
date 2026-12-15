@@ -16,8 +16,8 @@ connects or sends, and replies SHALL show the cluster IP and port as their sourc
 
 #### Scenario: Connections are spread over the ready backends
 
-- **WHEN** a Service has two ready backends on different nodes and a client on a third node
-  makes 20 connections to its cluster IP
+- **WHEN** a Service has two ready backends on different nodes and a client makes 20
+  connections to its cluster IP
 - **THEN** both backends answer
 
 #### Scenario: Replies come from the Service address

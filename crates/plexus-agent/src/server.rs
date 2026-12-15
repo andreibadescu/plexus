@@ -57,6 +57,9 @@ pub struct Shared {
     pub datapath_ready: AtomicBool,
     /// Where `attach` requests go when policy is on.
     pub attach: Option<mpsc::Sender<AttachRequest>>,
+    /// Whether the Service maps have been written from complete caches; true when plexus
+    /// does not balance Services. Until then STATUS answers that the agent is not ready.
+    pub services_ready: AtomicBool,
 }
 
 impl Shared {
@@ -307,6 +310,10 @@ async fn answer(shared: &Shared, request: Request) -> Response {
                 "the datapath is not ready: network policies are not in place yet",
             )
         }
+        Request::Status if !shared.services_ready.load(Ordering::Acquire) => error(
+            ErrorKind::Unavailable,
+            "the datapath is not ready: Services are not in place yet",
+        ),
         Request::Status => Response::Ready {
             pod_cidr: pool.cidr(),
         },
@@ -443,6 +450,7 @@ mod tests {
             observer: std::sync::Mutex::new(observer::State::Off),
             datapath_ready: AtomicBool::new(false),
             attach: None,
+            services_ready: AtomicBool::new(true),
         }
     }
 
@@ -773,6 +781,24 @@ mod tests {
             "{response:?}"
         );
         assert_eq!(s.pool.lock().await.leases().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn status_waits_for_the_service_maps() {
+        let s = shared("services", "10.244.1.0/24");
+        s.services_ready.store(false, Ordering::Release);
+        match handle(&s, Request::Status).await {
+            Response::Error {
+                kind: ErrorKind::Unavailable,
+                message,
+            } => assert!(message.contains("Services"), "{message}"),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        s.services_ready.store(true, Ordering::Release);
+        assert!(matches!(
+            handle(&s, Request::Status).await,
+            Response::Ready { .. }
+        ));
     }
 
     #[tokio::test]

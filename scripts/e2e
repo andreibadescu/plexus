@@ -24,11 +24,14 @@ id=${id#sha256:}
 tag=plexus.local/plexus:$revision-$(printf '%.12s' "$id")
 docker tag plexus.local/plexus:build "$tag"
 # The test installs what users install: the chart's rendering, with some settings changed
-# from their defaults so the test proves they take effect.
+# from their defaults so the test proves they take effect. The cluster has no kube-proxy, so
+# plexus balances Services and the agents reach the API server by the control plane's name.
 mkdir -p .local/e2e
 scripts/dev scripts/manifest --stdout --set image.repository=plexus.local/plexus \
     --set "image.tag=${tag#*:}" --set image.pullPolicy=Never \
-    --set mtu=1400 --set logging.format=json > .local/e2e/plexus.yaml
+    --set mtu=1400 --set logging.format=json \
+    --set services.enabled=true --set apiServer.host=plexus-control-plane --set apiServer.port=6443 \
+    > .local/e2e/plexus.yaml
 cp ".local/cli/plexus-linux-${platform#linux/}" .local/e2e/plexus
 # The containerd image store needs --platform for images with several platforms; the classic
 # store (GitHub's runners) rejects the flag but stores one platform anyway.

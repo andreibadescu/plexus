@@ -26,6 +26,9 @@ Usage in a pod's network namespace:
   frames.py - udp PORT HOST [MESSAGE]
           sends MESSAGE (default "hostname") to HOST:PORT over UDP and prints "answered",
           "refused" (an ICMP port-unreachable error arrived) or "timeout"
+  frames.py - udpfrom PORT HOST [MESSAGE]
+          the same from an unconnected socket; prints "answered from ADDRESS:PORT", the
+          source of the reply, or "timeout"
 """
 
 import errno
@@ -95,10 +98,22 @@ def udp_probe(port, host, message):
             print("timeout")
 
 
+def udp_from(port, host, message):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(3)
+        sock.sendto(message.encode(), (host, port))
+        try:
+            _, (address, source_port) = sock.recvfrom(1024)
+            print(f"answered from {address}:{source_port}")
+        except TimeoutError:
+            print("timeout")
+
+
 def main():
     interface, kind, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
-    if kind == "udp":
-        udp_probe(port, sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else "hostname")
+    if kind in ("udp", "udpfrom"):
+        probe = udp_probe if kind == "udp" else udp_from
+        probe(port, sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else "hostname")
         return
     count = int(sys.argv[4]) if len(sys.argv) > 4 and kind == "flood" else 1
     if kind == "spoof":

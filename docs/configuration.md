@@ -11,6 +11,8 @@ the same variables with their defaults. Only `clusterCIDR` must match your clust
 | `resyncSeconds` | `PLEXUS_RESYNC_SECONDS` | `30` | How often routes and masquerade rules are re-applied without changes, to repair drift. At least 5. |
 | `flows.enabled` | `PLEXUS_FLOWS` | `true` | Observe the pods' flows with eBPF for `plexus observe`. Needs Linux 6.6 or later; with `policy.enabled=false`, an agent that cannot load it reports the observer unavailable and pods are unaffected. |
 | `policy.enabled` | `PLEXUS_POLICY` | `true` | Enforce Kubernetes NetworkPolicy with eBPF ([network policy](network-policy.md)). Needs Linux 6.6 or later and the BPF file system at `/sys/fs/bpf`. An agent that cannot enforce exits, so its node stays `NotReady` instead of starting pods without their policies. |
+| `services.enabled` | `PLEXUS_SERVICES` | `false` | Balance Services in eBPF instead of kube-proxy ([architecture](architecture.md#services)). Needs Linux 6.6 or later, cgroup v2 and the BPF file system at `/sys/fs/bpf`; the chart then mounts the node's `/sys/fs/cgroup` read-only. An agent that cannot balance exits, so its node stays `NotReady`. |
+| `apiServer.host`, `apiServer.port` | `KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT` | none (the `kubernetes` Service), `6443` | The API server the agents use. Set it when the cluster runs without kube-proxy: nothing balances the `kubernetes` Service before the agents do. |
 | `logging.level` | `PLEXUS_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug`, `trace`, or per-module filters such as `plexus_agent=debug,info`. |
 | `logging.format` | `PLEXUS_LOG_FORMAT` | `text` | `text` or `json` (one object per line). |
 | `metrics.enabled`, `metrics.port` | `PLEXUS_METRICS_ADDR` | `true`, `9965` (`0.0.0.0:9965`) | Serve `/metrics` and `/healthz` on every node; `off` disables them. |
@@ -21,8 +23,9 @@ the same variables with their defaults. Only `clusterCIDR` must match your clust
 | `resources`, `priorityClassName`, `nodeSelector`, `tolerations`, `updateStrategy`, `podAnnotations`, `podLabels`, `imagePullSecrets` | | see `values.yaml` | The usual DaemonSet scheduling knobs. The defaults run the agent on every Linux node, before other workloads. |
 
 Advanced variables, without Helm values: `PLEXUS_SOCKET` (`/var/run/plexus/plexus.sock`),
-`PLEXUS_STATE_DIR` (`/var/lib/plexus`), `PLEXUS_CNI_BIN_DIR`, `PLEXUS_CNI_CONF_DIR` and
-`PLEXUS_PLUGIN` (the paths inside the agent's container).
+`PLEXUS_STATE_DIR` (`/var/lib/plexus`), `PLEXUS_CNI_BIN_DIR`, `PLEXUS_CNI_CONF_DIR`,
+`PLEXUS_PLUGIN` and `PLEXUS_CGROUP_DIR` (`/host/sys/fs/cgroup`, the node's cgroup hierarchy)
+(the paths inside the agent's container).
 
 Invalid settings stop the agent with a message naming the variable, rather than running with
 a guess. The chart's schema catches most of them before the install.
@@ -33,6 +36,10 @@ a guess. The chart's schema catches most of them before the install.
 # A cluster with another pod network and a smaller MTU, logs for a pipeline:
 helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \
   --set clusterCIDR=10.42.0.0/16 --set mtu=1450 --set logging.format=json
+
+# A cluster without kube-proxy: plexus balances Services, agents reach the API server directly.
+helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \
+  --set services.enabled=true --set apiServer.host=10.0.0.10 --set apiServer.port=6443
 
 # Scraped by kube-prometheus-stack:
 helm upgrade plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system --reuse-values \

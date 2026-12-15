@@ -13,6 +13,7 @@ use ipnet::Ipv4Net;
 use k8s_openapi::api::core::v1::Node;
 use kube::runtime::{WatchStreamExt, reflector, watcher};
 use kube::{Api, Client};
+use plexus_agent::balancer::{self, Balancer};
 use plexus_agent::cluster::Caches;
 use plexus_agent::config::{Config, LogFormat};
 use plexus_agent::datapath::{self, Datapath, Options};
@@ -151,19 +152,10 @@ async fn run(config: Config) -> anyhow::Result<()> {
         mtu = ?config.mtu,
         flows = config.flows,
         policy = config.policy,
+        services = config.services(),
         "starting"
     );
-    let mut registry = Registry::default();
-    let metrics = Arc::new(Metrics::register(&mut registry));
-    if let Some(addr) = config.metrics_addr {
-        let registry = Arc::new(registry);
-        tokio::spawn(async move {
-            if let Err(e) = metrics::serve(addr, registry).await {
-                error!(error = %e, %addr, "metrics server stopped");
-            }
-        });
-        info!(%addr, "serving /metrics and /healthz");
-    }
+    let metrics = serve_metrics(&config);
 
     let client = Client::try_default()
         .await
@@ -203,14 +195,18 @@ async fn run(config: Config) -> anyhow::Result<()> {
         }),
         datapath_ready: std::sync::atomic::AtomicBool::new(!config.policy),
         attach: config.policy.then_some(attach),
+        services_ready: std::sync::atomic::AtomicBool::new(!config.services()),
     });
     server::observe_pool(&shared, &*shared.pool.lock().await);
     let loaded = load_datapath(&config, &shared)?;
-    // With policy on, the caches fill while the agent starts; the datapath waits for them.
-    let caches = config.policy.then(|| Caches::start(&client));
+    let balancer = load_balancer(&config)?;
+    // With policy or Services on, the caches fill while the agent starts; the datapath and
+    // the balancer wait for them.
+    let caches =
+        (config.policy || config.services()).then(|| Caches::start(&client, config.policy));
 
     let masquerade = config.masquerade.then_some(config.cluster_cidr);
-    masq::apply(masquerade).await?;
+    masq::apply(masquerade, config.services()).await?;
     Metrics::sync(&metrics.masquerade_syncs, true);
     let listener = bind(&config.socket)?;
     let server = tokio::spawn(server::serve(listener, Arc::clone(&shared)));
@@ -221,21 +217,68 @@ async fn run(config: Config) -> anyhow::Result<()> {
     install::config(&config.cni_conf_dir, &config.socket, config.mtu)
         .context("writing the CNI configuration")?;
     info!(socket = %config.socket.display(), "serving the plugin");
+    let balancing = balancer.zip(caches.clone()).map(|(balancer, caches)| {
+        tokio::spawn(balancer::run(
+            Arc::clone(&shared),
+            balancer,
+            caches,
+            config.node_name.clone(),
+            config.resync,
+        ))
+    });
     let datapath = loaded.map(|(datapath, events)| {
         tokio::spawn(controller::run(
             Arc::clone(&shared),
             datapath,
             events,
-            caches,
+            caches.filter(|_| config.policy),
             attach_requests,
             config.resync,
         ))
     });
-    let following = follow_nodes(&config, nodes, pod_cidr, masquerade, &shared);
+    let following = Box::pin(follow_nodes(&config, nodes, pod_cidr, masquerade, &shared));
+    let following = with_balancer(balancing, following);
     let stopped = supervise(datapath, config.policy, &shared, following).await;
     server.abort();
     let _ = std::fs::remove_file(&config.socket);
     info!("stopped");
+    stopped
+}
+
+/// Registers the metrics and serves them, unless they are off.
+fn serve_metrics(config: &Config) -> Arc<Metrics> {
+    let mut registry = Registry::default();
+    let metrics = Arc::new(Metrics::register(&mut registry));
+    if let Some(addr) = config.metrics_addr {
+        let registry = Arc::new(registry);
+        tokio::spawn(async move {
+            if let Err(e) = metrics::serve(addr, registry).await {
+                error!(error = %e, %addr, "metrics server stopped");
+            }
+        });
+        info!(%addr, "serving /metrics and /healthz");
+    }
+    metrics
+}
+
+/// Runs `following` until the agent stops. A balancer that stops stops the agent too, so its
+/// node does not stay Ready while its Services go stale.
+async fn with_balancer(
+    balancing: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    following: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let Some(mut task) = balancing else {
+        return following.await;
+    };
+    let stopped = tokio::select! {
+        stopped = following => stopped,
+        ended = &mut task => Err(match ended {
+            Ok(Ok(())) => anyhow::anyhow!("the Service balancer stopped"),
+            Ok(Err(e)) => e.context("the Service balancer stopped"),
+            Err(e) => anyhow::anyhow!("the Service balancer failed: {e}"),
+        }),
+    };
+    task.abort();
     stopped
 }
 
@@ -311,6 +354,33 @@ fn load_datapath(
     }
 }
 
+/// Loads the Service balancer with Services on; failing to load stops the agent, so its node
+/// stays `NotReady` rather than start pods whose Services do not work. With Services off,
+/// pins an earlier agent left are removed.
+fn load_balancer(config: &Config) -> anyhow::Result<Option<Balancer>> {
+    let pins = Path::new(datapath::PIN_ROOT)
+        .join(&config.node_name)
+        .join(datapath::SERVICES_DIR);
+    if !config.services() {
+        if let Err(e) = balancer::remove_pins(&pins) {
+            warn!(error = %format!("{e:#}"), "cannot remove the pinned Service balancer of an earlier agent");
+        }
+        return Ok(None);
+    }
+    let balancer = Balancer::load(&balancer::Options {
+        pins,
+        cgroup: config.cgroup_dir.clone(),
+    })
+    .context(
+        "Services cannot be balanced on this node (services.enabled=false leaves them to kube-proxy)",
+    )?;
+    info!(
+        frontends = balancer.table().frontends.len(),
+        "Service balancer loaded"
+    );
+    Ok(Some(balancer))
+}
+
 /// Keeps routes in line with the cluster's nodes and re-applies the masquerade rules, until
 /// the agent is told to stop.
 async fn follow_nodes(
@@ -340,7 +410,7 @@ async fn follow_nodes(
                 None => anyhow::bail!("node watch ended"),
             },
             _ = resync.tick() => {
-                let result = masq::apply(masquerade).await;
+                let result = masq::apply(masquerade, config.services()).await;
                 Metrics::sync(&metrics.masquerade_syncs, result.is_ok());
                 if let Err(e) = result {
                     warn!("{e:#}");

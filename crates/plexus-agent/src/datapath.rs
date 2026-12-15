@@ -32,6 +32,9 @@ pub const PIN_ROOT: &str = "/sys/fs/bpf/plexus";
 /// The layout version of the pinned maps. Change it with any change to their keys or values.
 const MAPS_VERSION: &str = "v1";
 
+/// The directory under a node's pins that holds the Service balancer's maps and links.
+pub const SERVICES_DIR: &str = "services";
+
 /// The pinned policy maps.
 const POLICY_MAPS: [&str; 5] = ["ENDPOINTS", "IDENTITIES", "CIDRS", "POLICY", "CONNTRACK"];
 
@@ -105,7 +108,7 @@ impl std::fmt::Debug for Datapath {
 }
 
 /// Whether a BPF file system is mounted at [`BPF_FS`], from `/proc/self/mountinfo`.
-fn bpf_fs_mounted() -> bool {
+pub(crate) fn bpf_fs_mounted() -> bool {
     std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|info| {
         info.lines().any(|line| {
             let mut halves = line.splitn(2, " - ");
@@ -116,23 +119,42 @@ fn bpf_fs_mounted() -> bool {
     })
 }
 
-/// Removes the node's pins: the links, which detaches their programs, and the maps.
+/// Removes the node's policy pins: the links, which detaches their programs, and the maps.
+/// The Service balancer's pins, under [`SERVICES_DIR`], are its own.
 ///
 /// # Errors
 ///
-/// Fails if the directory exists and cannot be removed.
+/// Fails if the directory exists and an entry cannot be removed.
 pub fn remove_pins(pins: &Path) -> anyhow::Result<()> {
-    match std::fs::remove_dir_all(pins) {
-        Ok(()) => {
-            info!(dir = %pins.display(), "removed the pinned datapath");
-            Ok(())
+    let entries = match std::fs::read_dir(pins) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", pins.display())),
+    };
+    let mut removed = false;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading {}", pins.display()))?;
+        if entry.file_name() == SERVICES_DIR {
+            continue;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("removing {}", pins.display())),
+        let path = entry.path();
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        result.with_context(|| format!("removing {}", path.display()))?;
+        removed = true;
     }
+    // Empty once the balancer's pins are gone too.
+    let _ = std::fs::remove_dir(pins);
+    if removed {
+        info!(dir = %pins.display(), "removed the pinned datapath");
+    }
+    Ok(())
 }
 
-fn create_dir(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn create_dir(path: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -394,7 +416,7 @@ impl Datapath {
                 .flatten()
             {
                 let name = entry.file_name();
-                if name != MAPS_VERSION && name != "links" {
+                if name != MAPS_VERSION && name != "links" && name != SERVICES_DIR {
                     info!(dir = %entry.path().display(), "removing maps of another layout");
                     let _ = std::fs::remove_dir_all(entry.path());
                 }
@@ -437,7 +459,7 @@ fn attach_owned(
 }
 
 /// Gives the pinned link at `path` this program, or attaches it anew and pins the link.
-fn pin_attach(
+pub(crate) fn pin_attach(
     program: &mut SchedClassifier,
     index: u32,
     hook: TcAttachType,

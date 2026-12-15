@@ -6,7 +6,8 @@
   CRI-O) and no other CNI installed.
 - **Pod CIDRs allocated to nodes** by kube-controller-manager (`--allocate-node-cidrs` with a
   `--cluster-cidr`, which `kubeadm init --pod-network-cidr` and kind set up).
-- **kube-proxy** for Services (plexus does not replace it yet).
+- **kube-proxy** for Services, or plexus balancing them itself (`services.enabled`, which
+  also needs cgroup v2; see [without kube-proxy](#without-kube-proxy)).
 - **Nodes on one L2 network**, so a node can reach another node's pod CIDR through that
   node's address (no overlay yet). Linux nodes with nftables and IPv4 forwarding enabled.
 - IPv4 only for now.
@@ -42,6 +43,30 @@ against a schema, so a typo fails the install instead of being ignored.
 
 Check every node with the [CLI](cli.md): `plexus status`.
 
+## Without kube-proxy
+
+With `services.enabled=true`, plexus balances Services in eBPF: cluster IPs where pods and
+the node's own processes connect, NodePorts, external IPs and load-balancer IPs on the node's
+interfaces ([how](architecture.md#services)). Since nothing balances the `kubernetes` Service
+before the agents run, give them the API server's address:
+
+```sh
+helm install plexus oci://ghcr.io/andreibadescu/charts/plexus --namespace kube-system \
+  --set clusterCIDR=10.244.0.0/16 --set services.enabled=true \
+  --set apiServer.host=<control plane address or name> --set apiServer.port=6443
+```
+
+Create new clusters without kube-proxy (`kubeadm init --skip-phases=addon/kube-proxy`, or
+`kubeProxyMode: none` in a kind configuration). On an existing cluster, install or upgrade
+plexus with these settings first; its programs take over at once, since they translate a
+connection before kube-proxy's rules see it. Then delete the `kube-proxy` DaemonSet and
+remove its rules on each node (`kube-proxy --cleanup`, or reboot). Nodes stay `NotReady`
+until their agent has written the Service maps.
+
+What is not covered yet: SCTP Services, session affinity, topology hints, health-check node
+ports and `loadBalancerSourceRanges` (such Services' load-balancer addresses are not served).
+Keep kube-proxy if you need them.
+
 ## Try it on kind
 
 ```sh
@@ -59,6 +84,8 @@ nodes:
 YAML
 kind create cluster --config kind.yaml
 kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/download/plexus.yaml
+# Without kube-proxy: add "kubeProxyMode: none" under networking, and install with Helm and
+# --set services.enabled=true --set apiServer.host=kind-control-plane --set apiServer.port=6443
 kubectl wait --for=condition=Ready nodes --all --timeout=3m
 kubectl run web --image=nginx --port=80 && kubectl expose pod web
 kubectl run client --rm -it --image=busybox -- wget -qO- http://web
@@ -84,8 +111,9 @@ Each release also lists `SHA256SUMS` for its files.
 
 `helm upgrade` or `kubectl apply` with the new manifest. Agents roll one node at a time.
 Running pods keep their addresses: the agent keeps them in `/var/lib/plexus/ipam.json` on
-the node. Network policies stay enforced while an agent is replaced: the programs and their
-maps are pinned in the BPF file system, and the new agent swaps in its programs atomically.
+the node. Network policies stay enforced, and Services balanced, while an agent is replaced:
+the programs and their maps are pinned in the BPF file system, and the new agent swaps in its
+programs atomically.
 
 ## Uninstall
 
@@ -94,7 +122,8 @@ helm uninstall plexus -n kube-system   # or: kubectl delete -f plexus.yaml
 ```
 
 The plugin and its configuration stay on the nodes, so existing pods keep working until they
-are replaced, and so do the pinned policy programs on their interfaces. To remove plexus
+are replaced, and so do the pinned policy and Service programs. A cluster without kube-proxy
+needs another Service proxy before plexus goes. To remove plexus
 from a node completely, after its pods are gone, run on it:
 
 ```sh

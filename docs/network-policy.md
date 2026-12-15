@@ -23,7 +23,9 @@ pod's interface. It is on by default (`policy.enabled`, see [configuration](conf
   it is allowed when every ready backend of that port is allowed. Egress rules can therefore
   name the pods behind a Service, and a pod reaches it by name once DNS is allowed too. The
   backends are the ones kube-proxy uses: endpoint slice ports without a name, without a
-  number or numbered 0 give none, and a Service port without backends is refused.
+  number or numbered 0 give none, and a Service port without backends is refused. With
+  plexus balancing Services (`services.enabled`), the pod's packets already carry the address
+  of the backend chosen, so that backend decides.
 - **From the first packet.** A new pod's ADD returns only once its rules are in place, so its
   containers never run unprotected. ADD needs the pod's namespace and name in `CNI_ARGS`,
   which containerd and CRI-O always pass, and fails without them, since no policy could
@@ -96,9 +98,11 @@ so replies and the rest of a connection pass without another decision.
 - Host-network pods are not selected: their traffic is their node's, and other nodes'
   addresses are matched by `ipBlock` rules or rules for every peer. NodePort traffic that
   kube-proxy rewrote to a node's address counts as that node's.
-- Egress to NodePorts, external IPs and load-balancer addresses is judged by the address the
-  pod used. A backend added to a Service with labels the rules refuse is refused from the next
-  sync, and kube-proxy may pick it before then.
+- With kube-proxy, egress to NodePorts, external IPs and load-balancer addresses is judged by
+  the address the pod used, and a backend added to a Service with labels the rules refuse is
+  refused from the next sync, while kube-proxy may pick it before then. With plexus
+  balancing Services, every connection is judged on its backend. Traffic from outside that
+  plexus sends to a backend on another node arrives with the first node's address.
 - A connection allowed once stays allowed while its entry in the connection table lasts,
   even if a policy change would now refuse it. An entry lasts until 6 hours (TCP) or 2
   minutes (other protocols) pass without a packet, or until the table, which holds 65,536

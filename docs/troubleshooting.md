@@ -16,7 +16,11 @@ route sync, and exits 1 when a node is not fully served.
   running yet. An agent that exits with `network policies cannot be enforced on this node`
   lacks Linux 6.6, the `BPF` capability or the BPF file system at `/sys/fs/bpf` (kind nodes
   need the host's, see [installation](installation.md#try-it-on-kind)); the rest of its log
-  line says which. Fix that, or set `policy.enabled=false`.
+  line says which. Fix that, or set `policy.enabled=false`. With `services.enabled`, the node
+  is also not ready until its Service maps are written; an agent that exits with `Services
+  cannot be balanced on this node` lacks the same, or cgroup v2 at `/sys/fs/cgroup`.
+- **Agents cannot reach the API server** in a cluster without kube-proxy: set
+  `apiServer.host` and `apiServer.port` ([configuration](configuration.md)).
 
 ## Pods stay in ContainerCreating
 
@@ -90,6 +94,21 @@ suspended or stuck: the agent ends a stream whose client takes no data for 10 se
 logs `the flow client took no data`. Start the command again. Flows missing under load show
 up in `plexus_flow_events_lost_total`, and a frame with a VLAN tag is never observed.
 
+## A Service does not answer
+
+With `services.enabled`:
+
+- **"Connection refused" at once**: the Service port has no backends the node may use. Check
+  `kubectl get endpointslices -l kubernetes.io/service-name=<name>` for ready endpoints with a
+  port of the right name and protocol. With `internalTrafficPolicy: Local`, the client's node
+  needs a backend of its own.
+- **A NodePort answers on some nodes only**: with `externalTrafficPolicy: Local`, only nodes
+  with a backend answer, by design. NodePorts answer on the addresses of the node's
+  interfaces, not on `127.0.0.1`.
+- **SCTP Services** are not balanced; keep kube-proxy for them.
+- `plexus_service_syncs_total{result="error"}` rising means the maps cannot be written; the
+  agent's log says why. `plexus_service_frontends` counts what the node balances.
+
 ## Inspecting a node
 
 ```sh
@@ -97,5 +116,6 @@ cat /var/lib/plexus/ipam.json          # addresses held, by container and pod
 ls -l /opt/cni/bin/plexus /etc/cni/net.d/05-plexus.conflist
 ip -d link show type veth              # one plx… interface per pod
 ls /sys/fs/bpf/plexus/NODE             # pinned policy maps (v1) and links
+ls /sys/fs/bpf/plexus/NODE/services    # pinned Service maps (v1) and links
 curl -s localhost:9965/metrics         # the agent's metrics
 ```

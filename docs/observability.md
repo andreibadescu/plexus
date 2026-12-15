@@ -25,6 +25,9 @@ as text when asked.
 | `plexus_policy_isolated_pods` | gauge | `direction` | Pods on the node isolated by network policies, `egress` or `ingress`. |
 | `plexus_policy_rules` | gauge | | Entries in the node's policy rule map. |
 | `plexus_policy_drops_total` | counter | `direction` | Packets network policies dropped, read every second: `egress` when the pod sent them, `ingress` when it would have received them. Includes packets whose transport header is cut short. |
+| `plexus_service_syncs_total` | counter | `result` | Service balancer syncs, `ok` or `error`: the Service maps recomputed and written after a change or at a resync. With `services.enabled` only. |
+| `plexus_service_frontends` | gauge | | Addresses, ports and protocols the node balances, once for clients on the node and once for traffic from outside where both apply. |
+| `plexus_service_backends` | gauge | | Entries in the node's backend sets; frontends with the same backends share one. |
 
 ### Scraping
 

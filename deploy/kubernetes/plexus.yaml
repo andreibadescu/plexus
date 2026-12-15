@@ -15,8 +15,9 @@ metadata:
 
 ---
 # Source: plexus/templates/rbac.yaml
-# The agent only reads: Nodes for their pod CIDRs and addresses, and with policy.enabled what
-# network policies select and allow.
+# The agent only reads: Nodes for their pod CIDRs and addresses, with policy.enabled what
+# network policies select and allow, and with policy.enabled or services.enabled Services and
+# their endpoint slices.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -31,10 +32,13 @@ rules:
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
-    resources: ["pods", "namespaces", "services"]
+    resources: ["pods", "namespaces"]
     verbs: ["list", "watch"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
+    verbs: ["list", "watch"]
+  - apiGroups: [""]
+    resources: ["services"]
     verbs: ["list", "watch"]
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
@@ -87,7 +91,8 @@ spec:
 ---
 # Source: plexus/templates/daemonset.yaml
 # One agent per node. It installs the CNI plugin and configuration on the node, hands out
-# pod addresses, routes between nodes and observes the pods' flows.
+# pod addresses, routes between nodes, enforces network policies, observes the pods' flows
+# and balances Services.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -104,7 +109,7 @@ metadata:
     ignore-check.kube-linter.io/writable-host-mount: "It installs the CNI plugin and configuration and keeps its socket and state on the host."
     ignore-check.kube-linter.io/no-node-affinity: "A CNI agent must run on every node."
     ignore-check.kube-linter.io/non-isolated-pod: "NetworkPolicy does not apply to host-network pods."
-    ignore-check.kube-linter.io/sensitive-host-mounts: "/sys/fs/bpf holds the pinned datapath, so policies stay enforced while the agent restarts."
+    ignore-check.kube-linter.io/sensitive-host-mounts: "/sys/fs/bpf holds the pinned datapath, so policies and Services stay in force while the agent restarts; with services.enabled the Service programs attach to the root of /sys/fs/cgroup, mounted read-only."
 spec:
   selector:
     matchLabels:
@@ -154,6 +159,8 @@ spec:
               value: "true"
             - name: PLEXUS_POLICY
               value: "true"
+            - name: PLEXUS_SERVICES
+              value: "false"
             - name: PLEXUS_LOG_LEVEL
               value: "info"
             - name: PLEXUS_LOG_FORMAT

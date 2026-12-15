@@ -17,7 +17,11 @@ caps_patched=false
 follower=
 paused_agent=
 policy_off=false
+services_off=false
 other=plexus-e2e-other
+# An external IP of the solo Service; the test VM routes it to a node while it is checked.
+ext_ip=198.51.100.80
+ext_route=false
 
 k() { kubectl --context kind-plexus "$@"; }
 pass() { passed=$((passed + 1)); echo "PASS | $1 | $2"; }
@@ -30,6 +34,10 @@ cleanup() {
     if [ "$policy_off" = true ]; then
         k -n kube-system set env ds/plexus-agent -c agent PLEXUS_POLICY=true >/dev/null 2>&1 || true
     fi
+    if [ "$services_off" = true ]; then
+        k -n kube-system set env ds/plexus-agent -c agent PLEXUS_SERVICES=true >/dev/null 2>&1 || true
+    fi
+    [ "$ext_route" = false ] || sudo ip route del "$ext_ip/32" 2>/dev/null || true
     [ -z "$follower" ] || kill "$follower" 2>/dev/null || true
     [ -z "$paused_agent" ] || docker exec "$w1" kill -CONT "$paused_agent" 2>/dev/null || true
     if [ "$caps_patched" = true ]; then
@@ -61,6 +69,10 @@ pod_ip() { k -n "$ns" get pod "$1" -o jsonpath='{.status.podIP}'; }
 node_cidr() { k get node "$1" -o jsonpath='{.spec.podCIDR}'; }
 node_ip() { k get node "$1" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}'; }
 fetch() { k -n "$ns" exec "$1" -- wget -qO- -T 5 "$2" || echo "(no answer)"; }
+# outside URL: a request from the test VM, which is outside the cluster on the nodes' network.
+outside() { curl -s -m 3 "$1" || echo "(no answer)"; }
+svc_ip() { k -n "$ns" get service "$1" -o jsonpath='{.spec.clusterIP}'; }
+ms() { date +%s%3N; }
 plx_links() { docker exec "$1" ip -o link show | grep -c ': plx' || true; }
 leased() { docker exec "$1" cat /var/lib/plexus/ipam.json | grep -q "\"ip\": \"$2\""; }
 agents_gone() { [ -z "$(k -n kube-system get pods -l app.kubernetes.io/name=plexus-agent -o name)" ]; }
@@ -106,6 +118,15 @@ in_pod() {
     netns=$(pod_netns "$1" "$2")
     shift 2
     sudo nsenter --net="$netns" "$@"
+}
+# in_node_pod POD NODE COMMAND...: like in_pod, but also in NODE's cgroup, so the Service
+# programs on the node's root cgroup apply to its sockets, as they do to the pod's own.
+in_node_pod() {
+    netns=$(pod_netns "$1" "$2")
+    cgroup=$(sed -n 's/^0:://p' "/proc/$(docker inspect -f '{{.State.Pid}}' "$2")/cgroup")
+    shift 2
+    # shellcheck disable=SC2016 # The script expands in the root shell.
+    sudo sh -c 'echo $$ > "/sys/fs/cgroup$1/cgroup.procs" && netns=$2 && shift 2 && exec nsenter --net="$netns" "$@"' sh "$cgroup" "$netns" "$@"
 }
 # udp_probe POD NODE HOST PORT: answered, refused or timeout.
 udp_probe() { in_pod "$1" "$2" python3 "$dir/tests/e2e/frames.py" - udp "$4" "$3"; }
@@ -180,6 +201,7 @@ YAML
 server server-a "$w1"
 server server-b "$w2"
 pod client-a "$w1" '"pause"'
+pod client-b "$w2" '"pause"'
 k -n "$ns" wait --for=condition=Ready pod --all --timeout=180s >/dev/null
 
 echo "== Checks"
@@ -266,6 +288,160 @@ if [ "$routes_rows" -ne 6 ] || [ "$via" != "$(node_ip "$w2")" ]; then
 fi
 pass "The CLI lists routes" "6 routes; $w1 reaches $(node_cidr "$w2") via $via"
 
+echo "== Services"
+# No kube-proxy runs: the agents reach the API server by the control plane's name, and
+# plexus balances every Service, the cluster DNS and the kubernetes Service included.
+kube_proxy=$(k -n kube-system get daemonset kube-proxy --ignore-not-found -o name)
+kube_rules=$(docker exec "$w1" sh -c 'iptables-save 2>/dev/null; nft list ruleset 2>/dev/null' | grep -c 'KUBE-SVC' || true)
+api_host=$(k -n kube-system get daemonset plexus-agent -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="KUBERNETES_SERVICE_HOST")].value}')
+dns_ip=$(k -n kube-system get service kube-dns -o jsonpath='{.spec.clusterIP}')
+if [ -n "$kube_proxy" ] || [ "$kube_rules" != 0 ] || [ "$api_host" != "$cp" ]; then
+    fail "Pods reach Services without kube-proxy" "kube-proxy: ${kube_proxy:-none}; KUBE-SVC rules on $w1: $kube_rules; agents' API server: ${api_host:-the Service}"
+fi
+got=$(fetch client-a "http://server-b.$ns:8080/hostname")
+[ "$got" = server-b ] || fail "Pods reach Services without kube-proxy" "client-a -> server-b.$ns got '$got'"
+pass "Pods reach Services without kube-proxy" "no kube-proxy DaemonSet and no KUBE-SVC rules on $w1, agents reach the API server at $api_host; 3 nodes Ready; client-a resolved server-b.$ns through the DNS cluster IP $dns_ip and server-b answered"
+
+# web: two backends on different nodes, with a NodePort and a UDP port. solo, solo-local
+# and solo-internal: server-b alone, behind a NodePort and an external IP, with
+# externalTrafficPolicy: Local, and with internalTrafficPolicy: Local. empty: no backends.
+for p in web-1:$w1 web-2:$w2; do
+    k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: ${p%%:*}, namespace: $ns, labels: {app: web}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: ${p#*:}}
+  terminationGracePeriodSeconds: 1
+  containers: [{name: main, image: $agnhost, args: ["netexec", "--http-port=8080", "--udp-port=8081"]}]
+YAML
+done
+k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Service
+metadata: {name: web, namespace: $ns}
+spec:
+  type: NodePort
+  selector: {app: web}
+  ports:
+    - {name: http, port: 80, targetPort: 8080, nodePort: 30080}
+    - {name: udp, port: 81, targetPort: 8081, protocol: UDP}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: solo, namespace: $ns}
+spec:
+  type: NodePort
+  selector: {app: server-b}
+  externalIPs: [$ext_ip]
+  ports: [{port: 8080, nodePort: 30082}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: solo-local, namespace: $ns}
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector: {app: server-b}
+  ports: [{port: 8080, nodePort: 30083}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: solo-internal, namespace: $ns}
+spec:
+  internalTrafficPolicy: Local
+  selector: {app: server-b}
+  ports: [{port: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: empty, namespace: $ns}
+spec:
+  selector: {app: nobody}
+  ports: [{port: 80}]
+YAML
+k -n "$ns" wait --for=condition=Ready pod/web-1 pod/web-2 --timeout=120s >/dev/null
+web_ip=$(svc_ip web)
+sb_svc=$(svc_ip server-b)
+w1_ip=$(node_ip "$w1")
+w2_ip=$(node_ip "$w2")
+vm_ip=$(ip -4 route get "$w2_ip" | awk '{ for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1) }')
+# hosts COUNT: which backends answer COUNT connections from client-a to web, as "NAME N, ...".
+hosts() {
+    k -n "$ns" exec client-a -- sh -c "for i in \$(seq $1); do wget -qO- -T 3 http://$web_ip/hostname; echo; done" 2>/dev/null |
+        sort | uniq -c | awk '{ printf "%s %s, ", $2, $1 }'
+}
+spread() { answered=$(hosts 20); case "$answered" in *web-1*web-2*) true ;; *) false ;; esac; }
+retry 30 spread || fail "Connections are spread over the ready backends" "20 connections from client-a to $web_ip: ${answered:-none}"
+pass "Connections are spread over the ready backends" "20 connections from client-a ($w1) to web's cluster IP $web_ip:80 answered by ${answered%, }"
+
+udp_answer() { udp_from=$(in_node_pod client-a "$w1" python3 "$dir/tests/e2e/frames.py" - udpfrom 81 "$web_ip"); [ "$udp_from" = "answered from $web_ip:81" ]; }
+retry 10 udp_answer || fail "Replies come from the Service address" "an unconnected UDP socket in client-a's namespace sent to $web_ip:81: $udp_from"
+pass "Replies come from the Service address" "an unconnected UDP socket in client-a's namespace and $w1's cgroup sent to $web_ip:81: $udp_from"
+
+got=$(docker exec "$w1" curl -s -m 5 "http://$web_ip/hostname" || true)
+case "$got" in web-1 | web-2) ;; *) fail "The node reaches Services" "$w1 got '$got' from $web_ip" ;; esac
+pass "The node reaches Services" "curl in $w1's own network namespace to $web_ip:80 answered $got"
+
+got=$(k -n "$ns" exec server-b -- wget -qO- -T 5 "http://server-b.$ns:8080/hostname" 2>/dev/null || echo "(no answer)")
+[ "$got" = server-b ] || fail "A pod reaches itself through its Service" "server-b got '$got'"
+pass "A pod reaches itself through its Service" "server-b, the only backend of server-b.$ns, got '$got' through it"
+
+empty_ip=$(svc_ip empty)
+start=$(ms)
+out=$(k -n "$ns" exec client-a -- wget -qO- -T 5 "http://$empty_ip/" 2>&1 || true)
+took=$(($(ms) - start))
+if ! echo "$out" | grep -q 'Connection refused' || [ "$took" -ge 3000 ]; then
+    fail "A Service without backends refuses connections" "client-a -> $empty_ip:80 after $took ms: $out"
+fi
+pass "A Service without backends refuses connections" "client-a -> empty ($empty_ip:80): '$(echo "$out" | grep -m1 'Connection refused')' after $took ms, kubectl exec included"
+
+int_ip=$(svc_ip solo-internal)
+local_only() {
+    near=$(fetch client-b "http://$int_ip:8080/hostname")
+    far=$(k -n "$ns" exec client-a -- wget -qO- -T 5 "http://$int_ip:8080/hostname" 2>&1 || true)
+    [ "$near" = server-b ] && echo "$far" | grep -q 'Connection refused'
+}
+retry 20 local_only || fail "A local internal traffic policy uses only the node's backends" "client-b ($w2): $near; client-a ($w1): $far"
+pass "A local internal traffic policy uses only the node's backends" "solo-internal ($int_ip:8080), its only backend on $w2: client-b on $w2 got $near; client-a on $w1: '$(echo "$far" | grep -m1 'Connection refused')'"
+
+nodeports() {
+    near=$(outside "http://$w2_ip:30082/clientip")
+    far=$(outside "http://$w1_ip:30082/clientip")
+    [ "${near%:*}" = "$vm_ip" ] && [ "${far%:*}" = "$w1_ip" ]
+}
+retry 20 nodeports || fail "NodePorts answer from outside the cluster" "from the test VM ($vm_ip): $w2_ip:30082 -> $near, $w1_ip:30082 -> $far"
+pass "NodePorts answer from outside the cluster" "from the test VM ($vm_ip), solo's NodePort 30082: on $w2, server-b's node, server-b saw ${near%:*}; on $w1 it answered too and server-b saw ${far%:*}, $w1's address"
+
+local_policy() {
+    kept=$(outside "http://$w2_ip:30083/clientip")
+    gone=$(outside "http://$w1_ip:30083/clientip")
+    [ "${kept%:*}" = "$vm_ip" ] && [ "$gone" = "(no answer)" ]
+}
+retry 20 local_policy || fail "A local external traffic policy keeps the client's address" "$w2_ip:30083 -> $kept, $w1_ip:30083 -> $gone"
+pass "A local external traffic policy keeps the client's address" "solo-local's NodePort 30083 from the test VM: on $w2 server-b saw ${kept%:*}, the VM's own address; on $w1, without a backend: $gone"
+
+ext_route=true
+sudo ip route replace "$ext_ip/32" via "$w1_ip"
+external() { [ "$(outside "http://$ext_ip:8080/hostname")" = server-b ]; }
+retry 20 external || fail "External IPs are served" "$ext_ip:8080 via $w1: $(outside "http://$ext_ip:8080/hostname")"
+sudo ip route del "$ext_ip/32"
+ext_route=false
+pass "External IPs are served" "the test VM routed solo's external IP $ext_ip via $w1: $ext_ip:8080 answered server-b, which runs on $w2"
+
+frontends=$(metric "$w1" plexus_service_frontends)
+backends=$(metric "$w1" plexus_service_backends)
+syncs=$(metric "$w1" 'plexus_service_syncs_total{result="ok"}')
+if [ "${frontends:-0}" -le 0 ] || [ "${backends:-0}" -le 0 ] || [ "${syncs:-0}" -le 0 ]; then
+    fail "Service metrics are exposed" "frontends $frontends, backends $backends, ok syncs $syncs on $w1"
+fi
+pass "Service metrics are exposed" "$w1 /metrics: $frontends frontends, $backends backend entries, $syncs ok syncs"
+
+k -n "$ns" delete pod web-2 --wait=true >/dev/null
+only_web1() { answered=$(hosts 10); [ "$answered" = "web-1 10, " ]; }
+retry 30 only_web1 || fail "Backends follow their pods" "10 connections to $web_ip after deleting web-2: $answered"
+pass "Backends follow their pods" "web-2 deleted: 10 of 10 connections from client-a to $web_ip answered by web-1"
+
 echo "== Flows"
 sb=$ns/server-b:8080
 fetch client-a "http://$(pod_ip server-b):8080/hostname" >/dev/null
@@ -347,7 +523,6 @@ fi
 pass "A cut-short transport header is dropped" "on $client_if ($w1), no policy: the UDP packet ending 2 bytes into its header, the rest of a header after it (192.0.2.1:40004), and the TCP first fragment with 8 header bytes (:40005) failed to send (ENOBUFS), raised ingress drops $cut_before -> $cut_after and showed no flow; the later fragment (:40006) was sent and not counted"
 
 # Pause w1's agent so the ring buffer (about 5,400 events) overflows, then time the metric.
-ms() { date +%s%3N; }
 lost_before=$(metric "$w1" plexus_flow_events_lost_total)
 agent_id=$(docker exec "$w1" crictl ps --name '^agent$' --label io.kubernetes.pod.namespace=kube-system --state running -q | head -1)
 agent_pid=$(docker exec "$w1" crictl inspect --output go-template --template '{{.info.pid}}' "$agent_id")
@@ -369,7 +544,6 @@ pass "Lost events reach the metric within seconds" "8,000 new flows on $client_i
 echo "== Network policy"
 k label namespace "$ns" team=e2e >/dev/null
 k -n "$ns" label pod client-a role=client >/dev/null
-pod client-b "$w2" '"pause"'
 k create namespace "$other" >/dev/null
 k apply -f - >/dev/null <<YAML
 apiVersion: v1
@@ -615,8 +789,10 @@ got=$(fetch client-a "http://$server_b:8080/hostname")
 why=$(k -n kube-system logs ds/plexus-agent --previous --tail=1 2>/dev/null | grep -o 'network policies cannot be enforced[^"]*' | head -1 | cut -c1-60)
 pass "An agent that cannot enforce policy keeps its node NotReady" "without BPF, policy on: 0 of 3 nodes Ready, 0 agents ready (${why:-no log}); client-a -> server-a still refused, -> server-b answered"
 
+# Without BPF the balancer cannot load either, so Services go off too.
 policy_off=true
-k -n kube-system set env ds/plexus-agent -c agent PLEXUS_POLICY=false >/dev/null
+services_off=true
+k -n kube-system set env ds/plexus-agent -c agent PLEXUS_POLICY=false PLEXUS_SERVICES=false >/dev/null
 k -n kube-system rollout status ds/plexus-agent --timeout=180s >/dev/null
 k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null || fail "An observer that cannot load leaves pod networking working" "a node is not Ready"
 got=$(fetch client-a "http://$server_b:8080/hostname")
@@ -631,14 +807,21 @@ pass "An observer that cannot load leaves pod networking working" "without BPF, 
 got=$(fetch client-a "http://$sa:8080/hostname")
 [ "$got" = server-a ] || fail "Turning policy off removes enforcement" "client-a -> server-a got '$got' with policy off"
 pass "Turning policy off removes enforcement" "agents started with policy.enabled=false removed the pinned datapath: client-a -> server-a answered $got despite deny-server-a"
+balancer_gone() { ! docker exec "$w1" test -e "/sys/fs/bpf/plexus/$w1/services"; }
+retry 30 balancer_gone || fail "Turning Service load balancing off removes it" "/sys/fs/bpf/plexus/$w1/services is still there"
+refused client-a "http://$sb_svc:8080/hostname" || fail "Turning Service load balancing off removes it" "client-a -> $sb_svc:8080 answered with Services off"
 
 k -n kube-system patch ds plexus-agent --type json -p "$restore_caps" >/dev/null
-k -n kube-system set env ds/plexus-agent -c agent PLEXUS_POLICY=true >/dev/null
+k -n kube-system set env ds/plexus-agent -c agent PLEXUS_POLICY=true PLEXUS_SERVICES=true >/dev/null
 caps_patched=false
 policy_off=false
+services_off=false
 k -n kube-system rollout status ds/plexus-agent --timeout=180s >/dev/null
 k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
 retry 30 refused client-a "http://$sa:8080/hostname" || fail "A default-deny policy refuses new connections" "not enforced again after the agents came back"
+balanced_again() { [ "$(fetch client-a "http://$sb_svc:8080/hostname")" = server-b ]; }
+retry 60 balanced_again || fail "Turning Service load balancing off removes it" "client-a -> $sb_svc:8080 does not answer with Services back on"
+pass "Turning Service load balancing off removes it" "agents started with services.enabled=false removed /sys/fs/bpf/plexus/$w1/services: client-a -> server-b's cluster IP $sb_svc:8080 got no answer; with it back on, server-b answered"
 
 for verb in DEL DEL STATUS; do
     docker exec "$w1" sh -c "echo '{\"cniVersion\":\"1.1.0\",\"name\":\"plexus\",\"type\":\"plexus\"}' |
@@ -655,6 +838,12 @@ refused client-a "http://$sa:8080/hostname" || fail "Policy holds while the agen
 got=$(fetch client-a "http://$(pod_ip server-b):8080/hostname")
 [ "$got" = server-b ] || fail "Policy holds while the agent is away" "client-a -> server-b got '$got' without agents"
 pass "Policy holds while the agent is away" "no agent on any node: client-a -> server-a still refused by the pinned programs, client-a -> server-b answered $got"
+by_cluster_ip=$(fetch client-a "http://$sb_svc:8080/hostname")
+by_node_port=$(outside "http://$w1_ip:30082/hostname")
+if [ "$by_cluster_ip" != server-b ] || [ "$by_node_port" != server-b ]; then
+    fail "Services keep working while the agent is away" "client-a -> $sb_svc:8080: $by_cluster_ip; test VM -> $w1_ip:30082: $by_node_port"
+fi
+pass "Services keep working while the agent is away" "no agent on any node: client-a -> server-b's cluster IP $sb_svc:8080 answered $by_cluster_ip; the test VM -> $w1_ip:30082 answered $by_node_port"
 pod waiter "$w1" '"pause"'
 sleep 20
 phase=$(k -n "$ns" get pod waiter -o jsonpath='{.status.phase}')

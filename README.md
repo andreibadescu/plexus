@@ -8,10 +8,10 @@
 A Kubernetes CNI written in Rust.
 Overview: [stack.andreibadescu.com/cni](https://stack.andreibadescu.com/cni).
 
-plexus gives every pod an address, connects pods across nodes, and enforces NetworkPolicy and
-shows the flows pods make through eBPF programs on their interfaces. It is small enough to read
-in a weekend: about 9,500 lines of Rust with its tests and 600 lines of eBPF C, and every
-design choice written down with its trade-offs.
+plexus gives every pod an address, connects pods across nodes, and enforces NetworkPolicy,
+balances Services and shows the flows pods make through eBPF programs. It is small enough to
+read in a weekend: about 11,500 lines of Rust with its tests and 1,100 lines of eBPF C, and
+every design choice written down with its trade-offs.
 
 ```sh
 kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/download/plexus.yaml
@@ -29,6 +29,10 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
   ranges, ingress and egress, decided by label identities with a few map lookups per new
   connection. Stateful, enforced from a pod's first packet, and kept in force while the agent
   restarts.
+- **Services without kube-proxy.** Cluster IPs are balanced where pods and the node connect,
+  so packets carry the backend's address from the first one; NodePorts, external and
+  load-balancer IPs are translated on the node's interfaces. Backends and traffic policies as
+  kube-proxy chooses them, written without gaps, and kept working while the agent restarts.
 - **Flow visibility.** eBPF programs on every pod interface report new connections, TCP
   handshakes and closes with pod names, and whether a policy dropped them. `plexus observe`
   shows them from every node or follows them live.
@@ -36,8 +40,9 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
   JSON logs, health probes, and a Helm chart with a validated schema and documented defaults.
 - **Supply chain.** Multi-architecture images (amd64, arm64) from static binaries, scanned
   with Trivy, signed with cosign, with SBOMs. Dependencies are pinned and at least 7 days old.
-- **Tested for real.** Every push runs the end-to-end test on a three-node cluster: 50
-  checks, from "pods on different nodes connect" to "policy holds while the agent is away".
+- **Tested for real.** Every push runs the end-to-end test on a three-node cluster without
+  kube-proxy: 64 checks, from "pods on different nodes connect" to "policy holds while the
+  agent is away".
 
 ## How it works
 
@@ -52,7 +57,7 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
 | Part | Role |
 | --- | --- |
 | `plexus-cni` | The plugin the container runtime runs for each pod: creates the veth pair, the pod's /32 address, its link-local gateway and the node's route to it. Stateless. |
-| `plexus-agent` | A DaemonSet: owns each node's pod addresses, answers the plugin over a unix socket, routes between nodes, masquerades, enforces network policies and observes flows with eBPF, exports metrics, installs the plugin. |
+| `plexus-agent` | A DaemonSet: owns each node's pod addresses, answers the plugin over a unix socket, routes between nodes, masquerades, enforces network policies, observes flows and balances Services with eBPF, exports metrics, installs the plugin. |
 | `plexus-api` | The small JSON protocol between them. |
 | `plexus` | The CLI: reads every agent through the Kubernetes API. |
 
@@ -105,8 +110,8 @@ plexus-worker         ready  0.2.0    10.244.1.0/24  2/253      2       ok, 12s 
 | `plexus` CLI: status, endpoints, routes | done |
 | Flow observer in eBPF: `plexus observe` | done |
 | NetworkPolicy in eBPF with label identities | done |
-| kube-proxy replacement in eBPF | next |
-| Overlay (VXLAN/Geneve) and WireGuard encryption | planned |
+| kube-proxy replacement in eBPF | done |
+| Overlay (VXLAN/Geneve) and WireGuard encryption | next |
 | BGP | planned |
 
 Plans and their evidence live in [`openspec/`](openspec/).

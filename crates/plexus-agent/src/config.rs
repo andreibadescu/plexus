@@ -17,6 +17,15 @@ pub enum LogFormat {
     Json,
 }
 
+/// Who balances Services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceProxy {
+    /// kube-proxy, or whatever else the cluster runs.
+    KubeProxy,
+    /// plexus, in eBPF.
+    Plexus,
+}
+
 /// Agent settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -52,9 +61,19 @@ pub struct Config {
     pub flows: bool,
     /// Whether network policies are enforced in eBPF (`PLEXUS_POLICY`, default true).
     pub policy: bool,
+    /// Who balances Services: plexus with `PLEXUS_SERVICES=true`, kube-proxy otherwise.
+    pub service_proxy: ServiceProxy,
+    /// The root of the node's cgroup v2 hierarchy, as mounted (`PLEXUS_CGROUP_DIR`).
+    pub cgroup_dir: PathBuf,
 }
 
 impl Config {
+    /// Whether plexus balances Services.
+    #[must_use]
+    pub fn services(&self) -> bool {
+        self.service_proxy == ServiceProxy::Plexus
+    }
+
     /// Reads the settings from the process environment.
     ///
     /// # Errors
@@ -99,6 +118,12 @@ impl Config {
             None | Some("true") => true,
             Some("false") => false,
             Some(other) => bail!("PLEXUS_POLICY {other:?} must be true or false"),
+        };
+
+        let service_proxy = match get("PLEXUS_SERVICES").as_deref() {
+            None | Some("false") => ServiceProxy::KubeProxy,
+            Some("true") => ServiceProxy::Plexus,
+            Some(other) => bail!("PLEXUS_SERVICES {other:?} must be true or false"),
         };
 
         let mtu = get("PLEXUS_MTU")
@@ -149,6 +174,8 @@ impl Config {
             plugin: path("PLEXUS_PLUGIN", "/usr/local/bin/plexus-cni"),
             flows,
             policy,
+            service_proxy,
+            cgroup_dir: path("PLEXUS_CGROUP_DIR", "/host/sys/fs/cgroup"),
         })
     }
 }
@@ -183,6 +210,8 @@ mod tests {
         assert_eq!(c.cni_conf_dir, PathBuf::from("/host/etc/cni/net.d"));
         assert!(c.flows);
         assert!(c.policy);
+        assert_eq!(c.service_proxy, ServiceProxy::KubeProxy);
+        assert_eq!(c.cgroup_dir, PathBuf::from("/host/sys/fs/cgroup"));
     }
 
     #[test]
@@ -196,10 +225,12 @@ mod tests {
             ("PLEXUS_RESYNC_SECONDS", "10"),
             ("PLEXUS_FLOWS", "false"),
             ("PLEXUS_POLICY", "false"),
+            ("PLEXUS_SERVICES", "true"),
         ]))
         .unwrap();
         assert!(!c.flows);
         assert!(!c.policy);
+        assert_eq!(c.service_proxy, ServiceProxy::Plexus);
         assert!(!c.masquerade);
         assert_eq!(c.mtu, Some(1450));
         assert_eq!(c.metrics_addr, None);
@@ -231,6 +262,7 @@ mod tests {
             ("PLEXUS_RESYNC_SECONDS", "1"),
             ("PLEXUS_FLOWS", "maybe"),
             ("PLEXUS_POLICY", "maybe"),
+            ("PLEXUS_SERVICES", "maybe"),
         ] {
             let err = Config::from_lookup(lookup(&[(key, value)])).unwrap_err();
             assert!(err.to_string().contains(key), "{key}={value}: {err}");

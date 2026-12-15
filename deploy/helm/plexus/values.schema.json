@@ -28,6 +28,21 @@
         "enabled": { "type": "boolean" }
       }
     },
+    "services": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "apiServer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": { "type": "string" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+      }
+    },
     "logging": {
       "type": "object",
       "additionalProperties": false,

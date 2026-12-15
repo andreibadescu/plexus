@@ -95,6 +95,12 @@ pub struct Metrics {
     pub policy_rules: Gauge,
     /// Packets the policy dropped, by direction.
     pub policy_drops: Family<DirectionLabels, Counter>,
+    /// Service balancer syncs by result.
+    pub service_syncs: Family<ResultLabels, Counter>,
+    /// Frontends in the Service maps.
+    pub service_frontends: Gauge,
+    /// Entries in the Service backend sets.
+    pub service_backends: Gauge,
 }
 
 impl Metrics {
@@ -118,6 +124,9 @@ impl Metrics {
             policy_isolated: Family::default(),
             policy_rules: Gauge::default(),
             policy_drops: Family::default(),
+            service_syncs: Family::default(),
+            service_frontends: Gauge::default(),
+            service_backends: Gauge::default(),
         };
         let build = Family::<BuildLabels, Gauge>::default();
         build
@@ -183,7 +192,38 @@ impl Metrics {
             metrics.flow_events_lost.clone(),
         );
         metrics.register_policy(r);
+        metrics.register_services(r);
         metrics
+    }
+
+    fn register_services(&self, r: &mut Registry) {
+        r.register(
+            "service_syncs",
+            "Service balancer syncs by result",
+            self.service_syncs.clone(),
+        );
+        r.register(
+            "service_frontends",
+            "Addresses, ports and protocols the node balances Services on, per scope",
+            self.service_frontends.clone(),
+        );
+        r.register(
+            "service_backends",
+            "Entries in the node's Service backend sets",
+            self.service_backends.clone(),
+        );
+    }
+
+    /// Records one Service balancer sync.
+    pub fn service_sync(&self, ok: bool) {
+        Self::sync(&self.service_syncs, ok);
+    }
+
+    /// Records what the Service maps hold.
+    pub fn service_state(&self, frontends: usize, backends: usize) {
+        let gauge = |count: usize| i64::try_from(count).unwrap_or(i64::MAX);
+        self.service_frontends.set(gauge(frontends));
+        self.service_backends.set(gauge(backends));
     }
 
     fn register_policy(&self, r: &mut Registry) {
@@ -369,6 +409,16 @@ mod tests {
             r#"plexus_policy_isolated_pods{direction="ingress"} 1"#,
             "plexus_policy_rules 12",
             r#"plexus_policy_drops_total{direction="ingress"} 4"#,
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        metrics.service_sync(true);
+        metrics.service_state(7, 5);
+        let text = render(&registry);
+        for want in [
+            r#"plexus_service_syncs_total{result="ok"} 1"#,
+            "plexus_service_frontends 7",
+            "plexus_service_backends 5",
         ] {
             assert!(text.contains(want), "{want}: {text}");
         }

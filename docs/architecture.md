@@ -8,7 +8,7 @@ plexus has three parts:
 - **`plexus-agent`**, a DaemonSet with one agent per node. It owns the node's pod addresses,
   answers the plugin over a unix socket, routes to the other nodes, masquerades traffic
   leaving the cluster, installs the plugin and its CNI configuration on the node, and
-  enforces network policies and observes the pods' flows with eBPF.
+  enforces network policies, observes the pods' flows and balances Services with eBPF.
 - **`plexus-api`**, the JSON protocol between the two: one request and one answer per
   connection on `/var/run/plexus/plexus.sock`.
 
@@ -49,8 +49,10 @@ plexus has three parts:
    for pod B → pod B's veth.
 2. **Other node:** pod A → host side → `10.244.2.0/24 via 172.18.0.4` → node 2 → its /32
    route for the pod. No encapsulation and no NAT, so the server sees pod A's address.
-3. **Service:** kube-proxy's iptables rules rewrite the ClusterIP to a backend pod as the
-   packet enters the node from pod A's veth. From there it is case 1 or 2.
+3. **Service:** with `services.enabled`, plexus rewrites the socket's destination from the
+   cluster IP to a backend when pod A connects, so the first packet already carries the
+   backend's address ([Services](#services)); otherwise kube-proxy's iptables rules rewrite it
+   as the packet enters the node from pod A's veth. From there it is case 1 or 2.
 4. **Outside:** pod A → host side → default route; the nftables `postrouting` rule
    masquerades it to the node's address.
 
@@ -116,7 +118,8 @@ until the datapath runs with every policy written.
 - **Services before NAT.** Egress is decided where the pod sends, before kube-proxy rewrites
   a cluster IP, so each Service's cluster IP has an identity, allowed for a port when the
   rules allow every ready backend of it. Ingress is decided after kube-proxy, on the real
-  client and port.
+  client and port. With plexus balancing Services, the pod's packets already carry the
+  backend's address, so egress is judged on the backend the connection was sent to.
 - **No gaps.** The plugin's ADD asks the agent to `attach` after wiring a pod; the agent writes
   the pod's rules, attaches the programs and only then answers, so containers start
   isolated. An ADD without the pod's namespace and name is refused before anything is wired,
@@ -162,18 +165,77 @@ until the datapath runs with every policy written.
   logs why, reports it to flow requests and to `plexus_flow_observer_up`, and carries on.
   Addresses, routes and readiness never depend on it.
 
+## Services
+
+With `services.enabled`, plexus balances Services in place of kube-proxy, in two places that
+read one table of frontends (`crates/plexus-agent/bpf/services.bpf.c`):
+
+```text
+ pod or node process                                       outside the node
+ connect() / sendto() 10.96.0.10:53                        client ──► node-ip:30080
+      │                                                                 │
+      ▼  cgroup programs on the node's root cgroup                     ▼  from_network (TCX ingress, eth0)
+ SERVICES  (cluster IP, port, protocol, local) → backend set          SERVICES (node-ip, 30080, tcp, external)
+ BACKENDS  (set, slot) → address, port, on this node                  NAT_FWD / NAT_REV: the flow and its replies
+      │                                                                 │  backend on another node: mark → masquerade
+      ▼                                                                 ▼
+ socket now connected to 10.244.2.7:53                      replies: to_network (TCX egress) rewrites the source back
+```
+
+- **At the socket, for clients on the node.** `connect4`, `sendmsg4`, `recvmsg4` and
+  `getpeername4` programs on the root of the node's cgroup hierarchy rewrite a TCP or UDP
+  socket's destination from a frontend (a cluster IP, a NodePort on one of the node's
+  addresses, an external or load-balancer IP) to a backend chosen at random, before the
+  kernel routes anything. Replies and `getpeername` show the frontend. Every packet then
+  carries the backend's address, so nothing is rewritten per packet, a pod reaching itself
+  through its own Service is plain local delivery, and the node's own processes are covered
+  too. A Service port without backends fails `connect` and `sendto` with "connection
+  refused", as kube-proxy's reject does.
+- **On the node's interfaces, for traffic from outside.** `from_network` rewrites the
+  destination of TCP and UDP packets for a NodePort, external IP or load-balancer IP to a
+  backend and records the flow; only a SYN starts a TCP flow. `to_network` rewrites the
+  source of the replies back. A backend on the node sees the client's address. Traffic for a
+  backend on another node is marked, and the `plexus` nftables table masquerades it to source
+  ports 32768-65535, above the NodePort range, so the replies come back through this node.
+- **Backends** are those kube-proxy would use: ready endpoints, or serving terminating ones
+  when none is ready; only the node's own for `internalTrafficPolicy: Local` (cluster IPs)
+  and `externalTrafficPolicy: Local` (traffic from outside). Clients on the node reach
+  NodePorts and external addresses through every backend.
+- **No gaps.** Frontends with the same backends share a backend set. A changed frontend is
+  pointed at a new set in one map update after the set is written, then the old set is
+  removed, so a connection never sees a frontend without backends or with a mix. UDP flows to
+  removed backends are cleared, as kube-proxy clears their connection tracking.
+- **Pinned and independent.** The maps live under `/sys/fs/bpf/plexus/NODE/services/v1` and
+  the links under `.../services/links`, apart from policy and the observer. Services keep
+  working while the agent restarts or is missing; a new agent swaps in its programs
+  atomically. A node is `NotReady` until its Service maps are written, and an agent that
+  cannot load the balancer exits. Without kube-proxy the agents reach the API server through
+  `apiServer.host`, since nothing balances the `kubernetes` Service before them.
+
+Limits: SCTP Services are not balanced (the kernel has no connect hook for SCTP sockets);
+session affinity, topology hints and health-check node ports are not implemented;
+load-balancer addresses of Services with `loadBalancerSourceRanges` are not served; NodePorts
+answer on the node's interface addresses, not on loopback; fragmented datagrams and ICMP
+errors for traffic from outside are not translated; a connected UDP socket keeps its backend
+until it reconnects; software inside a pod that captures connections with iptables (a sidecar
+proxy) sees the backend's address, not the cluster IP. The NodePort range must stay below
+32768.
+
 ## Security
 
 - The agent runs as root, because it writes the node's CNI directories. It drops every
   capability except `NET_ADMIN` (routes, nftables, attaching programs) and `BPF` (loading
   them), has a read-only root filesystem, no privilege escalation and the default seccomp
-  profile. From the API it reads Nodes, and with policy on pods, namespaces, network
-  policies, Services and endpoint slices; it writes nothing.
+  profile. From the API it reads Nodes, with policy on pods, namespaces and network
+  policies, and with policy or Services on Services and endpoint slices; it writes nothing.
+  With Services on it also mounts the node's cgroup hierarchy read-only, to attach the socket
+  programs to its root.
 - The programs read packet headers up to the ports and TCP flags, and the headers of the
   packet an ICMP error reports, only within the IPv4 packet, never payloads. The pinned
   policy maps and links are in a root-only directory of the BPF file system; the flow maps
   are not pinned, so no other process can open them. Flows are visible to whoever may exec
-  into the agent pods.
+  into the agent pods. The Service programs change only the destination of sockets and
+  packets for a frontend and the source of their replies.
 - A pod's packets with a source address other than its own are dropped, so no pod can take
   another's identity.
 - The socket is mode 0600 in a 0700 directory. The plugin, run by the container runtime as
@@ -187,7 +249,7 @@ until the datapath runs with every policy written.
 | --- | --- | --- |
 | Pod wiring | routed veth, static gateway neighbour | routed veth, eBPF |
 | Between nodes | native routing | native routing or VXLAN/Geneve |
-| Services | kube-proxy | eBPF kube-proxy replacement |
+| Services | eBPF at the socket for cluster IPs, on node interfaces for NodePorts; or kube-proxy | eBPF kube-proxy replacement, socket or per-packet, with session affinity, Maglev and DSR |
 | NetworkPolicy | eBPF, node-local label identities, Service backends resolved before NAT | eBPF, cluster-wide identities, its own Service load balancing |
 | Visibility | Prometheus metrics, eBPF flow events with verdicts (`plexus observe`) | Hubble flows and metrics |
 | IPAM | per-node CIDR from Kubernetes | several modes |

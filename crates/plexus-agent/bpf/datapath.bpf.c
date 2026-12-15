@@ -398,7 +398,9 @@ static __always_inline int ct_related(struct __sk_buff *skb, const struct packet
 	    inner.protocol == IPPROTO_SCTP_) {
 		__u32 at = p->l4 + 8 + inner.ihl * 4;
 
-		if (at + 4 > p->end || bpf_skb_load_bytes(skb, at, ports, 4) < 0)
+		/* The ports lie within the outer packet and within the reported packet's own length. */
+		if (at + 4 > p->end || inner.ihl * 4 + 4 > bpf_ntohs(inner.tot_len) ||
+		    bpf_skb_load_bytes(skb, at, ports, 4) < 0)
 			return 0;
 		sport = (ports[0] << 8) | ports[1];
 		dport = (ports[2] << 8) | ports[3];

@@ -28,6 +28,19 @@ policy:
   # and its node stays NotReady rather than start pods without their policies.
   enabled: true
 
+services:
+  # Balance Services in eBPF instead of kube-proxy: cluster IPs where pods and the node
+  # connect, NodePorts, external and load-balancer IPs on the node's interfaces. Needs Linux
+  # 6.6 or later, cgroup v2 and the BPF file system at /sys/fs/bpf; an agent that cannot
+  # balance exits, and its node stays NotReady. Without kube-proxy, set apiServer too.
+  enabled: false
+
+# The API server the agents use instead of the kubernetes Service, which nothing balances
+# before the agents run in a cluster without kube-proxy. Empty host: the Service.
+apiServer:
+  host: ""
+  port: 6443
+
 logging:
   # Log filter: a level (error, warn, info, debug, trace) or per-module directives such as
   # "plexus_agent=debug,info".
