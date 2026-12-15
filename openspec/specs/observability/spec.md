@@ -50,3 +50,14 @@ at most once every 30 seconds.
 - **WHEN** events are lost in several consecutive seconds
 - **THEN** the metric counts every loss when it is read, the first loss is logged at once,
   and the losses of the following 30 seconds are logged together in one later warning
+
+### Requirement: Policy metrics
+
+Every agent enforcing policy SHALL export its policy syncs by result, the pods isolated for
+each direction, the rules in its map and the packets dropped in each direction.
+
+#### Scenario: Policy metrics are exposed
+
+- **WHEN** a policy isolates server-a for ingress and refuses a connection to it
+- **THEN** its node's `/metrics` shows successful policy syncs, one pod isolated for ingress,
+  a non-zero rule count and a rise in ingress drops

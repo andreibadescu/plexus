@@ -3,8 +3,8 @@
 ## Purpose
 
 What plexus shows about pod traffic: eBPF programs on every pod interface report new flows,
-TCP handshakes and closes without changing or dropping a packet, and pod networking never
-depends on them.
+TCP handshakes and closes with the policy's verdict. Observing never changes or drops a
+packet, and with policy off pod networking never depends on it.
 
 ## Requirements
 
@@ -13,8 +13,9 @@ depends on them.
 Every agent SHALL observe IPv4 traffic on both hooks of the host side of every pod's veth,
 including pods started after it, and SHALL report the first packet of each flow in each
 direction and every TCP SYN, FIN or RST not yet reported for that flow, with the node, the
-direction seen from the pod, addresses, ports, protocol, and packets and bytes so far. The
-programs SHALL never change or drop a packet.
+direction seen from the pod, addresses, ports, protocol, packets and bytes so far, and the
+verdict: `forwarded`, or `dropped` when NetworkPolicy refused it. Observing SHALL never
+change or drop a packet.
 
 #### Scenario: A connection between pods on different nodes is observed on both nodes
 
@@ -33,10 +34,18 @@ programs SHALL never change or drop a packet.
 - **THEN** pods connect on the same node, across nodes, through a service and out of the
   cluster
 
+#### Scenario: Dropped connections show in flows
+
+- **WHEN** a policy refuses client-a's connection to server-a
+- **THEN** `plexus observe --verdict dropped` shows the SYN as dropped ingress on server-a's
+  node
+
 ### Requirement: Observation follows the agent
 
-The agent SHALL attach the programs through links it holds, so they detach when it stops, and
-a restarted agent SHALL observe every existing pod interface again.
+With policy on, the agent SHALL pin the programs' links so they stay attached while it
+restarts, and SHALL replace the program of each pinned link atomically when it starts. With
+policy off, the links SHALL close with the agent, and a starting agent SHALL remove pins an
+earlier one left. A restarted agent SHALL observe every existing pod interface again.
 
 #### Scenario: A restarted agent observes existing pods
 
@@ -46,12 +55,12 @@ a restarted agent SHALL observe every existing pod interface again.
 
 ### Requirement: Observation never blocks networking
 
-When the observer is turned off or cannot load, the agent SHALL keep serving pods, report
-the reason to flow requests and set its observer metric to 0.
+With policy off, when the observer is turned off or cannot load, the agent SHALL keep serving
+pods, report the reason to flow requests and set its observer metric to 0.
 
 #### Scenario: An observer that cannot load leaves pod networking working
 
-- **WHEN** the agents run without the `BPF` capability
+- **WHEN** the agents run without the `BPF` capability and with policy off
 - **THEN** nodes stay Ready, pods connect, and `plexus observe` names each node's observer as
   unavailable and exits 1
 
