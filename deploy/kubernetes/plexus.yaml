@@ -15,7 +15,8 @@ metadata:
 
 ---
 # Source: plexus/templates/rbac.yaml
-# The agent only reads Nodes: their pod CIDRs and addresses.
+# The agent only reads: Nodes for their pod CIDRs and addresses, and with policy.enabled what
+# network policies select and allow.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -29,6 +30,15 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods", "namespaces", "services"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list", "watch"]
 
 ---
 # Source: plexus/templates/rbac.yaml
@@ -94,6 +104,7 @@ metadata:
     ignore-check.kube-linter.io/writable-host-mount: "It installs the CNI plugin and configuration and keeps its socket and state on the host."
     ignore-check.kube-linter.io/no-node-affinity: "A CNI agent must run on every node."
     ignore-check.kube-linter.io/non-isolated-pod: "NetworkPolicy does not apply to host-network pods."
+    ignore-check.kube-linter.io/sensitive-host-mounts: "/sys/fs/bpf holds the pinned datapath, so policies stay enforced while the agent restarts."
 spec:
   selector:
     matchLabels:
@@ -180,7 +191,7 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-              # NET_ADMIN for routes, nftables and attaching the flow observer; BPF to load it.
+              # NET_ADMIN for routes, nftables and attaching the datapath; BPF to load it.
               add: ["NET_ADMIN", "BPF"]
             seccompProfile:
               type: RuntimeDefault
@@ -193,6 +204,10 @@ spec:
               mountPath: /var/run/plexus
             - name: state
               mountPath: /var/lib/plexus
+            # The pinned policy maps and links. Mounted with policy off too, so the agent can
+            # remove what an earlier agent pinned.
+            - name: bpf
+              mountPath: /sys/fs/bpf
       volumes:
         - name: cni-bin
           hostPath:
@@ -210,3 +225,7 @@ spec:
           hostPath:
             path: /var/lib/plexus
             type: DirectoryOrCreate
+        - name: bpf
+          hostPath:
+            path: /sys/fs/bpf
+            type: Directory

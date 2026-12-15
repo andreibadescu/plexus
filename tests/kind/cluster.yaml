@@ -1,4 +1,6 @@
-# Three nodes and no CNI: the nodes stay NotReady until a CNI is installed.
+# Three nodes and no CNI: the nodes stay NotReady until a CNI is installed. kind nodes have no
+# BPF file system of their own, so they share the host's, where each agent pins its datapath
+# under its node's name.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 networking:
@@ -7,5 +9,8 @@ networking:
   serviceSubnet: 10.96.0.0/16
 nodes:
   - role: control-plane
+    extraMounts: [{hostPath: /sys/fs/bpf, containerPath: /sys/fs/bpf}]
   - role: worker
+    extraMounts: [{hostPath: /sys/fs/bpf, containerPath: /sys/fs/bpf}]
   - role: worker
+    extraMounts: [{hostPath: /sys/fs/bpf, containerPath: /sys/fs/bpf}]

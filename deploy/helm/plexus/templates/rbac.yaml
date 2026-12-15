@@ -1,4 +1,5 @@
-# The agent only reads Nodes: their pod CIDRs and addresses.
+# The agent only reads: Nodes for their pod CIDRs and addresses, and with policy.enabled what
+# network policies select and allow.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -9,6 +10,17 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
+  {{- if .Values.policy.enabled }}
+  - apiGroups: [""]
+    resources: ["pods", "namespaces", "services"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list", "watch"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

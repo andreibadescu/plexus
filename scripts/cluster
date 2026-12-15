@@ -20,6 +20,8 @@ case "${1-}" in
         ;;
     down)
         vm kind delete cluster --name "$name"
+        # The nodes pinned their datapath in the host's BPF file system.
+        vm sudo rm -rf /sys/fs/bpf/plexus
         ;;
     load)
         # SHA256 comes from the build record, so a swapped or changed archive is refused.
