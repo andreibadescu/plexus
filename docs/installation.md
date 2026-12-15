@@ -67,6 +67,11 @@ What is not covered yet: SCTP Services, session affinity, topology hints, health
 ports and `loadBalancerSourceRanges` (such Services' load-balancer addresses are not served).
 Keep kube-proxy if you need them.
 
+Kubernetes conformance runs with `services.enabled` fail the session-affinity tests, for
+cluster IPs and NodePorts, since session affinity is not implemented. Run conformance with
+kube-proxy, or skip them with the pattern `session affinity` (`--ginkgo.skip` for the e2e test
+binary, `--e2e-skip` for Sonobuoy).
+
 ## Try it on kind
 
 ```sh

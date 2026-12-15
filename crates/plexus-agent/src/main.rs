@@ -196,6 +196,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         datapath_ready: std::sync::atomic::AtomicBool::new(!config.policy),
         attach: config.policy.then_some(attach),
         services_ready: std::sync::atomic::AtomicBool::new(!config.services()),
+        services_unattached: std::sync::Mutex::new(Vec::new()),
     });
     server::observe_pool(&shared, &*shared.pool.lock().await);
     let loaded = load_datapath(&config, &shared)?;

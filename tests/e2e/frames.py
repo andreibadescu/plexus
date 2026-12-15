@@ -29,6 +29,12 @@ Usage in a pod's network namespace:
   frames.py - udpfrom PORT HOST [MESSAGE]
           the same from an unconnected socket; prints "answered from ADDRESS:PORT", the
           source of the reply, or "timeout"
+
+Usage anywhere:
+
+  frames.py - httpfrom PORT HOST SOURCE_PORT
+          GET /hostname from HOST:PORT over TCP from SOURCE_PORT and print the body, or
+          "(no answer)"; the socket ends with a reset, so SOURCE_PORT is free again at once
 """
 
 import errno
@@ -109,11 +115,32 @@ def udp_from(port, host, message):
             print("timeout")
 
 
+def http_from(port, host, source_port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # Linger 0: close sends a reset and skips TIME_WAIT, so the port can connect again.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.settimeout(3)
+        try:
+            sock.bind(("", source_port))
+            sock.connect((host, port))
+            sock.sendall(b"GET /hostname HTTP/1.0\r\n\r\n")
+            reply = b""
+            while chunk := sock.recv(4096):
+                reply += chunk
+            print(reply.partition(b"\r\n\r\n")[2].decode())
+        except OSError:
+            print("(no answer)")
+
+
 def main():
     interface, kind, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
     if kind in ("udp", "udpfrom"):
         probe = udp_probe if kind == "udp" else udp_from
         probe(port, sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else "hostname")
+        return
+    if kind == "httpfrom":
+        http_from(port, sys.argv[4], int(sys.argv[5]))
         return
     count = int(sys.argv[4]) if len(sys.argv) > 4 and kind == "flood" else 1
     if kind == "spoof":

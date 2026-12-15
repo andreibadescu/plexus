@@ -101,6 +101,12 @@ pub struct Metrics {
     pub service_frontends: Gauge,
     /// Entries in the Service backend sets.
     pub service_backends: Gauge,
+    /// Node interfaces with the Service programs.
+    pub service_interfaces: Gauge,
+    /// Node interfaces the Service programs could not be attached to at the last sync.
+    pub service_interfaces_failed: Gauge,
+    /// Frontends from outside left out because their port receives masqueraded replies.
+    pub service_frontends_refused: Gauge,
 }
 
 impl Metrics {
@@ -127,6 +133,9 @@ impl Metrics {
             service_syncs: Family::default(),
             service_frontends: Gauge::default(),
             service_backends: Gauge::default(),
+            service_interfaces: Gauge::default(),
+            service_interfaces_failed: Gauge::default(),
+            service_frontends_refused: Gauge::default(),
         };
         let build = Family::<BuildLabels, Gauge>::default();
         build
@@ -212,6 +221,21 @@ impl Metrics {
             "Entries in the node's Service backend sets",
             self.service_backends.clone(),
         );
+        r.register(
+            "service_interfaces",
+            "Node interfaces with the Service programs",
+            self.service_interfaces.clone(),
+        );
+        r.register(
+            "service_interfaces_failed",
+            "Node interfaces the Service programs could not be attached to; the node is unavailable meanwhile",
+            self.service_interfaces_failed.clone(),
+        );
+        r.register(
+            "service_frontends_refused",
+            "Frontends from outside not served because masqueraded replies use their port on a node address",
+            self.service_frontends_refused.clone(),
+        );
     }
 
     /// Records one Service balancer sync.
@@ -221,9 +245,19 @@ impl Metrics {
 
     /// Records what the Service maps hold.
     pub fn service_state(&self, frontends: usize, backends: usize) {
-        let gauge = |count: usize| i64::try_from(count).unwrap_or(i64::MAX);
         self.service_frontends.set(gauge(frontends));
         self.service_backends.set(gauge(backends));
+    }
+
+    /// Records the node interfaces with the Service programs and those without.
+    pub fn service_interfaces(&self, attached: usize, failed: usize) {
+        self.service_interfaces.set(gauge(attached));
+        self.service_interfaces_failed.set(gauge(failed));
+    }
+
+    /// Records the frontends from outside left out.
+    pub fn service_refused(&self, refused: usize) {
+        self.service_frontends_refused.set(gauge(refused));
     }
 
     fn register_policy(&self, r: &mut Registry) {
@@ -256,7 +290,6 @@ impl Metrics {
 
     /// Records what the policy maps hold.
     pub fn policy_state(&self, egress: usize, ingress: usize, rules: usize) {
-        let gauge = |count: usize| i64::try_from(count).unwrap_or(i64::MAX);
         for (direction, count) in [("egress", egress), ("ingress", ingress)] {
             self.policy_isolated
                 .get_or_create(&DirectionLabels {
@@ -299,6 +332,11 @@ impl Metrics {
             })
             .inc();
     }
+}
+
+/// A count as a gauge value.
+fn gauge(count: usize) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
 }
 
 /// Renders the registry in the `OpenMetrics` text format.
@@ -414,11 +452,16 @@ mod tests {
         }
         metrics.service_sync(true);
         metrics.service_state(7, 5);
+        metrics.service_interfaces(2, 1);
+        metrics.service_refused(3);
         let text = render(&registry);
         for want in [
             r#"plexus_service_syncs_total{result="ok"} 1"#,
             "plexus_service_frontends 7",
             "plexus_service_backends 5",
+            "plexus_service_interfaces 2",
+            "plexus_service_interfaces_failed 1",
+            "plexus_service_frontends_refused 3",
         ] {
             assert!(text.contains(want), "{want}: {text}");
         }

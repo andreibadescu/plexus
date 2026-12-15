@@ -11,6 +11,7 @@ use std::net::Ipv4Addr;
 use k8s_openapi::api::core::v1 as core;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 
+use crate::masq::FIRST_MASQUERADE_PORT;
 use crate::policy::{TCP, UDP, protocol, slice_port};
 
 /// Which clients a frontend serves.
@@ -304,8 +305,9 @@ impl Table {
             .unwrap_or(EMPTY_SET)
     }
 
-    /// Every backend of every set.
-    fn backends(&self) -> HashSet<(Ipv4Addr, u16)> {
+    /// Every backend of every set, by address and port.
+    #[must_use]
+    pub fn backends(&self) -> HashSet<(Ipv4Addr, u16)> {
         self.sets
             .values()
             .flat_map(BTreeMap::values)
@@ -419,15 +421,39 @@ pub fn plan(
     (table, changes)
 }
 
-/// Backends `before` had that `after` lacks: flows to them are cleared.
+/// Every address and port the endpoint slices of `services` list, ready or not: TCP flows
+/// from outside keep a backend while a slice lists it.
 #[must_use]
-pub fn removed(before: &Table, after: &Table) -> HashSet<(Ipv4Addr, u16)> {
-    let kept = after.backends();
-    before
-        .backends()
-        .into_iter()
-        .filter(|b| !kept.contains(b))
+pub fn listed(services: &[Service]) -> HashSet<(Ipv4Addr, u16)> {
+    services
+        .iter()
+        .flat_map(|s| &s.ports)
+        .flat_map(|p| &p.endpoints)
+        .map(|e| (e.addr, e.port))
         .collect()
+}
+
+/// Removes from `frontends` those for traffic from outside on one of `node_addrs` at a port
+/// of [`FIRST_MASQUERADE_PORT`] or above, and returns them: replies to masqueraded traffic and
+/// to the node's own sockets arrive at those ports, and `from_network` would take them for
+/// Service traffic. Clients on the node keep their frontends.
+pub fn refuse_masqueraded(
+    frontends: &mut BTreeMap<Frontend, Vec<Backend>>,
+    node_addrs: &[Ipv4Addr],
+) -> Vec<Frontend> {
+    let refused: Vec<Frontend> = frontends
+        .keys()
+        .filter(|f| {
+            f.scope == Scope::External
+                && f.port >= FIRST_MASQUERADE_PORT
+                && node_addrs.contains(&f.addr)
+        })
+        .copied()
+        .collect();
+    for frontend in &refused {
+        frontends.remove(frontend);
+    }
+    refused
 }
 
 #[cfg(test)]
@@ -514,7 +540,23 @@ mod tests {
             s.internal_local = true;
             s
         };
-        let out = compute(&[web, internal, ending, elsewhere], node, &nodes);
+        let services = [web, internal, ending, elsewhere];
+        let out = compute(&services, node, &nodes);
+        assert_eq!(
+            listed(&services),
+            [
+                "10.244.1.5",
+                "10.244.2.5",
+                "10.244.2.6",
+                "10.244.1.7",
+                "10.244.2.7",
+                "10.244.2.8"
+            ]
+            .into_iter()
+            .map(|ip| (addr(ip), 8080))
+            .collect::<HashSet<_>>(),
+            "every endpoint a slice lists, chosen or not"
+        );
         let all = vec![backend("10.244.1.5", true), backend("10.244.2.5", false)];
         let own = vec![backend("10.244.1.5", true)];
         assert_eq!(out[&frontend("10.96.0.10", 80, Scope::Local)], all);
@@ -540,6 +582,46 @@ mod tests {
             "cluster IPs serve no traffic from outside"
         );
         assert_eq!(out.len(), 1 + 4 + 2 + 3);
+    }
+
+    #[test]
+    fn frontends_in_the_masquerade_range_are_left_out() {
+        let node_ip = "172.18.0.2";
+        let nodes = [addr(node_ip)];
+        let mut svc = service(
+            "high",
+            "10.96.0.20",
+            vec![endpoint("10.244.2.5", "n2", true, false)],
+        );
+        svc.external_ips = vec![addr(node_ip), addr("192.0.2.10")];
+        svc.ports[0].node_port = Some(32767);
+        let mut high = svc.ports[0].clone();
+        high.port = 40000;
+        high.node_port = Some(32768);
+        svc.ports.push(high);
+        let mut out = compute(&[svc], "n1", &nodes);
+        let before = out.clone();
+        let refused = refuse_masqueraded(&mut out, &nodes);
+        assert_eq!(
+            refused,
+            vec![
+                frontend(node_ip, 32768, Scope::External),
+                frontend(node_ip, 40000, Scope::External),
+            ],
+            "the NodePort and the external IP at or above 32768 on the node's address"
+        );
+        for f in before.keys() {
+            assert_eq!(out.contains_key(f), !refused.contains(f), "{f:?}");
+        }
+        for kept in [
+            frontend(node_ip, 32768, Scope::Local),
+            frontend(node_ip, 40000, Scope::Local),
+            frontend("192.0.2.10", 40000, Scope::External),
+            frontend(node_ip, 32767, Scope::External),
+            frontend(node_ip, 80, Scope::External),
+        ] {
+            assert!(out.contains_key(&kept), "{kept:?} stays");
+        }
     }
 
     fn k8s_service(json: serde_json::Value) -> core::Service {
@@ -707,11 +789,6 @@ mod tests {
         assert_eq!(table.frontends[&d], (EMPTY_SET, 0));
         apply_checked(&mut maps, &changes);
         assert_eq!(maps, table);
-        assert_eq!(
-            removed(&Table::default(), &maps),
-            HashSet::new(),
-            "nothing is removed from an empty table"
-        );
 
         // b moves to new backends: a new number, never one handed out before.
         let used: BTreeSet<u32> = (1..numbers.next).collect();
@@ -726,7 +803,11 @@ mod tests {
         apply_checked(&mut maps, &changes);
         assert_eq!(maps, table);
         assert_eq!(
-            removed(&before, &maps),
+            before
+                .backends()
+                .difference(&maps.backends())
+                .copied()
+                .collect::<HashSet<_>>(),
             HashSet::from([(addr("10.244.1.5"), 8080)]),
             "10.244.2.5 stays behind a"
         );

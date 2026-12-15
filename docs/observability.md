@@ -28,6 +28,9 @@ as text when asked.
 | `plexus_service_syncs_total` | counter | `result` | Service balancer syncs, `ok` or `error`: the Service maps recomputed and written after a change or at a resync. With `services.enabled` only. |
 | `plexus_service_frontends` | gauge | | Addresses, ports and protocols the node balances, once for clients on the node and once for traffic from outside where both apply. |
 | `plexus_service_backends` | gauge | | Entries in the node's backend sets; frontends with the same backends share one. |
+| `plexus_service_interfaces` | gauge | | Node interfaces with the Service programs, those with a global IPv4 address other than loopback and pod interfaces. |
+| `plexus_service_interfaces_failed` | gauge | | Node interfaces the Service programs could not be attached to at the last sync. The node is not ready while it is above 0. |
+| `plexus_service_frontends_refused` | gauge | | Frontends from outside not served because their port, 32768 or above on one of the node's own addresses, receives masqueraded replies. |
 
 ### Scraping
 

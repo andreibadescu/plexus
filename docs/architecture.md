@@ -203,13 +203,24 @@ read one table of frontends (`crates/plexus-agent/bpf/services.bpf.c`):
   NodePorts and external addresses through every backend.
 - **No gaps.** Frontends with the same backends share a backend set. A changed frontend is
   pointed at a new set in one map update after the set is written, then the old set is
-  removed, so a connection never sees a frontend without backends or with a mix. UDP flows to
-  removed backends are cleared, as kube-proxy clears their connection tracking.
+  removed, so a connection never sees a frontend without backends or with a mix.
+- **Flows end with their backend.** Flows from outside live in least-recently-used tables
+  with no connection state. UDP flows to backends that left every set are cleared, as
+  kube-proxy clears their connection tracking. TCP flows are cleared once no endpoint slice
+  lists their backend, so a client that reuses its source port after a pod is deleted reaches
+  a current backend, while a terminating pod finishes its connections. The agent checks
+  after it starts and whenever a backend stops being chosen or listed.
+- **Ports of masqueraded replies.** Replies to masqueraded traffic and to the node's own
+  sockets arrive on the node's addresses at ports 32768 and above, so a frontend from outside
+  on one of the node's addresses at such a port is not served (it would take those replies);
+  clients on the node still reach it. The agent logs these and counts them in
+  `plexus_service_frontends_refused`.
 - **Pinned and independent.** The maps live under `/sys/fs/bpf/plexus/NODE/services/v1` and
   the links under `.../services/links`, apart from policy and the observer. Services keep
   working while the agent restarts or is missing; a new agent swaps in its programs
-  atomically. A node is `NotReady` until its Service maps are written, and an agent that
-  cannot load the balancer exits. Without kube-proxy the agents reach the API server through
+  atomically. A node is `NotReady` until its Service maps are written and while one of its
+  interfaces lacks the interface programs (retried at every sync), and an agent that cannot
+  load the balancer exits. Without kube-proxy the agents reach the API server through
   `apiServer.host`, since nothing balances the `kubernetes` Service before them.
 
 Limits: SCTP Services are not balanced (the kernel has no connect hook for SCTP sockets);
@@ -218,8 +229,9 @@ load-balancer addresses of Services with `loadBalancerSourceRanges` are not serv
 answer on the node's interface addresses, not on loopback; fragmented datagrams and ICMP
 errors for traffic from outside are not translated; a connected UDP socket keeps its backend
 until it reconnects; software inside a pod that captures connections with iptables (a sidecar
-proxy) sees the backend's address, not the cluster IP. The NodePort range must stay below
-32768.
+proxy) sees the backend's address, not the cluster IP. NodePorts at 32768 or above, and
+external or load-balancer IPs on a node's own address at those ports, are not served from
+outside (see above).
 
 ## Security
 

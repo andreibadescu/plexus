@@ -60,9 +60,25 @@ pub struct Shared {
     /// Whether the Service maps have been written from complete caches; true when plexus
     /// does not balance Services. Until then STATUS answers that the agent is not ready.
     pub services_ready: AtomicBool,
+    /// The node interfaces the Service programs could not be attached to at the last sync.
+    /// While there are any, STATUS answers that the agent is not ready.
+    pub services_unattached: std::sync::Mutex<Vec<String>>,
 }
 
 impl Shared {
+    /// Records the node interfaces without the Service programs.
+    pub fn set_unattached(&self, interfaces: Vec<String>) {
+        if let Ok(mut current) = self.services_unattached.lock() {
+            *current = interfaces;
+        }
+    }
+
+    /// The node interfaces without the Service programs, joined for a message, if any.
+    fn unattached(&self) -> Option<String> {
+        let current = self.services_unattached.lock().ok()?;
+        (!current.is_empty()).then(|| current.join(", "))
+    }
+
     /// Records the flow observer's state.
     pub fn set_observer(&self, state: observer::State) {
         if let Ok(mut current) = self.observer.lock() {
@@ -299,24 +315,37 @@ pub fn observe_pool(shared: &Shared, pool: &Pool) {
         .set(i64::try_from(pool.allocated()).unwrap_or(i64::MAX));
 }
 
+/// Answers STATUS: ready once policies and Services are in place on every interface.
+fn status(shared: &Shared, pool: &Pool) -> Response {
+    if shared.attach.is_some() && !shared.datapath_ready.load(Ordering::Acquire) {
+        return error(
+            ErrorKind::Unavailable,
+            "the datapath is not ready: network policies are not in place yet",
+        );
+    }
+    if !shared.services_ready.load(Ordering::Acquire) {
+        return error(
+            ErrorKind::Unavailable,
+            "the datapath is not ready: Services are not in place yet",
+        );
+    }
+    match shared.unattached() {
+        Some(interfaces) => error(
+            ErrorKind::Unavailable,
+            format!(
+                "the datapath is not ready: the Service programs are not attached to {interfaces}"
+            ),
+        ),
+        None => Response::Ready {
+            pod_cidr: pool.cidr(),
+        },
+    }
+}
+
 async fn answer(shared: &Shared, request: Request) -> Response {
     let mut pool = shared.pool.lock().await;
     match request {
-        Request::Status
-            if shared.attach.is_some() && !shared.datapath_ready.load(Ordering::Acquire) =>
-        {
-            error(
-                ErrorKind::Unavailable,
-                "the datapath is not ready: network policies are not in place yet",
-            )
-        }
-        Request::Status if !shared.services_ready.load(Ordering::Acquire) => error(
-            ErrorKind::Unavailable,
-            "the datapath is not ready: Services are not in place yet",
-        ),
-        Request::Status => Response::Ready {
-            pod_cidr: pool.cidr(),
-        },
+        Request::Status => status(shared, &pool),
         Request::Lookup { attachment } => Response::Found {
             ip: pool.lookup(&attachment),
         },
@@ -451,6 +480,7 @@ mod tests {
             datapath_ready: AtomicBool::new(false),
             attach: None,
             services_ready: AtomicBool::new(true),
+            services_unattached: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -795,6 +825,24 @@ mod tests {
             other => panic!("expected Unavailable, got {other:?}"),
         }
         s.services_ready.store(true, Ordering::Release);
+        assert!(matches!(
+            handle(&s, Request::Status).await,
+            Response::Ready { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn status_names_interfaces_without_the_service_programs() {
+        let s = shared("unattached", "10.244.1.0/24");
+        s.set_unattached(vec!["eth1".into(), "eth2".into()]);
+        match handle(&s, Request::Status).await {
+            Response::Error {
+                kind: ErrorKind::Unavailable,
+                message,
+            } => assert!(message.contains("eth1, eth2"), "{message}"),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        s.set_unattached(Vec::new());
         assert!(matches!(
             handle(&s, Request::Status).await,
             Response::Ready { .. }

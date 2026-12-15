@@ -17,8 +17,11 @@ route sync, and exits 1 when a node is not fully served.
   lacks Linux 6.6, the `BPF` capability or the BPF file system at `/sys/fs/bpf` (kind nodes
   need the host's, see [installation](installation.md#try-it-on-kind)); the rest of its log
   line says which. Fix that, or set `policy.enabled=false`. With `services.enabled`, the node
-  is also not ready until its Service maps are written; an agent that exits with `Services
-  cannot be balanced on this node` lacks the same, or cgroup v2 at `/sys/fs/cgroup`.
+  is also not ready until its Service maps are written, and while the Service programs are
+  not attached to one of its interfaces: the message names them, and the agent's log says why
+  (`cannot attach the Service programs`). The agent retries at every resync. An agent that
+  exits with `Services cannot be balanced on this node` lacks the same, or cgroup v2 at
+  `/sys/fs/cgroup`.
 - **Agents cannot reach the API server** in a cluster without kube-proxy: set
   `apiServer.host` and `apiServer.port` ([configuration](configuration.md)).
 
@@ -105,9 +108,19 @@ With `services.enabled`:
 - **A NodePort answers on some nodes only**: with `externalTrafficPolicy: Local`, only nodes
   with a backend answer, by design. NodePorts answer on the addresses of the node's
   interfaces, not on `127.0.0.1`.
+- **An external IP, load-balancer IP or NodePort on a node's own address at port 32768 or
+  above answers pods but not clients outside**: masqueraded replies and the node's own
+  sockets use those ports, so the frontend is not served from outside. The agent logs it
+  (`not serving these from outside the node`) and `plexus_service_frontends_refused` counts
+  it. Use a port below 32768, or an address that is not the node's.
+- **A client that reuses its source port** reaches a current backend: flows to a pod no
+  endpoint slice lists any more are cleared at the next sync. A terminating pod still listed
+  keeps its TCP connections.
 - **SCTP Services** are not balanced; keep kube-proxy for them.
 - `plexus_service_syncs_total{result="error"}` rising means the maps cannot be written; the
   agent's log says why. `plexus_service_frontends` counts what the node balances.
+  `plexus_service_interfaces_failed` above 0 means an interface lacks the Service programs,
+  and the node is `NotReady` until they are attached.
 
 ## Inspecting a node
 

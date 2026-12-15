@@ -28,7 +28,8 @@ use tracing::{debug, info, warn};
 
 use crate::cluster::Caches;
 use crate::datapath::{BPF_FS, bpf_fs_mounted, create_dir, pin_attach};
-use crate::policy::UDP;
+use crate::masq::FIRST_MASQUERADE_PORT;
+use crate::policy::{TCP, UDP};
 use crate::server::Shared;
 use crate::services::{self, Backend, Change, Frontend, Scope, SetNumbers, Table};
 
@@ -97,6 +98,81 @@ pub struct Balancer {
     numbers: SetNumbers,
     /// Node interfaces with the interface programs, by index.
     attached: HashMap<u32, String>,
+    /// The backends flows could keep at the last scan; `None` until the first.
+    kept: Option<Kept>,
+    /// The frontends from outside left out at the last sync.
+    refused: Vec<Frontend>,
+}
+
+/// The backends flows from outside may keep.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Kept {
+    /// Backends in a set: UDP flows and unconnected UDP sockets' choices keep these.
+    chosen: HashSet<(Ipv4Addr, u16)>,
+    /// Those and every backend an endpoint slice lists: TCP flows keep these.
+    listed: HashSet<(Ipv4Addr, u16)>,
+}
+
+impl Kept {
+    /// Whether a flow of `protocol` may keep going to `backend`.
+    fn keeps(&self, protocol: u8, backend: (Ipv4Addr, u16)) -> bool {
+        if protocol == TCP {
+            self.listed.contains(&backend)
+        } else {
+            self.chosen.contains(&backend)
+        }
+    }
+
+    /// Whether every backend `earlier` kept is still kept, so no flow needs clearing.
+    fn covers(&self, earlier: &Self) -> bool {
+        earlier.chosen.is_subset(&self.chosen) && earlier.listed.is_subset(&self.listed)
+    }
+}
+
+/// Keys of flow entries to delete.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Stale {
+    /// `NAT_FWD` keys: flows from outside.
+    fwd: Vec<[u8; 16]>,
+    /// `NAT_REV` keys: their replies.
+    rev: Vec<[u8; 16]>,
+    /// `SOCK_STICKY` keys: unconnected UDP sockets' choices.
+    sticky: Vec<[u8; 16]>,
+}
+
+/// The entries of `NAT_FWD`, `NAT_REV` and `SOCK_STICKY` that lead to backends `kept` no longer
+/// allows.
+fn stale_flows(
+    fwd: impl IntoIterator<Item = ([u8; 16], [u8; 8])>,
+    rev: impl IntoIterator<Item = [u8; 16]>,
+    sticky: impl IntoIterator<Item = ([u8; 16], [u8; 8])>,
+    kept: &Kept,
+) -> Stale {
+    let backend = |value: &[u8; 8]| {
+        let b = decode_backend(*value);
+        (b.addr, b.port)
+    };
+    let fwd = fwd
+        .into_iter()
+        .filter(|(key, value)| !kept.keeps(key[12], backend(value)))
+        .map(|(key, _)| key)
+        .collect();
+    // Reply tuples start with the backend's address, and its port follows both addresses.
+    let rev = rev
+        .into_iter()
+        .filter(|key| {
+            let addr = Ipv4Addr::new(key[0], key[1], key[2], key[3]);
+            let port = u16::from_be_bytes([key[8], key[9]]);
+            !kept.keeps(key[12], (addr, port))
+        })
+        .collect();
+    // Only unconnected UDP sockets have choices.
+    let sticky = sticky
+        .into_iter()
+        .filter(|(_, value)| !kept.keeps(UDP, backend(value)))
+        .map(|(key, _)| key)
+        .collect();
+    Stale { fwd, rev, sticky }
 }
 
 impl std::fmt::Debug for Balancer {
@@ -194,6 +270,8 @@ impl Balancer {
             numbers: SetNumbers::above(current.largest_set()),
             current,
             attached: HashMap::new(),
+            kept: None,
+            refused: Vec::new(),
         };
         let cgroup = File::open(&options.cgroup)
             .with_context(|| format!("opening {}", options.cgroup.display()))?;
@@ -241,8 +319,9 @@ impl Balancer {
     }
 
     /// Writes the difference between the maps and `desired` without a moment where a
-    /// frontend has no backends or a mix, then clears UDP flows to backends that are gone.
-    /// Returns the number of changes.
+    /// frontend has no backends or a mix, then clears flows to backends that are gone: UDP
+    /// flows to backends in no set, TCP flows to backends in no set that `listed`, every
+    /// backend the endpoint slices list, lacks too. Returns the number of changes.
     ///
     /// # Errors
     ///
@@ -251,57 +330,42 @@ impl Balancer {
     pub fn apply(
         &mut self,
         desired: &std::collections::BTreeMap<Frontend, Vec<Backend>>,
+        listed: &HashSet<(Ipv4Addr, u16)>,
     ) -> anyhow::Result<usize> {
         let (table, changes) = services::plan(&self.current, desired, &mut self.numbers);
         let result = write(&mut self.maps, &changes);
-        let before = std::mem::take(&mut self.current);
         self.current = if result.is_ok() {
             table
         } else {
             read_state(&self.maps)
         };
-        let gone = services::removed(&before, &self.current);
-        if !gone.is_empty() {
-            self.clear_flows(&gone);
+        let chosen = self.current.backends();
+        let kept = Kept {
+            listed: chosen.union(listed).copied().collect(),
+            chosen,
+        };
+        // Scanning reads every flow, so only after start and when a backend stops being kept.
+        if self
+            .kept
+            .as_ref()
+            .is_none_or(|earlier| !kept.covers(earlier))
+        {
+            self.clear_flows(&kept);
         }
+        self.kept = Some(kept);
         result.map(|()| changes.len())
     }
 
-    /// Deletes UDP flows from outside, and unconnected UDP sockets' choices, that lead to
-    /// backends that are gone. TCP connections keep their backend, as with kube-proxy.
-    fn clear_flows(&mut self, gone: &HashSet<(Ipv4Addr, u16)>) {
-        let backend_gone = |value: &[u8; 8]| {
-            let backend = decode_backend(*value);
-            gone.contains(&(backend.addr, backend.port))
-        };
-        let fwd: Vec<[u8; 16]> = self
-            .maps
-            .nat_fwd
-            .iter()
-            .flatten()
-            .filter(|(key, value)| key[12] == UDP && backend_gone(value))
-            .map(|(key, _)| key)
-            .collect();
-        // Reply tuples start with the backend's address and port.
-        let rev: Vec<[u8; 16]> = self
-            .maps
-            .nat_rev
-            .keys()
-            .flatten()
-            .filter(|key| {
-                let addr = Ipv4Addr::new(key[0], key[1], key[2], key[3]);
-                let port = u16::from_be_bytes([key[8], key[9]]);
-                key[12] == UDP && gone.contains(&(addr, port))
-            })
-            .collect();
-        let sticky: Vec<[u8; 16]> = self
-            .maps
-            .sticky
-            .iter()
-            .flatten()
-            .filter(|(_, value)| backend_gone(value))
-            .map(|(key, _)| key)
-            .collect();
+    /// Deletes flows from outside, and unconnected UDP sockets' choices, that lead to backends
+    /// `kept` no longer allows. A TCP connection keeps its backend while a slice lists it, so
+    /// a terminating pod finishes its connections, as with kube-proxy.
+    fn clear_flows(&mut self, kept: &Kept) {
+        let Stale { fwd, rev, sticky } = stale_flows(
+            self.maps.nat_fwd.iter().flatten(),
+            self.maps.nat_rev.keys().flatten(),
+            self.maps.sticky.iter().flatten(),
+            kept,
+        );
         let cleared = fwd.len() + rev.len() + sticky.len();
         for key in &fwd {
             let _ = self.maps.nat_fwd.remove(key);
@@ -318,8 +382,8 @@ impl Balancer {
     }
 
     /// Attaches the interface programs to interfaces in `present` and detaches them from the
-    /// others.
-    pub fn sync_interfaces(&mut self, present: &HashMap<u32, String>) {
+    /// others. Returns the names of those in `present` it could not attach them to.
+    pub fn sync_interfaces(&mut self, present: &HashMap<u32, String>) -> Vec<String> {
         let gone: Vec<u32> = self
             .attached
             .keys()
@@ -334,14 +398,17 @@ impl Balancer {
                 debug!(interface = %name, index, "detached the Service programs");
             }
         }
+        let mut failed = Vec::new();
         for (&index, name) in present {
             if self.attached.contains_key(&index) {
                 continue;
             }
             if let Err(e) = self.attach_interface(index, name) {
-                warn!(interface = %name, error = %format!("{e:#}"), "cannot attach the Service programs");
+                warn!(interface = %name, error = %format!("{e:#}"), "cannot attach the Service programs; the node stays unavailable until they are");
+                failed.push(name.clone());
             }
         }
+        failed.sort_unstable();
         let pins = &self.pins;
         let wanted: BTreeSet<PathBuf> = self
             .attached
@@ -364,6 +431,7 @@ impl Balancer {
                 let _ = std::fs::remove_file(&path);
             }
         }
+        failed
     }
 
     fn attach_interface(&mut self, index: u32, name: &str) -> anyhow::Result<()> {
@@ -380,6 +448,24 @@ impl Balancer {
         debug!(interface = name, index, "attached the Service programs");
         self.attached.insert(index, name.into());
         Ok(())
+    }
+
+    /// Records the frontends from outside left out, and logs them when they change.
+    fn note_refused(&mut self, refused: Vec<Frontend>) {
+        if refused != self.refused && !refused.is_empty() {
+            let frontends: Vec<String> = refused
+                .iter()
+                .map(|f| {
+                    let protocol = if f.protocol == TCP { "tcp" } else { "udp" };
+                    format!("{}:{}/{protocol}", f.addr, f.port)
+                })
+                .collect();
+            warn!(
+                ?frontends,
+                "not serving these from outside the node: masqueraded replies and the node's own sockets use ports from {FIRST_MASQUERADE_PORT} on its addresses"
+            );
+        }
+        self.refused = refused;
     }
 
     fn link_pin(&self, index: u32, name: &str, program_name: &str) -> PathBuf {
@@ -629,18 +715,22 @@ async fn sync(
     };
     let mut addresses: Vec<Ipv4Addr> = interfaces.values().flat_map(|(_, a)| a.clone()).collect();
     addresses.sort_unstable();
-    let desired = services::compute(&caches.balanced_services(), node, &addresses);
-    let result = balancer.apply(&desired);
-    balancer.sync_interfaces(
+    let cluster_services = caches.balanced_services();
+    let mut desired = services::compute(&cluster_services, node, &addresses);
+    balancer.note_refused(services::refuse_masqueraded(&mut desired, &addresses));
+    let result = balancer.apply(&desired, &services::listed(&cluster_services));
+    let failed = balancer.sync_interfaces(
         &interfaces
             .into_iter()
             .map(|(index, (name, _))| (index, name))
             .collect(),
     );
     let table = balancer.table();
-    shared
-        .metrics
-        .service_state(table.frontends.len(), table.backend_entries());
+    let metrics = &shared.metrics;
+    metrics.service_state(table.frontends.len(), table.backend_entries());
+    metrics.service_interfaces(balancer.attached.len(), failed.len());
+    metrics.service_refused(balancer.refused.len());
+    shared.set_unattached(failed);
     match result {
         Ok(changes) => {
             shared.metrics.service_sync(true);
@@ -691,5 +781,86 @@ mod tests {
             assert_eq!(&value[..6], &[10, 244, 1, 5, 0x1f, 0x90]);
             assert_eq!(decode_backend(value), backend);
         }
+    }
+
+    /// `struct tuple`: addresses, ports, protocol, padding.
+    fn tuple(saddr: [u8; 4], daddr: [u8; 4], sport: u16, dport: u16, protocol: u8) -> [u8; 16] {
+        let mut key = [0; 16];
+        key[..4].copy_from_slice(&saddr);
+        key[4..8].copy_from_slice(&daddr);
+        key[8..10].copy_from_slice(&sport.to_be_bytes());
+        key[10..12].copy_from_slice(&dport.to_be_bytes());
+        key[12] = protocol;
+        key
+    }
+
+    #[test]
+    fn flows_are_cleared_by_protocol_and_listing() {
+        let client = [192, 0, 2, 1];
+        let node = [172, 18, 0, 2];
+        let backend = |last: u8| Backend {
+            addr: Ipv4Addr::new(10, 244, 2, last),
+            port: 8080,
+            local: false,
+        };
+        // .5 is chosen, .6 left the sets but a slice lists it (terminating), .7 is gone.
+        let chosen: HashSet<(Ipv4Addr, u16)> = [(backend(5).addr, 8080)].into();
+        let kept = Kept {
+            listed: chosen
+                .iter()
+                .copied()
+                .chain([(backend(6).addr, 8080)])
+                .collect(),
+            chosen,
+        };
+        let mut fwd = Vec::new();
+        let mut rev = Vec::new();
+        let mut sticky = Vec::new();
+        for (port, last) in (40000u16..).zip([5u8, 6, 7]) {
+            for protocol in [TCP, UDP] {
+                fwd.push((
+                    tuple(client, node, port, 30080, protocol),
+                    encode_backend(&backend(last)),
+                ));
+                rev.push(tuple(
+                    backend(last).addr.octets(),
+                    client,
+                    8080,
+                    port,
+                    protocol,
+                ));
+            }
+            let mut socket = [0; 16];
+            socket[0] = last;
+            sticky.push((socket, encode_backend(&backend(last))));
+        }
+        let stale = stale_flows(fwd, rev, sticky, &kept);
+        assert_eq!(
+            stale.fwd,
+            vec![
+                tuple(client, node, 40001, 30080, UDP),
+                tuple(client, node, 40002, 30080, TCP),
+                tuple(client, node, 40002, 30080, UDP),
+            ],
+            "UDP flows to backends outside the sets, TCP flows only to backends no slice lists"
+        );
+        assert_eq!(
+            stale.rev,
+            vec![
+                tuple([10, 244, 2, 6], client, 8080, 40001, UDP),
+                tuple([10, 244, 2, 7], client, 8080, 40002, TCP),
+                tuple([10, 244, 2, 7], client, 8080, 40002, UDP),
+            ],
+            "replies follow their flows"
+        );
+        assert_eq!(
+            stale.sticky.iter().map(|key| key[0]).collect::<Vec<_>>(),
+            vec![6, 7],
+            "unconnected UDP sockets' choices follow the sets"
+        );
+        let mut fewer = kept.clone();
+        fewer.listed.remove(&(backend(6).addr, 8080));
+        assert!(kept.covers(&kept.clone()) && kept.covers(&fewer));
+        assert!(!fewer.covers(&kept), "a backend stopped being listed: scan");
     }
 }

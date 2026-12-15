@@ -13,9 +13,10 @@ use tokio::process::Command;
 /// The mark `bpf/services.bpf.c` sets on traffic from outside for a backend on another node.
 pub const NODEPORT_MARK: u32 = 0x0040_0000;
 
-/// The source ports such traffic is masqueraded to: above the default `NodePort` range
-/// (30000-32767), so a reply is never taken for new traffic to a `NodePort`.
-pub const NODEPORT_SOURCE_PORTS: &str = "32768-65535";
+/// The first source port such traffic is masqueraded to, up to 65535: above the default
+/// `NodePort` range (30000-32767), so a reply is never taken for new traffic to a `NodePort`.
+/// The node's own sockets pick ephemeral ports from it too (32768-60999 by default).
+pub const FIRST_MASQUERADE_PORT: u16 = 32768;
 
 /// The nftables ruleset: masquerade pod traffic leaving `cluster`, and with `nodeports`
 /// marked traffic from outside. It is applied as one transaction that replaces the whole
@@ -25,7 +26,7 @@ pub fn ruleset(cluster: Option<Ipv4Net>, nodeports: bool) -> String {
     let mut rules = Vec::new();
     if nodeports {
         rules.push(format!(
-            "\t\tmeta l4proto {{ tcp, udp }} meta mark & {NODEPORT_MARK:#010x} == {NODEPORT_MARK:#010x} masquerade to :{NODEPORT_SOURCE_PORTS}\n"
+            "\t\tmeta l4proto {{ tcp, udp }} meta mark & {NODEPORT_MARK:#010x} == {NODEPORT_MARK:#010x} masquerade to :{FIRST_MASQUERADE_PORT}-65535\n"
         ));
     }
     if let Some(cluster) = cluster {

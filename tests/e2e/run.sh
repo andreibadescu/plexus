@@ -22,6 +22,10 @@ other=plexus-e2e-other
 # An external IP of the solo Service; the test VM routes it to a node while it is checked.
 ext_ip=198.51.100.80
 ext_route=false
+links_locked=false
+links_mode=
+links=
+dummy_added=false
 
 k() { kubectl --context kind-plexus "$@"; }
 pass() { passed=$((passed + 1)); echo "PASS | $1 | $2"; }
@@ -38,6 +42,8 @@ cleanup() {
         k -n kube-system set env ds/plexus-agent -c agent PLEXUS_SERVICES=true >/dev/null 2>&1 || true
     fi
     [ "$ext_route" = false ] || sudo ip route del "$ext_ip/32" 2>/dev/null || true
+    [ "$links_locked" = false ] || docker exec "$w1" chmod "$links_mode" "$links" 2>/dev/null || true
+    [ "$dummy_added" = false ] || docker exec "$w1" ip link del e2e0 2>/dev/null || true
     [ -z "$follower" ] || kill "$follower" 2>/dev/null || true
     [ -z "$paused_agent" ] || docker exec "$w1" kill -CONT "$paused_agent" 2>/dev/null || true
     if [ "$caps_patched" = true ]; then
@@ -432,10 +438,104 @@ pass "External IPs are served" "the test VM routed solo's external IP $ext_ip vi
 frontends=$(metric "$w1" plexus_service_frontends)
 backends=$(metric "$w1" plexus_service_backends)
 syncs=$(metric "$w1" 'plexus_service_syncs_total{result="ok"}')
-if [ "${frontends:-0}" -le 0 ] || [ "${backends:-0}" -le 0 ] || [ "${syncs:-0}" -le 0 ]; then
-    fail "Service metrics are exposed" "frontends $frontends, backends $backends, ok syncs $syncs on $w1"
+interfaces=$(metric "$w1" plexus_service_interfaces)
+failed=$(metric "$w1" plexus_service_interfaces_failed)
+refused_count=$(metric "$w1" plexus_service_frontends_refused)
+if [ "${frontends:-0}" -le 0 ] || [ "${backends:-0}" -le 0 ] || [ "${syncs:-0}" -le 0 ] ||
+    [ "${interfaces:-0}" -le 0 ] || [ "$failed" != 0 ] || [ "$refused_count" != 0 ]; then
+    fail "Service metrics are exposed" "frontends $frontends, backends $backends, ok syncs $syncs, interfaces $interfaces, failed $failed, refused $refused_count on $w1"
 fi
-pass "Service metrics are exposed" "$w1 /metrics: $frontends frontends, $backends backend entries, $syncs ok syncs"
+pass "Service metrics are exposed" "$w1 /metrics: $frontends frontends, $backends backend entries, $syncs ok syncs, $interfaces interfaces with the programs, $failed failed, $refused_count refused frontends"
+
+# high: server-b behind w1's own address as an external IP, on a port masqueraded replies use.
+k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Service
+metadata: {name: high, namespace: $ns}
+spec:
+  selector: {app: server-b}
+  externalIPs: [$w1_ip]
+  ports: [{port: 40000, targetPort: 8080}]
+YAML
+high_refused() {
+    from_vm=$(outside "http://$w1_ip:40000/hostname")
+    from_pod=$(fetch client-a "http://$w1_ip:40000/hostname")
+    refused_count=$(metric "$w1" plexus_service_frontends_refused)
+    [ "$from_vm" = "(no answer)" ] && [ "$from_pod" = server-b ] && [ "$refused_count" = 1 ]
+}
+retry 20 high_refused || fail "A node address in the masquerade range is not served from outside" "high ($w1_ip:40000): test VM -> $from_vm, client-a -> $from_pod, refused on $w1: $refused_count"
+k -n "$ns" delete service high --wait=true >/dev/null
+pass "A node address in the masquerade range is not served from outside" "high lists $w1's address $w1_ip as an external IP on port 40000: the test VM got $from_vm, client-a on $w1 got $from_pod, $w1 counts $refused_count refused frontend"
+
+# reuse: one backend at a time behind NodePort 30084; the test VM keeps its source port.
+reuse_pod() {
+    k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: $1, namespace: $ns, labels: {app: reuse}}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $2}
+  terminationGracePeriodSeconds: 1
+  containers: [{name: main, image: $agnhost, args: ["netexec", "--http-port=8080"]}]
+YAML
+    k -n "$ns" wait --for=condition=Ready "pod/$1" --timeout=120s >/dev/null
+}
+reuse_pod reuse-a "$w2"
+k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Service
+metadata: {name: reuse, namespace: $ns}
+spec:
+  type: NodePort
+  selector: {app: reuse}
+  ports: [{port: 8080, nodePort: 30084}]
+YAML
+http_from() { python3 "$dir/tests/e2e/frames.py" - httpfrom 30084 "$w1_ip" 40123; }
+first_reuse() { first=$(http_from); [ "$first" = reuse-a ]; }
+retry 20 first_reuse || fail "A reused client port reaches a new backend" "the test VM from port 40123 -> $w1_ip:30084: $first"
+k -n "$ns" delete pod reuse-a --wait=true >/dev/null
+reuse_pod reuse-b "$w1"
+reuse_b_serves() { [ "$(outside "http://$w1_ip:30084/hostname")" = reuse-b ]; }
+retry 20 reuse_b_serves || fail "A reused client port reaches a new backend" "reuse-b does not answer on $w1_ip:30084"
+again=$(http_from)
+[ "$again" = reuse-b ] || fail "A reused client port reaches a new backend" "the test VM from port 40123 again, after reuse-a ($w2) was replaced by reuse-b ($w1): $again"
+k -n "$ns" delete service reuse --wait=true >/dev/null
+k -n "$ns" delete pod reuse-b --wait=false >/dev/null
+pass "A reused client port reaches a new backend" "the test VM from port 40123 to $w1_ip:30084: $first; after reuse-a ($w2) was deleted and reuse-b ($w1) started, the same port reached $again"
+
+# An interface appears on w1 while the agent cannot pin links: STATUS fails naming it.
+links=/sys/fs/bpf/plexus/$w1/services/links
+links_mode=$(docker exec "$w1" stat -c %a "$links")
+docker exec "$w1" chmod 555 "$links"
+links_locked=true
+docker exec "$w1" sh -c 'ip link add e2e0 type dummy && ip addr add 203.0.113.99/32 dev e2e0 && ip link set e2e0 up'
+dummy_added=true
+cni_status() {
+    docker exec "$w1" sh -c "echo '{\"cniVersion\":\"1.1.0\",\"name\":\"plexus\",\"type\":\"plexus\"}' |
+        CNI_COMMAND=STATUS CNI_PATH=/opt/cni/bin /opt/cni/bin/plexus" 2>&1
+}
+# nudge: a Service change makes the agents sync at once instead of at the next resync.
+nudge() { k -n "$ns" label service web "plexus.dev/e2e-sync=$(date +%s%N)" --overwrite >/dev/null; }
+unattached() {
+    nudge
+    failed=$(metric "$w1" plexus_service_interfaces_failed)
+    status=$(cni_status) && return 1
+    echo "$status" | grep -q e2e0 && [ "$failed" = 1 ]
+}
+retry 60 unattached || fail "An interface that refuses the Service programs keeps the node unavailable" "STATUS on $w1: ${status:-exit 0}; failed interfaces: $failed"
+unavailable=$status
+docker exec "$w1" chmod "$links_mode" "$links"
+links_locked=false
+attached_again() {
+    nudge
+    failed=$(metric "$w1" plexus_service_interfaces_failed)
+    cni_status >/dev/null && [ "$failed" = 0 ]
+}
+retry 60 attached_again || fail "An interface that refuses the Service programs keeps the node unavailable" "STATUS on $w1 after links can be pinned again: $(cni_status); failed interfaces: $failed"
+docker exec "$w1" ip link del e2e0
+dummy_added=false
+k wait --for=condition=Ready nodes --all --timeout=120s >/dev/null
+pass "An interface that refuses the Service programs keeps the node unavailable" "e2e0 added to $w1 with its link pins read-only: STATUS failed with $(echo "$unavailable" | tr -d '\n' | cut -c1-200), 1 failed interface; pins writable again: STATUS exit 0, 0 failed"
 
 k -n "$ns" delete pod web-2 --wait=true >/dev/null
 only_web1() { answered=$(hosts 10); [ "$answered" = "web-1 10, " ]; }
