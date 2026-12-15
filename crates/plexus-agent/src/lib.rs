@@ -10,6 +10,7 @@ pub mod ipam;
 pub mod masq;
 pub mod metrics;
 pub mod observer;
+pub mod policy;
 pub mod routes;
 pub mod server;
 pub mod state;
