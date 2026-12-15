@@ -1,5 +1,5 @@
 //! Flows, from the kernel's events to what followers receive: decoding the events the eBPF
-//! programs write (`bpf/flow.bpf.c`), labelling addresses with pods, and the recent flows
+//! programs write (`bpf/datapath.bpf.c`), labelling addresses with pods, and the recent flows
 //! with their followers. Pure, so it is tested without a kernel.
 
 use std::collections::{HashMap, VecDeque};
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use plexus_api::{Direction, Endpoint, Flow, FlowEvent, PodName, Protocol, Verdict};
 use tokio::sync::broadcast;
 
-/// The size of `struct flow_event` in `bpf/flow.bpf.c`.
+/// The size of `struct flow_event` in `bpf/datapath.bpf.c`.
 pub const EVENT_SIZE: usize = 40;
 
 /// How many recent flows each agent keeps for `plexus observe`.
@@ -48,6 +48,8 @@ pub struct RawEvent {
     pub icmp_type: u8,
     /// The packet's ICMP code.
     pub icmp_code: u8,
+    /// 0: forwarded; 1: dropped by a network policy.
+    pub verdict: u8,
 }
 
 /// Decodes one event, laid out as `struct flow_event` in native byte order with addresses in
@@ -78,8 +80,9 @@ pub fn decode(bytes: &[u8]) -> Option<RawEvent> {
         tcp_flags: bytes[35],
         icmp_type: bytes[36],
         icmp_code: bytes[37],
+        verdict: bytes[38],
     };
-    (event.direction <= 1 && (1..=2).contains(&event.kind)).then_some(event)
+    (event.direction <= 1 && (1..=2).contains(&event.kind) && event.verdict <= 1).then_some(event)
 }
 
 /// TCP flags as text, such as `SYN,ACK`.
@@ -144,7 +147,11 @@ pub fn flow<S: BuildHasher>(
         icmp: (protocol == Protocol::Icmp).then_some((event.icmp_type, event.icmp_code)),
         packets: event.packets,
         bytes: event.bytes,
-        verdict: Verdict::Forwarded,
+        verdict: if event.verdict == 0 {
+            Verdict::Forwarded
+        } else {
+            Verdict::Dropped
+        },
     }
 }
 
@@ -222,6 +229,14 @@ mod tests {
         assert_eq!((event.packets, event.bytes), (6, 518));
         assert_eq!((event.protocol, event.direction, event.kind), (6, 0, 2));
         assert_eq!(tcp_flags(event.tcp_flags), "FIN,ACK");
+        assert_eq!(event.verdict, 0);
+        let mut dropped = event_bytes();
+        dropped[38] = 1;
+        let event = decode(&dropped).unwrap();
+        assert_eq!(
+            flow(&event, "n1", "plx0", 0, &HashMap::new()).verdict,
+            Verdict::Dropped
+        );
     }
 
     #[test]
@@ -231,8 +246,11 @@ mod tests {
         let mut bad = bytes.clone();
         bad[33] = 2; // direction
         assert_eq!(decode(&bad), None);
-        let mut bad = bytes;
+        let mut bad = bytes.clone();
         bad[34] = 0; // kind
+        assert_eq!(decode(&bad), None);
+        let mut bad = bytes;
+        bad[38] = 2; // verdict
         assert_eq!(decode(&bad), None);
     }
 

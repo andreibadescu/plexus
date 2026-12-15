@@ -1,4 +1,4 @@
-//! The kernel side of the flow observer: loads the eBPF programs (`bpf/flow.bpf.c`),
+//! The kernel side of the flow observer: loads the eBPF programs (`bpf/datapath.bpf.c`),
 //! attaches them to both hooks of every pod interface through TCX links the agent holds, and
 //! reads their events. The links close with the agent, so a stopped agent leaves no program
 //! behind. Nothing here can stop the agent: failures are logged and reported to flow
@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow, bail};
-use aya::Ebpf;
 use aya::maps::{MapData, PerCpuArray, RingBuf};
 use aya::programs::tc::SchedClassifierLinkId;
 use aya::programs::{LinkOrder, SchedClassifier, TcAttach, TcAttachType};
 use aya::util::KernelVersion;
+use aya::{Ebpf, EbpfLoader};
 use futures::{StreamExt, TryStreamExt};
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags};
@@ -32,8 +32,8 @@ use crate::server::Shared;
 
 /// The programs and the hook of the pod interface each runs on.
 const PROGRAMS: [(&str, TcAttachType); 2] = [
-    ("flow_from_pod", TcAttachType::Ingress),
-    ("flow_to_pod", TcAttachType::Egress),
+    ("from_pod", TcAttachType::Ingress),
+    ("to_pod", TcAttachType::Egress),
 ];
 
 /// The prefix of the host side of every pod's veth (`plexus_api::Names`).
@@ -272,11 +272,13 @@ impl Kernel {
         if version < KernelVersion::new(6, 6, 0) {
             bail!("Linux {version} is older than 6.6, which the observer's TCX links need");
         }
-        let mut ebpf = Ebpf::load(aya::include_bytes_aligned!(concat!(
-            env!("OUT_DIR"),
-            "/flow.bpf.o"
-        )))
-        .context("loading the eBPF maps and programs")?;
+        let mut ebpf = EbpfLoader::new()
+            .override_global("OBSERVE", &1u8, true)
+            .load(aya::include_bytes_aligned!(concat!(
+                env!("OUT_DIR"),
+                "/datapath.bpf.o"
+            )))
+            .context("loading the eBPF maps and programs")?;
         for (name, _) in PROGRAMS {
             program(&mut ebpf, name)?
                 .load()

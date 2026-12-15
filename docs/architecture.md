@@ -89,7 +89,7 @@ masquerade rules, listens on its socket and has installed the plugin. A node bec
                                              └► ring buffer ───► followers, plexus observe
 ```
 
-- **Two traffic-control programs per pod interface** (`crates/plexus-agent/bpf/flow.bpf.c`,
+- **Two traffic-control programs per pod interface** (`crates/plexus-agent/bpf/datapath.bpf.c`,
   C compiled with clang, MIT OR GPL-2.0). They parse Ethernet, IPv4 and the TCP, UDP or ICMP
   header, look the flow up in an LRU hash table (16,384 flows) and write a 40-byte event to a
   256 KiB ring buffer for a new flow, a flow silent for 30 seconds, or a TCP SYN, FIN or RST
