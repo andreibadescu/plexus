@@ -86,13 +86,19 @@ spec:
 $2
 YAML
 }
-unpolicy() { k -n "$ns" delete networkpolicy "$@" --wait=true >/dev/null; }
+# unpolicy NAME...: deletes policies and waits until w1's agent isolates no pod any more.
+unpolicy() {
+    k -n "$ns" delete networkpolicy "$@" --wait=true >/dev/null
+    retry 20 none_isolated || fail "Policies can be removed" "pods on $w1 are still isolated"
+}
+none_isolated() { isolated ingress 0 && isolated egress 0; }
 # pod_netns POD NODE [NAMESPACE]: the pod's network namespace, as a path the test VM can enter.
 pod_netns() {
     sandbox=$(docker exec "$2" crictl pods --name "^$1\$" --namespace "${3:-$ns}" --state ready -q | head -1)
     path=$(docker exec "$2" crictl inspectp "$sandbox" |
         python3 -c 'import json, sys; print(next(n["path"] for n in json.load(sys.stdin)["info"]["runtimeSpec"]["linux"]["namespaces"] if n["type"] == "network"))')
-    echo "/proc/$(docker inspect -f '{{.State.Pid}}' "$2")/root$path"
+    # /var/run is an absolute link to /run, which would resolve on this side of /proc/PID/root.
+    echo "/proc/$(docker inspect -f '{{.State.Pid}}' "$2")/root${path#/var}"
 }
 # in_pod POD NODE COMMAND...: runs COMMAND from the test VM in the pod's network namespace.
 in_pod() {
@@ -356,6 +362,8 @@ k -n "$other" wait --for=condition=Ready pod/outsider --timeout=120s >/dev/null
 sa=$(pod_ip server-a)
 sb_ip=$(pod_ip server-b)
 reaches() { [ "$(fetch "$1" "$2")" != "(no answer)" ]; }
+# isolated DIRECTION COUNT: the agent on w1 isolates COUNT pods for DIRECTION.
+isolated() { [ "$(metric "$w1" "plexus_policy_isolated_pods{direction=\"$1\"}")" = "$2" ]; }
 outsider_refused() { [ "$(k -n "$other" exec outsider -- wget -qO- -T 3 "$1" 2>/dev/null || echo "(no answer)")" = "(no answer)" ]; }
 [ "$(udp_probe client-a "$w1" "$sa" 8081)" = answered ] || fail "Named ports and protocols are honoured" "server-a's UDP 8081 does not answer without a policy"
 
@@ -418,6 +426,7 @@ policy client-egress '  podSelector: {matchLabels: {app: client-a}}
     - to: [{podSelector: {matchLabels: {app: server-b}}}]
       ports: [{port: 8080}]'
 by_name() { [ "$(fetch client-a "http://server-b.$ns:8080/hostname")" = server-b ]; }
+retry 20 isolated egress 1 || fail "Egress through a Service follows its backends" "client-a is not isolated for egress"
 retry 20 by_name || fail "Egress through a Service follows its backends" "client-a cannot reach server-b by name"
 refused client-a "http://server-a.$ns:8080/hostname" || fail "Egress through a Service follows its backends" "client-a reached server-a's Service"
 refused client-a "http://$sa:8080/hostname" || fail "Egress through a Service follows its backends" "client-a reached server-a's address"
@@ -435,6 +444,7 @@ unpolicy client-egress
 policy server-closed '  podSelector: {matchLabels: {app: server-a}}
   policyTypes: [Ingress, Egress]
   ingress: [{from: [{podSelector: {matchLabels: {app: client-a}}}]}]'
+retry 20 isolated egress 1 || fail "Replies to allowed connections pass" "server-a is not isolated for egress"
 retry 20 reaches client-a "http://$sa:8080/hostname" || fail "Replies to allowed connections pass" "client-a got no answer from server-a"
 pass "Replies to allowed connections pass" "server-a allows ingress from client-a and no egress: client-a's request got '$(fetch client-a "http://$sa:8080/hostname")'"
 unpolicy server-closed
@@ -442,8 +452,7 @@ unpolicy server-closed
 [ "$(udp_probe client-a "$w1" "$sb_ip" 9)" = refused ] || fail "Errors about allowed connections pass" "no port-unreachable from server-b without a policy"
 policy client-closed '  podSelector: {matchLabels: {app: client-a}}
   policyTypes: [Ingress]'
-client_isolated() { [ "$(metric "$w1" 'plexus_policy_isolated_pods{direction="ingress"}')" = 1 ]; }
-retry 20 client_isolated || fail "Errors about allowed connections pass" "client-a is not isolated on $w1"
+retry 20 isolated ingress 1 || fail "Errors about allowed connections pass" "client-a is not isolated on $w1"
 udp=$(udp_probe client-a "$w1" "$sb_ip" 9)
 [ "$udp" = refused ] || fail "Errors about allowed connections pass" "UDP to server-b:9 under deny-all ingress: $udp"
 pass "Errors about allowed connections pass" "client-a allows no ingress: its UDP datagram to $sb_ip:9 came back refused by server-b's ICMP port-unreachable"
