@@ -15,7 +15,8 @@ Usage: frames.py INTERFACE KIND PORT [COUNT]
 
 Run these as root in the node's network namespace on the host side of a pod's veth. The
 frames leave through the interface's egress hook, where the to_pod program sees them, and
-reach the pod, which drops them: they are addressed to another MAC and to TEST-NET-1.
+reach the pod, which drops them: they are addressed to another MAC and to TEST-NET-1. A
+frame the program drops fails to send with ENOBUFS and is counted as dropped.
 
 Usage in a pod's network namespace:
 
@@ -27,6 +28,7 @@ Usage in a pod's network namespace:
           "refused" (an ICMP port-unreachable error arrived) or "timeout"
 """
 
+import errno
 import socket
 import struct
 import sys
@@ -69,6 +71,16 @@ def ethernet(payload, vlan=None):
     return DST_MAC + SRC_MAC + struct.pack("!HHH", 0x8100, vlan, 0x0800) + payload
 
 
+def send(sock, frame):
+    """Sends a frame. False if a program on the interface dropped it."""
+    try:
+        return sock.send(frame) == len(frame)
+    except OSError as e:
+        if e.errno == errno.ENOBUFS:
+            return False
+        raise
+
+
 def udp_probe(port, host, message):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(3)
@@ -108,10 +120,15 @@ def main():
         frames = (ethernet(ipv4(17, udp(port + i))) for i in range(count))
     else:
         sys.exit(f"unknown kind {kind}")
+    sent = dropped = 0
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as sock:
         sock.bind((interface, 0))
-        sent = sum(1 for frame in frames if sock.send(frame) == len(frame))
-    print(f"sent {sent} {kind} frames on {interface}")
+        for frame in frames:
+            if send(sock, frame):
+                sent += 1
+            else:
+                dropped += 1
+    print(f"sent {sent} {kind} frames on {interface}, {dropped} dropped there")
 
 
 if __name__ == "__main__":

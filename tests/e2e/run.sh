@@ -311,6 +311,8 @@ echo "== Frames the observer skips, lost events"
 client_if=$("$cli" endpoints "$ns" | awk '$2 == "client-a" { print $5 }')
 w1_pid=$(docker inspect -f '{{.State.Pid}}' "$w1")
 frames() { sudo nsenter --target "$w1_pid" --net python3 "$dir/tests/e2e/frames.py" "$client_if" "$@" >/dev/null; }
+# dropped_there KIND PORT: how many of the frames the program on the interface dropped.
+dropped_there() { sudo nsenter --target "$w1_pid" --net python3 "$dir/tests/e2e/frames.py" "$client_if" "$@" | awk '{ print $(NF - 2) }'; }
 # Direction and event of the flows observed on w1 from 192.0.2.1:PORT.
 crafted() { "$cli" observe --port "$1" --last 1000 2>/dev/null | awk -v n="$w1" -v s="192.0.2.1:$1" 'NR > 1 && $2 == n && $4 == s { print $3, $8 }'; }
 frames short 40002
@@ -329,9 +331,7 @@ pass "Tagged frames are not reported" "on $client_if ($w1): no flow for the SYN 
 # No policy isolates client-a yet, so only a cut-short header can be dropped here.
 drops_in() { metric "$w1" 'plexus_policy_drops_total{direction="ingress"}'; }
 cut_before=$(drops_in)
-frames cut 40004
-frames tinyfrag 40005
-frames laterfrag 40006
+refused_frames=$(dropped_there cut 40004)$(dropped_there tinyfrag 40005)$(dropped_there laterfrag 40006)
 frames syn 40007
 marker_seen() { [ "$(crafted 40007)" = "ingress SYN" ]; }
 retry 20 marker_seen || fail "A cut-short transport header is dropped" "the well-formed SYN from 192.0.2.1:40007 was not observed: $(crafted 40007)"
@@ -340,10 +340,11 @@ retry 10 two_dropped || fail "A cut-short transport header is dropped" "ingress 
 sleep 2 # the counters are read every second: a third drop would show by now
 cut_after=$(drops_in)
 cut_flows=$(crafted 40004)$(crafted 40005)$(crafted 40006)
-if [ "$cut_after" != $((${cut_before:-0} + 2)) ] || [ -n "$cut_flows" ]; then
-    fail "A cut-short transport header is dropped" "ingress drops on $w1 $cut_before -> $cut_after (2 expected); flows: $cut_flows"
+# Frames dropped at the hook, in order: cut, first fragment, later fragment.
+if [ "$cut_after" != $((${cut_before:-0} + 2)) ] || [ -n "$cut_flows" ] || [ "$refused_frames" != 110 ]; then
+    fail "A cut-short transport header is dropped" "ingress drops on $w1 $cut_before -> $cut_after (2 expected); dropped at the hook (cut, first, later fragment): $refused_frames; flows: $cut_flows"
 fi
-pass "A cut-short transport header is dropped" "on $client_if ($w1), no policy: the UDP packet ending 2 bytes into its header, the rest of a header after it (192.0.2.1:40004), and the TCP first fragment with 8 header bytes (:40005) raised ingress drops $cut_before -> $cut_after and showed no flow; the later fragment (:40006) went uncounted"
+pass "A cut-short transport header is dropped" "on $client_if ($w1), no policy: the UDP packet ending 2 bytes into its header, the rest of a header after it (192.0.2.1:40004), and the TCP first fragment with 8 header bytes (:40005) failed to send (ENOBUFS), raised ingress drops $cut_before -> $cut_after and showed no flow; the later fragment (:40006) was sent and not counted"
 
 # Pause w1's agent so the ring buffer (about 5,400 events) overflows, then time the metric.
 ms() { date +%s%3N; }
