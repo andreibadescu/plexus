@@ -74,3 +74,13 @@ the Service programs, and the frontends from outside it refuses.
 - **THEN** `/metrics` has `plexus_service_frontends`, `plexus_service_backends` and
   `plexus_service_interfaces` above zero, `plexus_service_interfaces_failed` and
   `plexus_service_frontends_refused` at zero, and `plexus_service_syncs_total{result="ok"}`
+
+### Requirement: WireGuard metrics
+
+With `routing.mode: wireguard`, the agent SHALL export the number of WireGuard peers it has
+configured, which are the other nodes that published a key.
+
+#### Scenario: WireGuard metrics are exposed
+
+- **WHEN** the agents use WireGuard on three nodes, and one node's key is withdrawn
+- **THEN** `/metrics` on another node shows `plexus_wireguard_peers` 2, then 1
