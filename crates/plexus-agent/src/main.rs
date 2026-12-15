@@ -13,15 +13,17 @@ use ipnet::Ipv4Net;
 use k8s_openapi::api::core::v1::Node;
 use kube::runtime::{WatchStreamExt, reflector, watcher};
 use kube::{Api, Client};
+use plexus_agent::cluster::Caches;
 use plexus_agent::config::{Config, LogFormat};
+use plexus_agent::datapath::{self, Datapath, Options};
 use plexus_agent::flows::FlowLog;
 use plexus_agent::metrics::{self, Metrics};
 use plexus_agent::server::{self, About, RouteState, Shared};
-use plexus_agent::{install, masq, observer, routes, state};
+use plexus_agent::{controller, install, masq, observer, routes, state};
 use prometheus_client::registry::Registry;
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 use tracing::{error, info, warn};
 
 fn main() -> ExitCode {
@@ -166,7 +168,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let client = Client::try_default()
         .await
         .context("connecting to the Kubernetes API")?;
-    let nodes: Api<Node> = Api::all(client);
+    let nodes: Api<Node> = Api::all(client.clone());
     let pod_cidr = wait_for_pod_cidr(&nodes, &config.node_name).await;
     info!(%pod_cidr, "node pod CIDR");
     check_forwarding();
@@ -182,6 +184,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         warn!(ip = %lease.ip, container = %lease.attachment.container_id, "dropped an invalid saved lease");
     }
     info!(leases = pool.leases().len(), "IPAM state loaded");
+    let (attach, attach_requests) = mpsc::channel(64);
     let shared = Arc::new(Shared {
         pool: Mutex::new(pool),
         state_file,
@@ -198,8 +201,13 @@ async fn run(config: Config) -> anyhow::Result<()> {
         } else {
             observer::State::Off
         }),
+        datapath_ready: std::sync::atomic::AtomicBool::new(!config.policy),
+        attach: config.policy.then_some(attach),
     });
     server::observe_pool(&shared, &*shared.pool.lock().await);
+    let loaded = load_datapath(&config, &shared)?;
+    // With policy on, the caches fill while the agent starts; the datapath waits for them.
+    let caches = config.policy.then(|| Caches::start(&client));
 
     let masquerade = config.masquerade.then_some(config.cluster_cidr);
     masq::apply(masquerade).await?;
@@ -212,20 +220,95 @@ async fn run(config: Config) -> anyhow::Result<()> {
     }
     install::config(&config.cni_conf_dir, &config.socket, config.mtu)
         .context("writing the CNI configuration")?;
-    info!(socket = %config.socket.display(), "ready");
-    // The observer starts once pods can be served, and its failures never stop the agent.
-    let observing = config
-        .flows
-        .then(|| tokio::spawn(observer::run(Arc::clone(&shared), config.resync)));
-
-    let stopped = follow_nodes(&config, nodes, pod_cidr, masquerade, &shared).await;
+    info!(socket = %config.socket.display(), "serving the plugin");
+    let datapath = loaded.map(|(datapath, events)| {
+        tokio::spawn(controller::run(
+            Arc::clone(&shared),
+            datapath,
+            events,
+            caches,
+            attach_requests,
+            config.resync,
+        ))
+    });
+    let following = follow_nodes(&config, nodes, pod_cidr, masquerade, &shared);
+    let stopped = supervise(datapath, config.policy, &shared, following).await;
     server.abort();
-    if let Some(observing) = observing {
-        observing.abort();
-    }
     let _ = std::fs::remove_file(&config.socket);
     info!("stopped");
     stopped
+}
+
+/// Runs `following` until the agent stops. With policy on, a datapath that stops stops the
+/// agent too, so its node does not stay Ready without enforcement. Without policy, only the
+/// observer depends on the datapath, and its failures never stop the agent.
+async fn supervise(
+    datapath: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    policy: bool,
+    shared: &Arc<Shared>,
+    following: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    match datapath {
+        Some(mut task) if policy => {
+            let stopped = tokio::select! {
+                stopped = following => stopped,
+                ended = &mut task => Err(match ended {
+                    Ok(Ok(())) => anyhow::anyhow!("the datapath stopped"),
+                    Ok(Err(e)) => e.context("the datapath stopped"),
+                    Err(e) => anyhow::anyhow!("the datapath failed: {e}"),
+                }),
+            };
+            task.abort();
+            stopped
+        }
+        Some(task) => {
+            let observing = Arc::clone(shared);
+            let watcher = tokio::spawn(async move {
+                let reason = match task.await {
+                    Ok(Ok(())) => "it stopped".to_string(),
+                    Ok(Err(e)) => format!("{e:#}"),
+                    Err(e) => e.to_string(),
+                };
+                observer::unavailable(&observing, &reason);
+            });
+            let stopped = following.await;
+            watcher.abort();
+            stopped
+        }
+        None => following.await,
+    }
+}
+
+/// Loads the datapath's programs. With policy on, failing to load stops the agent, so its
+/// node stays `NotReady` rather than start pods without their policies. Without policy, the
+/// observer reports why and pods are unaffected, and pins an earlier agent left are removed.
+fn load_datapath(
+    config: &Config,
+    shared: &Shared,
+) -> anyhow::Result<Option<(Datapath, Option<datapath::Events>)>> {
+    let pins = Path::new(datapath::PIN_ROOT).join(&config.node_name);
+    if !config.policy
+        && let Err(e) = datapath::remove_pins(&pins)
+    {
+        warn!(error = %format!("{e:#}"), "cannot remove the pinned datapath of an earlier agent");
+    }
+    if !config.policy && !config.flows {
+        return Ok(None);
+    }
+    match Datapath::load(Options {
+        observe: config.flows,
+        enforce: config.policy,
+        pins,
+    }) {
+        Ok(loaded) => Ok(Some(loaded)),
+        Err(e) if config.policy => Err(e.context(
+            "network policies cannot be enforced on this node (policy.enabled=false runs without them)",
+        )),
+        Err(e) => {
+            observer::unavailable(shared, &format!("{e:#}"));
+            Ok(None)
+        }
+    }
 }
 
 /// Keeps routes in line with the cluster's nodes and re-applies the masquerade rules, until

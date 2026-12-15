@@ -46,6 +46,13 @@ pub struct ResultLabels {
     pub result: String,
 }
 
+/// Labels naming a direction of traffic, seen from the pod.
+#[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct DirectionLabels {
+    /// `egress` (the pod sends) or `ingress` (the pod receives).
+    pub direction: String,
+}
+
 /// Labels of the build information metric.
 #[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct BuildLabels {
@@ -80,6 +87,14 @@ pub struct Metrics {
     pub flow_events: Counter,
     /// Flow events the kernel dropped because the ring buffer was full.
     pub flow_events_lost: Counter,
+    /// Policy syncs by result.
+    pub policy_syncs: Family<ResultLabels, Counter>,
+    /// Pods on the node isolated for each direction.
+    pub policy_isolated: Family<DirectionLabels, Gauge>,
+    /// Entries in the policy rule map.
+    pub policy_rules: Gauge,
+    /// Packets the policy dropped, by direction.
+    pub policy_drops: Family<DirectionLabels, Counter>,
 }
 
 impl Metrics {
@@ -99,6 +114,10 @@ impl Metrics {
             flow_interfaces: Gauge::default(),
             flow_events: Counter::default(),
             flow_events_lost: Counter::default(),
+            policy_syncs: Family::default(),
+            policy_isolated: Family::default(),
+            policy_rules: Gauge::default(),
+            policy_drops: Family::default(),
         };
         let build = Family::<BuildLabels, Gauge>::default();
         build
@@ -163,7 +182,60 @@ impl Metrics {
             "Flow events dropped because the ring buffer was full",
             metrics.flow_events_lost.clone(),
         );
+        metrics.register_policy(r);
         metrics
+    }
+
+    fn register_policy(&self, r: &mut Registry) {
+        r.register(
+            "policy_syncs",
+            "Network policy syncs by result",
+            self.policy_syncs.clone(),
+        );
+        r.register(
+            "policy_isolated_pods",
+            "Pods on the node isolated by network policies, by direction",
+            self.policy_isolated.clone(),
+        );
+        r.register(
+            "policy_rules",
+            "Entries in the network policy rule map",
+            self.policy_rules.clone(),
+        );
+        r.register(
+            "policy_drops",
+            "Packets network policies dropped, by direction",
+            self.policy_drops.clone(),
+        );
+    }
+
+    /// Records one policy sync.
+    pub fn policy_sync(&self, ok: bool) {
+        Self::sync(&self.policy_syncs, ok);
+    }
+
+    /// Records what the policy maps hold.
+    pub fn policy_state(&self, egress: usize, ingress: usize, rules: usize) {
+        let gauge = |count: usize| i64::try_from(count).unwrap_or(i64::MAX);
+        for (direction, count) in [("egress", egress), ("ingress", ingress)] {
+            self.policy_isolated
+                .get_or_create(&DirectionLabels {
+                    direction: direction.into(),
+                })
+                .set(gauge(count));
+        }
+        self.policy_rules.set(gauge(rules));
+    }
+
+    /// Adds packets the policy dropped.
+    pub fn policy_drops(&self, egress: u64, ingress: u64) {
+        for (direction, count) in [("egress", egress), ("ingress", ingress)] {
+            self.policy_drops
+                .get_or_create(&DirectionLabels {
+                    direction: direction.into(),
+                })
+                .inc_by(count);
+        }
     }
 
     /// Records one plugin request.
@@ -285,6 +357,18 @@ mod tests {
             "plexus_flow_interfaces 0",
             "plexus_flow_events_total 3",
             "plexus_flow_events_lost_total 0",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        metrics.policy_sync(true);
+        metrics.policy_state(0, 1, 12);
+        metrics.policy_drops(0, 4);
+        let text = render(&registry);
+        for want in [
+            r#"plexus_policy_syncs_total{result="ok"} 1"#,
+            r#"plexus_policy_isolated_pods{direction="ingress"} 1"#,
+            "plexus_policy_rules 12",
+            r#"plexus_policy_drops_total{direction="ingress"} 4"#,
         ] {
             assert!(text.contains(want), "{want}: {text}");
         }

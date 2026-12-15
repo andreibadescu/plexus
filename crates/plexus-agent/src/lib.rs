@@ -3,7 +3,10 @@
 //! CIDRs, masquerades traffic leaving the cluster, installs the plugin and its configuration,
 //! and observes the pods' flows with eBPF.
 
+pub mod cluster;
 pub mod config;
+pub mod controller;
+pub mod datapath;
 pub mod flows;
 pub mod install;
 pub mod ipam;

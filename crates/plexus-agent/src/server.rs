@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use plexus_api::{
@@ -12,10 +13,11 @@ use plexus_api::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{info, warn};
 
+use crate::controller::AttachRequest;
 use crate::flows::FlowLog;
 use crate::ipam::Pool;
 use crate::metrics::Metrics;
@@ -25,6 +27,9 @@ use crate::state;
 /// How often a follower of flows gets an empty line when nothing happens, so idle streams stay
 /// open and an `observe` process whose reader went away notices.
 const KEEPALIVE: Duration = Duration::from_secs(15);
+
+/// How long an `attach` request may take; the plugin waits 30 seconds for any answer.
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// How long a flow client may take to accept one line before the agent ends its stream. The
 /// socket buffer absorbs bursts, so a write waits only when the client has stopped reading.
@@ -47,6 +52,11 @@ pub struct Shared {
     pub flows: FlowLog,
     /// Whether the flow observer runs.
     pub observer: std::sync::Mutex<observer::State>,
+    /// Whether the datapath runs with the policy maps written. Until then, with policy on,
+    /// STATUS answers that the agent is not ready.
+    pub datapath_ready: AtomicBool,
+    /// Where `attach` requests go when policy is on.
+    pub attach: Option<mpsc::Sender<AttachRequest>>,
 }
 
 impl Shared {
@@ -55,6 +65,14 @@ impl Shared {
         if let Ok(mut current) = self.observer.lock() {
             *current = state;
         }
+    }
+
+    /// Whether the observer is on and has not failed.
+    #[must_use]
+    pub fn observing(&self) -> bool {
+        self.observer
+            .lock()
+            .is_ok_and(|s| matches!(*s, observer::State::Starting | observer::State::Running))
     }
 
     /// Why flows cannot be served, or `None` while the observer runs.
@@ -212,7 +230,11 @@ pub async fn handle(shared: &Shared, request: Request) -> Response {
         Request::Attach { .. } => "attach",
     };
     let started = Instant::now();
-    let response = answer(shared, request).await;
+    let response = match request {
+        // Answered by the datapath, without holding the pool, which the datapath reads.
+        Request::Attach { attachment } => attach(shared, attachment).await,
+        request => answer(shared, request).await,
+    };
     let result = match &response {
         Response::Error {
             kind: ErrorKind::Exhausted,
@@ -237,6 +259,34 @@ pub async fn handle(shared: &Shared, request: Request) -> Response {
     response
 }
 
+/// Answers `attach`: with policy on, once the datapath has written the pod's rules and
+/// attached its programs. Without policy, the observer attaches from link events.
+async fn attach(shared: &Shared, attachment: Attachment) -> Response {
+    let Some(sender) = &shared.attach else {
+        return Response::Attached;
+    };
+    if let Some(problem) = invalid(&attachment) {
+        return error(ErrorKind::Invalid, problem);
+    }
+    let (reply, answer) = oneshot::channel();
+    if sender
+        .send(AttachRequest { attachment, reply })
+        .await
+        .is_err()
+    {
+        return error(ErrorKind::Unavailable, "the datapath has stopped");
+    }
+    match tokio::time::timeout(ATTACH_TIMEOUT, answer).await {
+        Ok(Ok(Ok(()))) => Response::Attached,
+        Ok(Ok(Err(why))) => error(ErrorKind::Unavailable, why),
+        Ok(Err(_)) => error(ErrorKind::Unavailable, "the datapath has stopped"),
+        Err(_) => error(
+            ErrorKind::Unavailable,
+            "the datapath did not attach in time",
+        ),
+    }
+}
+
 /// Updates the pool gauges.
 pub fn observe_pool(shared: &Shared, pool: &Pool) {
     shared.metrics.ipam_capacity.set(i64::from(pool.capacity()));
@@ -249,6 +299,14 @@ pub fn observe_pool(shared: &Shared, pool: &Pool) {
 async fn answer(shared: &Shared, request: Request) -> Response {
     let mut pool = shared.pool.lock().await;
     match request {
+        Request::Status
+            if shared.attach.is_some() && !shared.datapath_ready.load(Ordering::Acquire) =>
+        {
+            error(
+                ErrorKind::Unavailable,
+                "the datapath is not ready: network policies are not in place yet",
+            )
+        }
         Request::Status => Response::Ready {
             pod_cidr: pool.cidr(),
         },
@@ -273,8 +331,7 @@ async fn answer(shared: &Shared, request: Request) -> Response {
             ErrorKind::Invalid,
             "observe answers with a stream on its own connection",
         ),
-        // The observer attaches to new interfaces from link events.
-        Request::Attach { .. } => Response::Attached,
+        Request::Attach { .. } => error(ErrorKind::Internal, "attach is answered elsewhere"),
         Request::Allocate { attachment, pod } => {
             if let Some(problem) = invalid(&attachment) {
                 return error(ErrorKind::Invalid, problem);
@@ -376,6 +433,8 @@ mod tests {
             routes: std::sync::Mutex::new(RouteState::default()),
             flows: FlowLog::default(),
             observer: std::sync::Mutex::new(observer::State::Off),
+            datapath_ready: AtomicBool::new(false),
+            attach: None,
         }
     }
 
@@ -652,6 +711,66 @@ mod tests {
             "{response:?}"
         );
         assert_eq!(s.pool.lock().await.leases().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn status_and_attach_wait_for_the_datapath() {
+        let (sender, mut requests) = mpsc::channel(4);
+        let mut s = shared("datapath", "10.244.1.0/24");
+        s.attach = Some(sender);
+        let s = Arc::new(s);
+        let unavailable = |r: &Response| {
+            matches!(
+                r,
+                Response::Error {
+                    kind: ErrorKind::Unavailable,
+                    ..
+                }
+            )
+        };
+        let status = handle(&s, Request::Status).await;
+        assert!(unavailable(&status), "{status:?}");
+        let datapath = tokio::spawn(async move {
+            let first = requests.recv().await.unwrap();
+            assert_eq!(first.attachment, att("c1"));
+            first.reply.send(Err("not yet".into())).unwrap();
+            let second = requests.recv().await.unwrap();
+            second.reply.send(Ok(())).unwrap();
+        });
+        let refused = handle(
+            &s,
+            Request::Attach {
+                attachment: att("c1"),
+            },
+        )
+        .await;
+        assert!(unavailable(&refused), "{refused:?}");
+        let attached = handle(
+            &s,
+            Request::Attach {
+                attachment: att("c1"),
+            },
+        )
+        .await;
+        assert_eq!(attached, Response::Attached);
+        datapath.await.unwrap();
+        s.datapath_ready.store(true, Ordering::Release);
+        assert!(matches!(
+            handle(&s, Request::Status).await,
+            Response::Ready { .. }
+        ));
+        // Without policy, attach needs no datapath.
+        let plain = shared("plain", "10.244.1.0/24");
+        assert_eq!(
+            handle(
+                &plain,
+                Request::Attach {
+                    attachment: att("c2")
+                }
+            )
+            .await,
+            Response::Attached
+        );
     }
 
     #[tokio::test]
