@@ -405,6 +405,8 @@ for f in json.load(sys.stdin):
         print(f["node"], f["direction"], f["source"]["ip"], f["destination"]["ip"], f["verdict"], f["icmp"][0])
 '
 }
+# The counters are read every second: the spoofed SYN's drop above may not be counted yet.
+sleep 2
 router_before=$(drops_out "$cp")
 in_pod client-a "$cp" python3 "$dir/tests/e2e/frames.py" eth0 router6 255 "$ca6" >/dev/null
 routers_seen() {
@@ -414,8 +416,7 @@ routers_seen() {
 retry 20 routers_seen || fail "A pod cannot send router advertisements or redirects" "no dropped router advertisement and redirect from [$ca6] on $cp: $(icmp_flows | grep " $ca6 ")"
 sleep 2 # the counters are read every second
 router_after=$(drops_out "$cp")
-# Other pods on the node may add a drop of their own meanwhile.
-[ "${router_after:-0}" -ge $((${router_before:-0} + 2)) ] || fail "A pod cannot send router advertisements or redirects" "egress drops on $cp $router_before -> $router_after"
+[ "$router_after" = $((${router_before:-0} + 2)) ] || fail "A pod cannot send router advertisements or redirects" "egress drops on $cp $router_before -> $router_after"
 pass "A pod cannot send router advertisements or redirects" "no policy isolates client-a: its router advertisement to ff02::1 and redirect to fe80::1, from its own [$ca6] with hop limit 255, raised egress drops on $cp $router_before -> $router_after; plexus observe: $(echo "$router_rows" | awk '{ print $3, "->", $4, $5, "type", $6 }' | paste -sd ';' -)"
 
 ca4=$(pod_ip4 client-a)
