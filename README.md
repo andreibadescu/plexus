@@ -96,8 +96,8 @@ Then, with the [CLI](docs/cli.md):
 ```console
 $ plexus status
 NODE                  AGENT  VERSION  POD CIDR       ADDRESSES  ROUTES  LAST SYNC
-plexus-control-plane  ready  0.2.0    10.244.0.0/24  3/253      2       ok, 12s ago
-plexus-worker         ready  0.2.0    10.244.1.0/24  2/253      2       ok, 12s ago
+plexus-control-plane  ready  0.3.0    10.244.0.0/24  3/253      2       ok, 12s ago
+plexus-worker         ready  0.3.0    10.244.1.0/24  2/253      2       ok, 12s ago
 ```
 
 ## Documentation
@@ -112,6 +112,7 @@ plexus-worker         ready  0.2.0    10.244.1.0/24  2/253      2       ok, 12s 
 | [Observability](docs/observability.md) | Metrics, scraping, queries, logs, flows |
 | [Troubleshooting](docs/troubleshooting.md) | NotReady nodes, stuck pods, CNI error codes, inspecting a node |
 | [Development](docs/development.md) | Building, checks, the test cluster, releasing |
+| [Changelog](CHANGELOG.md) | What each release added and changed |
 
 ## Roadmap
 

@@ -238,10 +238,10 @@ Images and charts are signed with [cosign](https://docs.sigstore.dev) by the rel
 (keyless, no long-lived keys), and each image carries a signed CycloneDX SBOM:
 
 ```sh
-cosign verify ghcr.io/andreibadescu/plexus:0.2.0 \
+cosign verify ghcr.io/andreibadescu/plexus:0.3.0 \
   --certificate-identity-regexp '^https://github.com/andreibadescu/plexus/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-cosign verify-attestation --type cyclonedx ghcr.io/andreibadescu/plexus:0.2.0 \
+cosign verify-attestation --type cyclonedx ghcr.io/andreibadescu/plexus:0.3.0 \
   --certificate-identity-regexp '^https://github.com/andreibadescu/plexus/' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```

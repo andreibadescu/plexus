@@ -58,10 +58,12 @@ evidence that each scenario passed. Archived changes and the living specs are in
 
 ## Releasing
 
-1. Set the version in `Cargo.toml` and `deploy/helm/plexus/Chart.yaml`, run
-   `scripts/dev scripts/manifest` and commit.
+1. Set the version in `Cargo.toml` and `deploy/helm/plexus/Chart.yaml`, add its section
+   to `CHANGELOG.md`, run `scripts/dev scripts/manifest` and commit.
 2. Tag `vX.Y.Z` on a commit whose CI passed, and push the tag.
 3. `.github/workflows/release.yml` checks the version, builds and scans the amd64 and arm64
    images, pushes them to GHCR, signs the multi-architecture image and the chart with
    cosign, attests the SBOMs and creates the GitHub release with the manifest pinned to the
    image digest.
+4. Put the version's `CHANGELOG.md` section above the generated notes on the release page
+   (`gh release edit vX.Y.Z --notes-file`).

@@ -27,9 +27,9 @@ As a kubectl plugin: `ln -s "$(command -v plexus)" /usr/local/bin/kubectl-plexus
 ```console
 $ plexus status
 NODE                  AGENT  VERSION  POD CIDR       ADDRESSES  ROUTES  LAST SYNC
-plexus-control-plane  ready  0.2.0    10.244.0.0/24  3/253      2       ok, 12s ago
-plexus-worker         ready  0.2.0    10.244.1.0/24  2/253      2       ok, 12s ago
-plexus-worker2        ready  0.2.0    10.244.2.0/24  1/253      2       ok, 12s ago
+plexus-control-plane  ready  0.3.0    10.244.0.0/24  3/253      2       ok, 12s ago
+plexus-worker         ready  0.3.0    10.244.1.0/24  2/253      2       ok, 12s ago
+plexus-worker2        ready  0.3.0    10.244.2.0/24  1/253      2       ok, 12s ago
 
 $ plexus endpoints kube-system
 NAMESPACE    POD                       IP          NODE                  INTERFACE

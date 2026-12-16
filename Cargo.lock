@@ -1524,7 +1524,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "plexus-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "aya",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "plexus-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ipnet",
  "serde",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "plexus-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "plexus-cni"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures",
  "ipnet",
