@@ -91,6 +91,14 @@ nodes with the same key after cloning a disk: delete `/var/lib/plexus/wireguard.
 `InternalIP`s. A node without a key is unreachable from pods on other nodes, never reached
 in clear.
 
+In a dual-stack cluster, `ip -6 route show proto 112` lists the IPv6 routes: natively via the
+other nodes' IPv6 `InternalIP`s (a node without one gets none: check `kubectl get node -o
+wide`), with Geneve and WireGuard as above with the IPv6 pod CIDRs, and `ip -6 route show
+proto 113` one /128 per local pod. Check `net.ipv6.conf.all.forwarding` on every node (the
+agent warns when it is 0). A node without an IPv6 pod CIDR keeps its agent waiting and the
+node `NotReady`: the agent logs `waiting for the node's IPv6 pod CIDR inside the cluster CIDR`,
+and kube-controller-manager needs both CIDRs in `--cluster-cidr`.
+
 ## A network policy refuses or allows the wrong traffic
 
 ```sh

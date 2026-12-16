@@ -37,6 +37,9 @@ install_tool() {
 }
 install_tool kind "https://github.com/kubernetes-sigs/kind/releases/download/$1/kind-linux-$arch" "$kind_sum"
 install_tool kubectl "https://dl.k8s.io/release/$2/bin/linux/$arch/kubectl" "$kubectl_sum"
+# Two kind clusters at once (the main and the dual-stack e2e clusters) need more inotify
+# instances than the default 128, or the kubelets of the second fail to start.
+[ "$(sysctl -n fs.inotify.max_user_instances)" -ge 512 ] || sysctl -qw fs.inotify.max_user_instances=512
 ' sh "$kind_version" "$kubectl_version"
 }
 

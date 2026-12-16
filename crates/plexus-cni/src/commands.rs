@@ -1,6 +1,6 @@
 //! The CNI commands that change or inspect pod networking.
 
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -23,14 +23,23 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub fn add(env: &Env, conf: &NetConf) -> Result<String, CniError> {
     let attachment = env.attachment()?;
     let netns = env.netns()?;
-    let (ip, gateway) = match agent(
+    let (ip, gateway, ip6) = match agent(
         conf,
         &Request::Allocate {
             attachment: attachment.clone(),
             pod: env.pod(),
         },
     )? {
-        Response::Allocated { ip, gateway } => (ip, gateway),
+        Response::Allocated {
+            ip,
+            gateway,
+            ip6,
+            gateway6,
+        } => (
+            ip,
+            gateway,
+            ip6.map(|a| (a, gateway6.unwrap_or(plexus_api::GATEWAY6))),
+        ),
         other => return Err(unexpected(&other)),
     };
     let names = Names::new(&attachment);
@@ -40,6 +49,7 @@ pub fn add(env: &Env, conf: &NetConf) -> Result<String, CniError> {
         names: &names,
         ip,
         gateway,
+        ip6,
         mtu: conf.mtu,
     };
     let wired = match datapath::setup(&setup) {
@@ -102,14 +112,14 @@ pub fn del(env: &Env, conf: &NetConf) -> Result<(), CniError> {
 pub fn check(env: &Env, conf: &NetConf) -> Result<(), CniError> {
     let attachment = env.attachment()?;
     let netns = env.netns()?;
-    let ip = match agent(
+    let (ip, ip6) = match agent(
         conf,
         &Request::Lookup {
             attachment: attachment.clone(),
         },
     )? {
-        Response::Found { ip: Some(ip) } => ip,
-        Response::Found { ip: None } => {
+        Response::Found { ip: Some(ip), ip6 } => (ip, ip6),
+        Response::Found { ip: None, .. } => {
             return Err(CniError::new(
                 ErrorCode::UnknownContainer,
                 "the agent holds no address for this pod",
@@ -122,6 +132,7 @@ pub fn check(env: &Env, conf: &NetConf) -> Result<(), CniError> {
         Path::new(netns),
         &attachment.ifname,
         ip,
+        ip6,
     )
     .map_err(|e| {
         CniError::new(ErrorCode::Datapath, "the pod's network is broken")
@@ -220,14 +231,14 @@ struct Interface {
 #[derive(Debug, Serialize)]
 struct IpConfig {
     address: String,
-    gateway: Ipv4Addr,
+    gateway: IpAddr,
     interface: usize,
 }
 
 #[derive(Debug, Serialize)]
 struct Route {
     dst: &'static str,
-    gw: Ipv4Addr,
+    gw: IpAddr,
 }
 
 #[derive(Debug, Serialize)]
@@ -249,15 +260,26 @@ impl AddResult {
                     sandbox: Some(setup.netns.display().to_string()),
                 },
             ],
-            ips: vec![IpConfig {
+            ips: std::iter::once(IpConfig {
                 address: format!("{}/32", setup.ip),
-                gateway: setup.gateway,
+                gateway: IpAddr::V4(setup.gateway),
                 interface: 1,
-            }],
-            routes: vec![Route {
+            })
+            .chain(setup.ip6.map(|(ip6, gateway6)| IpConfig {
+                address: format!("{ip6}/128"),
+                gateway: IpAddr::V6(gateway6),
+                interface: 1,
+            }))
+            .collect(),
+            routes: std::iter::once(Route {
                 dst: "0.0.0.0/0",
-                gw: setup.gateway,
-            }],
+                gw: IpAddr::V4(setup.gateway),
+            })
+            .chain(setup.ip6.map(|(_, gateway6)| Route {
+                dst: "::/0",
+                gw: IpAddr::V6(gateway6),
+            }))
+            .collect(),
             dns: Dns {},
         }
     }
@@ -325,8 +347,9 @@ mod tests {
             netns: Path::new("/var/run/netns/cni-1"),
             ifname: "eth0",
             names: &names,
-            ip: Ipv4Addr::new(10, 244, 1, 5),
+            ip: std::net::Ipv4Addr::new(10, 244, 1, 5),
             gateway: plexus_api::GATEWAY,
+            ip6: None,
             mtu: None,
         };
         let wired = Wired {
@@ -347,6 +370,26 @@ mod tests {
                 "routes": [{"dst": "0.0.0.0/0", "gw": "169.254.1.1"}],
                 "dns": {}
             })
+        );
+        // In a dual-stack cluster the IPv6 address follows the IPv4 one.
+        let dual = Setup {
+            ip6: Some(("fd00:10:244:1::5".parse().unwrap(), plexus_api::GATEWAY6)),
+            ..setup
+        };
+        let json = serde_json::to_value(AddResult::new(&conf, &dual, &wired)).unwrap();
+        assert_eq!(
+            json["ips"],
+            serde_json::json!([
+                {"address": "10.244.1.5/32", "gateway": "169.254.1.1", "interface": 1},
+                {"address": "fd00:10:244:1::5/128", "gateway": "fe80::1", "interface": 1}
+            ])
+        );
+        assert_eq!(
+            json["routes"],
+            serde_json::json!([
+                {"dst": "0.0.0.0/0", "gw": "169.254.1.1"},
+                {"dst": "::/0", "gw": "fe80::1"}
+            ])
         );
     }
 }

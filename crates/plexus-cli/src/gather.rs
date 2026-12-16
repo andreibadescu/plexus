@@ -48,7 +48,13 @@ pub(crate) async fn cluster(client: &Client, namespace: &str) -> anyhow::Result<
             .find(|p| not_ready(p).is_none())
             .or_else(|| on_node.first())
             .copied();
-        let pod_cidr = node.spec.as_ref().and_then(|s| s.pod_cidr.clone());
+        let pod_cidr = node.spec.as_ref().and_then(|s| {
+            s.pod_cidrs
+                .as_ref()
+                .filter(|c| !c.is_empty())
+                .map(|c| c.join(","))
+                .or_else(|| s.pod_cidr.clone())
+        });
         let pods = pods.clone();
         let pod = pod.cloned();
         async move {

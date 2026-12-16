@@ -1,9 +1,9 @@
 //! WireGuard between nodes: pod traffic to other nodes travels encrypted in UDP between the
 //! nodes' addresses.
 //!
-//! One device carries IPv4 directly, like the Geneve overlay. Each other node that published
-//! a public key is a peer, with its `InternalIP` as endpoint and its pod CIDR as allowed
-//! addresses; the routes to every other node's pod CIDR go into the device whether or not it
+//! One device carries IPv4 and IPv6 directly, like the Geneve overlay. Each other node that
+//! published a public key is a peer, with its IPv4 `InternalIP` as endpoint and its pod CIDRs
+//! as allowed addresses; the routes to every other node's pod CIDR go into the device whether or not it
 //! has a peer yet, so packets for a node without a key are dropped instead of sent in clear.
 //! The private key is generated once and kept in the state directory; the kernel derives the
 //! public key, which the agent publishes as a node annotation.
@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -20,7 +20,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures::StreamExt;
 use genetlink::GenetlinkHandle;
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv6Net};
 use k8s_openapi::api::core::v1::Node;
 use netlink_packet_generic::GenlMessage;
 use netlink_packet_wireguard::{
@@ -171,8 +171,8 @@ pub struct Peer {
     pub key: Key,
     /// Where its packets go: the node's `InternalIP` and the WireGuard port.
     pub endpoint: Option<SocketAddrV4>,
-    /// The addresses it may send from and receive for: the node's pod CIDR.
-    pub allowed: BTreeSet<Ipv4Net>,
+    /// The addresses it may send from and receive for: the node's pod CIDRs.
+    pub allowed: BTreeSet<IpNet>,
 }
 
 /// A node that is no peer although it published something.
@@ -185,7 +185,7 @@ pub struct Skipped {
 }
 
 /// The peers the other nodes call for: each with a pod CIDR, an `InternalIP` and a valid key,
-/// by node name. A node with this node's key or a key an earlier node (by name) uses is
+/// by node name, allowed its pod CIDR and, with `cluster6`, its IPv6 pod CIDR. A node with this node's key or a key an earlier node (by name) uses is
 /// skipped, as WireGuard has one peer per key.
 #[must_use]
 pub fn wanted<'a>(
@@ -193,6 +193,7 @@ pub fn wanted<'a>(
     own_key: &Key,
     port: u16,
     nodes: impl IntoIterator<Item = &'a Node>,
+    cluster6: Option<Ipv6Net>,
 ) -> (Vec<Peer>, Vec<Skipped>) {
     let mut others: Vec<&Node> = nodes
         .into_iter()
@@ -238,7 +239,13 @@ pub fn wanted<'a>(
         peers.push(Peer {
             key,
             endpoint: Some(SocketAddrV4::new(ip, port)),
-            allowed: BTreeSet::from([cidr]),
+            allowed: std::iter::once(IpNet::V4(cidr))
+                .chain(
+                    cluster6
+                        .and_then(|c| routes::pod_cidr6(node, c))
+                        .map(IpNet::V6),
+                )
+                .collect(),
         });
     }
     (peers, skipped)
@@ -424,8 +431,11 @@ fn peer_attributes(peer: &Peer) -> WireguardPeer {
             .iter()
             .map(|net| {
                 WireguardAllowedIp(vec![
-                    WireguardAllowedIpAttr::Family(WireguardAddressFamily::Ipv4),
-                    WireguardAllowedIpAttr::IpAddr(IpAddr::V4(net.addr())),
+                    WireguardAllowedIpAttr::Family(match net {
+                        IpNet::V4(_) => WireguardAddressFamily::Ipv4,
+                        IpNet::V6(_) => WireguardAddressFamily::Ipv6,
+                    }),
+                    WireguardAllowedIpAttr::IpAddr(net.addr()),
                     WireguardAllowedIpAttr::Cidr(net.prefix_len()),
                 ])
             })
@@ -487,17 +497,17 @@ fn device_from(messages: &[WireguardMessage]) -> Device {
     device
 }
 
-fn allowed(ip: &[WireguardAllowedIpAttr]) -> Option<Ipv4Net> {
+fn allowed(ip: &[WireguardAllowedIpAttr]) -> Option<IpNet> {
     let mut addr = None;
     let mut cidr = None;
     for a in ip {
         match a {
-            WireguardAllowedIpAttr::IpAddr(IpAddr::V4(v4)) => addr = Some(*v4),
+            WireguardAllowedIpAttr::IpAddr(ip) => addr = Some(*ip),
             WireguardAllowedIpAttr::Cidr(c) => cidr = Some(*c),
             _ => {}
         }
     }
-    Ipv4Net::new(addr?, cidr?).ok()
+    IpNet::new(addr?, cidr?).ok()
 }
 
 /// Whether `link` is a WireGuard device.
@@ -520,7 +530,8 @@ pub struct Ready {
     pub peers: Vec<Peer>,
 }
 
-/// Makes the WireGuard device exist, up, with MTU `mtu`, `address` as its only address,
+/// Makes the WireGuard device exist, up, with MTU `mtu`, `address` (and `address6`) as its
+/// only addresses,
 /// `key` as private key and listening on `port`. A device of that name of another kind is
 /// replaced; the peers of an existing device are kept.
 ///
@@ -533,6 +544,7 @@ pub async fn ensure(
     port: u16,
     mtu: u32,
     address: Ipv4Addr,
+    address6: Option<Ipv6Addr>,
     key: &PrivateKey,
 ) -> anyhow::Result<Ready> {
     let mut link = overlay::find(handle, DEVICE).await?;
@@ -564,7 +576,7 @@ pub async fn ensure(
             .await?
             .with_context(|| format!("{DEVICE} is missing after it was created"))?
     };
-    let index = overlay::settle(handle, &link, mtu, address).await?;
+    let index = overlay::settle(handle, &link, mtu, address, address6).await?;
     let mut device = wireguard.get(index).await?;
     if device.private.as_ref() != Some(key) || device.port != port {
         wireguard.configure(index, key, port).await?;
@@ -708,7 +720,7 @@ mod tests {
             node("g", "10.244.6.0/24", "172.18.0.8", Some("short")),
             node("h", "10.244.7.0/24", "172.18.0.9", Some(&encode(&key(8)))),
         ];
-        let (wanted, skipped) = wanted("self", &own, 51871, &nodes);
+        let (wanted, skipped) = wanted("self", &own, 51871, &nodes, None);
         assert_eq!(
             wanted,
             [
@@ -740,6 +752,40 @@ mod tests {
         );
         assert_eq!(plan.remove, [key(9), key(4)]);
         assert!(super::plan(&wanted, &wanted).is_empty());
+    }
+
+    #[test]
+    fn ipv6_pod_cidrs_join_the_allowed_addresses() {
+        let own = key(1);
+        let cluster6 = Some("fd00:10:244::/56".parse().unwrap());
+        let mut b = node("b", "10.244.1.0/24", "172.18.0.3", Some(&encode(&key(2))));
+        if let Some(spec) = b.spec.as_mut() {
+            spec.pod_cidrs = Some(vec!["10.244.1.0/24".into(), "fd00:10:244:1::/64".into()]);
+        }
+        let c = node("c", "10.244.2.0/24", "172.18.0.4", Some(&encode(&key(3))));
+        let (wanted, _) = wanted("self", &own, 51871, &[b.clone(), c], cluster6);
+        let mut dual = peer(2, "172.18.0.3", "10.244.1.0/24");
+        dual.allowed.insert("fd00:10:244:1::/64".parse().unwrap());
+        assert_eq!(
+            wanted,
+            [dual.clone(), peer(3, "172.18.0.4", "10.244.2.0/24")]
+        );
+        // Without an IPv6 cluster CIDR the IPv6 pod CIDR is not allowed.
+        let (single, _) = super::wanted("self", &own, 51871, &[b], None);
+        assert_eq!(single, [peer(2, "172.18.0.3", "10.244.1.0/24")]);
+        // Both families go to the kernel and read back.
+        let set = peer_attributes(&dual);
+        let message = WireguardMessage {
+            cmd: WireguardCmd::GetDevice,
+            attributes: vec![WireguardAttribute::Peers(vec![set])],
+        };
+        let genl = GenlMessage::from_payload(message);
+        let mut bytes = vec![0; genl.buffer_len()];
+        genl.emit(&mut bytes);
+        let parsed = GenlMessage::<WireguardMessage>::parse_with_param(bytes.as_slice(), 0)
+            .unwrap()
+            .payload;
+        assert_eq!(device_from(&[parsed]).peers, [dual]);
     }
 
     #[test]

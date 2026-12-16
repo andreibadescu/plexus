@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::DirBuilder;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::ExitCode;
@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use futures::StreamExt;
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use k8s_openapi::api::core::v1::Node;
 use kube::api::{Patch, PatchParams};
 use kube::runtime::{WatchStreamExt, reflector, watcher};
@@ -156,6 +156,7 @@ fn log_start(config: &Config) {
         version = env!("CARGO_PKG_VERSION"),
         node = %config.node_name,
         cluster_cidr = %config.cluster_cidr,
+        cluster_cidr6 = ?config.cluster_cidr6,
         masquerade = config.masquerade,
         mtu = ?config.mtu,
         routing = config.routing.name(),
@@ -175,22 +176,18 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .await
         .context("connecting to the Kubernetes API")?;
     let nodes: Api<Node> = Api::all(client.clone());
-    let overlaid = !matches!(config.routing, Routing::Native);
-    let (pod_cidr, internal_ip) =
-        wait_for_node(&nodes, &config.node_name, overlaid || config.bgp.is_some()).await;
-    info!(%pod_cidr, "node pod CIDR");
-    check_forwarding();
+    let (cidrs, internal_ip) = wait_for_node(&nodes, &config).await;
+    check_forwarding(cidrs.1.is_some());
     let (connection, handle, _) = rtnetlink::new_connection().context("opening netlink")?;
     tokio::spawn(connection);
-    let (overlay, wireguard) =
-        set_up_routing(&config, &handle, &nodes, pod_cidr, internal_ip).await?;
+    let (overlay, wireguard) = set_up_routing(&config, &handle, &nodes, cidrs, internal_ip).await?;
     let pod_mtu = overlay
         .as_ref()
         .map_or(config.mtu, |o| Some(config.mtu.unwrap_or(o.mtu)));
 
     let (attach, attach_requests) = mpsc::channel(64);
-    let (speaking, peers, announcer) = start_bgp(&config, internal_ip, pod_cidr, &metrics);
-    let shared = new_shared(&config, &metrics, pod_cidr, pod_mtu, attach, speaking)?;
+    let (speaking, peers, announcer) = start_bgp(&config, internal_ip, cidrs.0, &metrics);
+    let shared = new_shared(&config, &metrics, cidrs, pod_mtu, attach, speaking)?;
     server::observe_pool(&shared, &*shared.pool.lock().await);
     let loaded = load_datapath(&config, &shared)?;
     let balancer = load_balancer(&config)?;
@@ -199,18 +196,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let caches = (config.policy || config.services() || announcer.is_some())
         .then(|| Caches::start(&client, config.policy));
 
-    // The overlay starts with the nodes the API lists now, so traffic between nodes keeps
-    // flowing while this agent replaces an earlier one's table.
-    let rules = Rules {
-        cluster: config.masquerade.then_some(config.cluster_cidr),
-        nodeports: config.services(),
-        overlay: match overlay.as_ref().map(|o| &o.encap) {
-            Some(Encap::Geneve { port }) => {
-                Some((*port, list_peers(&nodes, &config.node_name).await))
-            }
-            _ => None,
-        },
-    };
+    let rules = initial_rules(&config, overlay.as_ref(), &nodes).await;
     masq::apply(&rules).await?;
     Metrics::sync(&metrics.masquerade_syncs, true);
     let listener = bind(&config.socket)?;
@@ -253,7 +239,8 @@ async fn run(config: Config) -> anyhow::Result<()> {
         &config,
         nodes,
         Following {
-            pod_cidr,
+            pod_cidr: cidrs.0,
+            pod_cidr6: cidrs.1,
             rules,
             overlay,
             handle,
@@ -274,6 +261,22 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&config.socket);
     info!("stopped");
     stopped
+}
+
+/// The `plexus` table at start. The overlay starts with the nodes the API lists now, so
+/// traffic between nodes keeps flowing while this agent replaces an earlier one's table.
+async fn initial_rules(config: &Config, overlay: Option<&Overlay>, nodes: &Api<Node>) -> Rules {
+    Rules {
+        cluster: config.masquerade.then_some(config.cluster_cidr),
+        cluster6: config.cluster_cidr6.filter(|_| config.masquerade),
+        nodeports: config.services(),
+        overlay: match overlay.map(|o| &o.encap) {
+            Some(Encap::Geneve { port }) => {
+                Some((*port, list_peers(nodes, &config.node_name).await))
+            }
+            _ => None,
+        },
+    }
 }
 
 /// Where the node's prefixes are published, with what goes into them.
@@ -372,7 +375,7 @@ async fn announce(announcer: Announcer, shared: Arc<Shared>, caches: Caches, res
 fn new_shared(
     config: &Config,
     metrics: &Arc<Metrics>,
-    pod_cidr: Ipv4Net,
+    (pod_cidr, pod_cidr6): (Ipv4Net, Option<Ipv6Net>),
     pod_mtu: Option<u32>,
     attach: mpsc::Sender<controller::AttachRequest>,
     bgp: Option<server::Speaking>,
@@ -383,9 +386,14 @@ fn new_shared(
         .create(&config.state_dir)
         .with_context(|| format!("creating {}", config.state_dir.display()))?;
     let state_file = config.state_dir.join("ipam.json");
-    let (pool, dropped) = state::load(&state_file, pod_cidr)?;
-    for lease in &dropped {
-        warn!(ip = %lease.ip, container = %lease.attachment.container_id, "dropped an invalid saved lease");
+    let (pool, dropped) = state::load(&state_file, pod_cidr, pod_cidr6)?;
+    for d in &dropped {
+        let lease = &d.lease;
+        if d.only_ip6 {
+            warn!(ip = %lease.ip, ip6 = ?lease.ip6, container = %lease.attachment.container_id, "dropped the invalid IPv6 address of a saved lease");
+        } else {
+            warn!(ip = %lease.ip, container = %lease.attachment.container_id, "dropped an invalid saved lease");
+        }
     }
     info!(leases = pool.leases().len(), "IPAM state loaded");
     Ok(Arc::new(Shared {
@@ -566,6 +574,8 @@ struct Overlay {
     local: Ipv4Addr,
     /// The device's address.
     address: Ipv4Addr,
+    /// The device's IPv6 address, in a dual-stack cluster.
+    address6: Option<Ipv6Addr>,
 }
 
 /// How the overlay carries packets.
@@ -589,7 +599,7 @@ async fn set_up_routing(
     config: &Config,
     handle: &rtnetlink::Handle,
     nodes: &Api<Node>,
-    pod_cidr: Ipv4Net,
+    (pod_cidr, pod_cidr6): (Ipv4Net, Option<Ipv6Net>),
     internal_ip: Option<Ipv4Addr>,
 ) -> anyhow::Result<(Option<Overlay>, Option<WireGuard>)> {
     if !matches!(config.routing, Routing::Geneve { .. }) {
@@ -621,28 +631,29 @@ async fn set_up_routing(
         );
     }
     let address = overlay::address(pod_cidr);
+    let address6 = pod_cidr6.map(overlay::address6);
     let mut connection = None;
     let encap = match config.routing {
         Routing::Native => return Ok((None, None)),
         Routing::Geneve { port } => {
-            overlay::ensure(handle, port, mtu, address)
+            overlay::ensure(handle, port, mtu, address, address6)
                 .await
                 .context(why)?;
-            info!(device = overlay::DEVICE, port, mtu, %address, %local, "overlay ready");
+            info!(device = overlay::DEVICE, port, mtu, %address, address6 = ?address6, %local, "overlay ready");
             Encap::Geneve { port }
         }
         Routing::WireGuard { port } => {
             let (mut client, driver) = WireGuard::connect()?;
             tokio::spawn(driver);
             let key = private_key(config)?;
-            let ready = wireguard::ensure(handle, &mut client, port, mtu, address, &key)
+            let ready = wireguard::ensure(handle, &mut client, port, mtu, address, address6, &key)
                 .await
                 .context(why)?;
             publish_key(nodes, &config.node_name, &ready.public)
                 .await
                 .context("cannot publish the WireGuard key; routing.mode=wireguard needs patch on nodes/status, which the chart grants with it, and its admission policy needs a token naming this node (Kubernetes 1.30 or newer)")?;
             let public = ready.public;
-            info!(device = wireguard::DEVICE, port, mtu, %address, public_key = %wireguard::encode(&public), "WireGuard ready");
+            info!(device = wireguard::DEVICE, port, mtu, %address, address6 = ?address6, public_key = %wireguard::encode(&public), "WireGuard ready");
             connection = Some(client);
             Encap::WireGuard { port, key, public }
         }
@@ -653,6 +664,7 @@ async fn set_up_routing(
         underlay,
         local,
         address,
+        address6,
     };
     Ok((Some(overlay), connection))
 }
@@ -718,6 +730,7 @@ struct Encryption {
 /// What [`follow_nodes`] keeps in place.
 struct Following {
     pod_cidr: Ipv4Net,
+    pod_cidr6: Option<Ipv6Net>,
     /// The `plexus` table as last applied.
     rules: Rules,
     overlay: Option<Overlay>,
@@ -741,6 +754,7 @@ async fn follow_nodes(
     let metrics = &shared.metrics;
     let Following {
         pod_cidr,
+        pod_cidr6,
         mut rules,
         overlay,
         handle,
@@ -791,7 +805,11 @@ async fn follow_nodes(
                 anyhow::bail!("{why}; restarting to set the overlay up again");
             }
         }
-        let desired = routes::desired(&config.node_name, nodes.iter().map(AsRef::as_ref));
+        let desired = routes::desired(
+            &config.node_name,
+            nodes.iter().map(AsRef::as_ref),
+            config.cluster_cidr6,
+        );
         match overlay.as_ref().map(|o| &o.encap) {
             Some(Encap::Geneve { port }) => {
                 let peers = routes::peers(&config.node_name, nodes.iter().map(AsRef::as_ref));
@@ -805,18 +823,19 @@ async fn follow_nodes(
         let all: Vec<&Node> = nodes.iter().map(AsRef::as_ref).collect();
         let result = apply_routes(
             &handle,
-            pod_cidr,
+            (pod_cidr, pod_cidr6),
             &desired,
             overlay.as_ref(),
             wireguard.as_mut(),
             Peering {
                 own: &config.node_name,
                 nodes: &all,
+                cluster6: config.cluster_cidr6,
                 metrics,
             },
         )
         .await;
-        record_routes(shared, &desired, result);
+        record_routes(shared, &desired, overlay.is_none(), result);
     }
     Ok(())
 }
@@ -860,16 +879,14 @@ async fn keep_key(api: &Api<Node>, name: &str, own: Option<&Node>, public: &wire
 /// Records a route sync for the inventory and the metrics, and logs it.
 fn record_routes(
     shared: &Shared,
-    desired: &BTreeMap<Ipv4Net, Ipv4Addr>,
+    desired: &BTreeMap<IpNet, routes::Next>,
+    native: bool,
     result: anyhow::Result<(usize, usize)>,
 ) {
     let metrics = &shared.metrics;
     Metrics::sync(&metrics.route_syncs, result.is_ok());
     if let Ok(mut state) = shared.routes.lock() {
-        state.routes = desired
-            .iter()
-            .map(|(&dst, &via)| plexus_api::NodeRoute { dst, via })
-            .collect();
+        state.routes = routes::shown(desired, native);
         state.last_sync = Some(plexus_api::RouteSync {
             ok: result.is_ok(),
             at: std::time::SystemTime::now()
@@ -926,6 +943,8 @@ async fn accept_peers(rules: &mut Rules, port: u16, peers: Vec<Ipv4Addr>, metric
 struct Peering<'a> {
     own: &'a str,
     nodes: &'a [&'a Node],
+    /// The IPv6 cluster CIDR, whose pod CIDRs WireGuard's peers are allowed too.
+    cluster6: Option<Ipv6Net>,
     metrics: &'a Metrics,
 }
 
@@ -933,8 +952,8 @@ struct Peering<'a> {
 /// routes to other nodes.
 async fn apply_routes(
     handle: &rtnetlink::Handle,
-    pod_cidr: Ipv4Net,
-    desired: &BTreeMap<Ipv4Net, Ipv4Addr>,
+    (pod_cidr, pod_cidr6): (Ipv4Net, Option<Ipv6Net>),
+    desired: &BTreeMap<IpNet, routes::Next>,
     overlay: Option<&Overlay>,
     wireguard: Option<&mut Encryption>,
     peering: Peering<'_>,
@@ -943,9 +962,10 @@ async fn apply_routes(
         None => RoutePath::Native,
         Some(o) => match &o.encap {
             Encap::Geneve { port } => RoutePath::Geneve(Tunnel {
-                index: overlay::ensure(handle, *port, o.mtu, o.address).await?,
+                index: overlay::ensure(handle, *port, o.mtu, o.address, o.address6).await?,
                 local: o.local,
                 address: o.address,
+                address6: o.address6,
             }),
             Encap::WireGuard { port, key, .. } => {
                 let state = wireguard.context("no generic netlink connection for WireGuard")?;
@@ -953,11 +973,12 @@ async fn apply_routes(
                 RoutePath::WireGuard {
                     index,
                     address: o.address,
+                    address6: o.address6,
                 }
             }
         },
     };
-    Ok(routes::reconcile(handle, pod_cidr, desired, &path).await?)
+    Ok(routes::reconcile(handle, pod_cidr, pod_cidr6, desired, &path).await?)
 }
 
 /// Puts the WireGuard device back if needed and makes its peers the nodes that published a
@@ -970,12 +991,22 @@ async fn set_peers(
     key: &PrivateKey,
     peering: &Peering<'_>,
 ) -> anyhow::Result<u32> {
-    let ready = wireguard::ensure(handle, &mut state.client, port, o.mtu, o.address, key).await?;
+    let ready = wireguard::ensure(
+        handle,
+        &mut state.client,
+        port,
+        o.mtu,
+        o.address,
+        o.address6,
+        key,
+    )
+    .await?;
     let (wanted, skipped) = wireguard::wanted(
         peering.own,
         &ready.public,
         port,
         peering.nodes.iter().copied(),
+        peering.cluster6,
     );
     if skipped != state.skipped {
         for s in &skipped {
@@ -1000,18 +1031,25 @@ async fn set_peers(
     Ok(ready.index)
 }
 
-/// Waits until the node has a pod CIDR and, if `need_ip`, an `InternalIP`.
+/// Waits until the node has a pod CIDR, with an IPv6 cluster CIDR an IPv6 pod CIDR inside it,
+/// and with an overlay or BGP an `InternalIP`.
 async fn wait_for_node(
     nodes: &Api<Node>,
-    name: &str,
-    need_ip: bool,
-) -> (Ipv4Net, Option<Ipv4Addr>) {
+    config: &Config,
+) -> ((Ipv4Net, Option<Ipv6Net>), Option<Ipv4Addr>) {
+    let need_ip = !matches!(config.routing, Routing::Native) || config.bgp.is_some();
     loop {
-        match nodes.get(name).await {
-            Ok(node) => match (routes::pod_cidr(&node), routes::internal_ip(&node)) {
-                (Some(cidr), ip) if ip.is_some() || !need_ip => return (cidr, ip),
-                (None, _) => info!("waiting for the node's pod CIDR"),
-                (Some(_), _) => info!(
+        match nodes.get(&config.node_name).await {
+            Ok(node) => match (
+                routes::pod_cidrs(&node, config.cluster_cidr6),
+                routes::internal_ip(&node),
+            ) {
+                (Ok((cidr, cidr6)), ip) if ip.is_some() || !need_ip => {
+                    info!(pod_cidr = %cidr, pod_cidr6 = ?cidr6, "node pod CIDR");
+                    return ((cidr, cidr6), ip);
+                }
+                (Err(waiting), _) => info!("{waiting}"),
+                (Ok(_), _) => info!(
                     "waiting for the node's InternalIP, the overlay's address and BGP router ID"
                 ),
             },
@@ -1033,13 +1071,25 @@ async fn list_peers(nodes: &Api<Node>, name: &str) -> Vec<Ipv4Addr> {
     }
 }
 
-fn check_forwarding() {
-    match std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward") {
-        Ok(v) if v.trim() == "1" => {}
-        Ok(_) => {
-            warn!("net.ipv4.ip_forward is 0: pods cannot reach other nodes until it is enabled");
+/// Warns when the node does not forward pod traffic, of IPv6 too with `ipv6`. Turning it on
+/// is left to the node's configuration: for IPv6 it also changes how router advertisements
+/// are treated.
+fn check_forwarding(ipv6: bool) {
+    let sysctls = [
+        ("net.ipv4.ip_forward", "/proc/sys/net/ipv4/ip_forward"),
+        (
+            "net.ipv6.conf.all.forwarding",
+            "/proc/sys/net/ipv6/conf/all/forwarding",
+        ),
+    ];
+    for (name, path) in sysctls.iter().take(if ipv6 { 2 } else { 1 }) {
+        match std::fs::read_to_string(path) {
+            Ok(v) if v.trim() == "1" => {}
+            Ok(_) => {
+                warn!("{name} is 0: pods cannot reach other nodes until it is enabled");
+            }
+            Err(e) => warn!(error = %e, "cannot read {name}"),
         }
-        Err(e) => warn!(error = %e, "cannot read net.ipv4.ip_forward"),
     }
 }
 

@@ -5,7 +5,7 @@ the same variables with their defaults. Only `clusterCIDR` must match your clust
 
 | Helm value | Agent variable | Default | What it does |
 | --- | --- | --- | --- |
-| `clusterCIDR` | `PLEXUS_CLUSTER_CIDR` | `10.244.0.0/16` | The CIDR every node's pod CIDR comes from (the controller manager's `--cluster-cidr`). Traffic leaving it is masqueraded. |
+| `clusterCIDR` | `PLEXUS_CLUSTER_CIDR` | `10.244.0.0/16` | The CIDR every node's pod CIDR comes from (the controller manager's `--cluster-cidr`). Traffic leaving it is masqueraded. For a [dual-stack](installation.md#dual-stack) cluster, the IPv4 and the IPv6 CIDR comma-separated in either order, such as `10.244.0.0/16,fd00:10:244::/56`: every pod then also gets an IPv6 address from its node's IPv6 pod CIDR. IPv4 is required, one CIDR per family, an IPv6 prefix of /112 or shorter. An IPv6 CIDR needs `policy.enabled=false` and `services.enabled=false` for now (network policy and plexus' Services cover IPv4 only) and an `mtu` of 0 or at least 1280. |
 | `masquerade` | `PLEXUS_MASQUERADE` | `true` | Rewrite the source of pod traffic leaving `clusterCIDR` to the node's address. Turn off only if the outside network routes pod addresses back to the nodes, for example with `bgp.enabled`. |
 | `mtu` | `PLEXUS_MTU` | `0` (1500 natively; with Geneve, the node interface's MTU minus 36; with WireGuard, minus 60) | MTU of pod interfaces, 576 to 9216. Lower it when the node network's MTU is smaller. |
 | `routing.mode` | `PLEXUS_ROUTING` | `native` | How pod traffic reaches other nodes: `native` routes each node's pod CIDR via its `InternalIP` (nodes on one L2 network, or routers that know the pod CIDRs); `geneve` carries it in Geneve between the nodes' `InternalIP`s, for networks that do not carry pod addresses ([architecture](architecture.md#the-geneve-overlay)); `wireguard` carries it encrypted in WireGuard between the nodes' `InternalIP`s, on any network ([architecture](architecture.md#wireguard-encryption)). Geneve and WireGuard need the kernel's `geneve` or `wireguard` module and the port open between nodes; an agent that cannot create its device exits, so its node stays `NotReady`. With `wireguard` the chart lets the agent patch `nodes/status`, to publish its public key as the annotation `plexus.andreibadescu.com/wireguard-public-key`. |
@@ -48,6 +48,10 @@ helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \
 # A cluster without kube-proxy: plexus balances Services, agents reach the API server directly.
 helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \
   --set services.enabled=true --set apiServer.host=10.0.0.10 --set apiServer.port=6443
+
+# A dual-stack cluster: every pod gets an IPv4 and an IPv6 address; kube-proxy balances.
+helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \
+  --set 'clusterCIDR=10.244.0.0/16\,fd00:10:244::/56' --set policy.enabled=false
 
 # Nodes in different subnets, or a cloud network that drops pod addresses:
 helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \

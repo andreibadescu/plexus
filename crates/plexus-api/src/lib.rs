@@ -5,12 +5,12 @@
 //! interfaces.
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 
 /// Where the agent listens unless the CNI configuration says otherwise.
@@ -23,6 +23,9 @@ pub const MAX_MESSAGE: u64 = 1024 * 1024;
 /// veth answers for it through a permanent neighbour entry, so no bridge or address is needed
 /// on the host.
 pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(169, 254, 1, 1);
+
+/// The link-local address every pod uses as its IPv6 default gateway, answered the same way.
+pub const GATEWAY6: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 
 /// Route protocol number the agent tags routes to other nodes' pod CIDRs with
 /// (`ip route show proto 112`).
@@ -56,6 +59,9 @@ pub struct PodRef {
 pub struct Lease {
     /// The pod's address.
     pub ip: Ipv4Addr,
+    /// The pod's IPv6 address, in a dual-stack cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip6: Option<Ipv6Addr>,
     /// The attachment holding it.
     pub attachment: Attachment,
     /// The pod it belongs to.
@@ -65,10 +71,11 @@ pub struct Lease {
 /// A route the agent keeps to another node's pod CIDR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeRoute {
-    /// The other node's pod CIDR.
-    pub dst: Ipv4Net,
-    /// The other node's address.
-    pub via: Ipv4Addr,
+    /// The other node's pod CIDR, of either family.
+    pub dst: IpNet,
+    /// The other node's address: of the same family natively, its IPv4 address through an
+    /// overlay.
+    pub via: IpAddr,
 }
 
 /// The outcome of the agent's last route sync.
@@ -89,6 +96,9 @@ pub struct Inventory {
     pub version: String,
     /// The node's pod CIDR.
     pub pod_cidr: Ipv4Net,
+    /// The node's IPv6 pod CIDR, in a dual-stack cluster; older agents leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_cidr6: Option<Ipv6Net>,
     /// Addresses the pod CIDR can hand out.
     pub capacity: u32,
     /// Addresses held by pods.
@@ -426,6 +436,12 @@ pub enum Response {
         ip: Ipv4Addr,
         /// The pod's default gateway.
         gateway: Ipv4Addr,
+        /// The pod's IPv6 address, used as a /128, in a dual-stack cluster.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ip6: Option<Ipv6Addr>,
+        /// The pod's IPv6 default gateway, with an IPv6 address.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway6: Option<Ipv6Addr>,
     },
     /// The attachment's address is free.
     Released,
@@ -433,11 +449,17 @@ pub enum Response {
     Found {
         /// The address, if the attachment has one.
         ip: Option<Ipv4Addr>,
+        /// Its IPv6 address, if it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ip6: Option<Ipv6Addr>,
     },
     /// The agent is ready and allocates from this CIDR.
     Ready {
         /// The node's pod CIDR.
         pod_cidr: Ipv4Net,
+        /// The node's IPv6 pod CIDR, in a dual-stack cluster.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pod_cidr6: Option<Ipv6Net>,
     },
     /// The attachments whose addresses were freed.
     Collected {
@@ -558,12 +580,31 @@ mod tests {
             Response::Allocated {
                 ip: Ipv4Addr::new(10, 244, 1, 2),
                 gateway: GATEWAY,
+                ip6: None,
+                gateway6: None,
+            },
+            Response::Allocated {
+                ip: Ipv4Addr::new(10, 244, 1, 2),
+                gateway: GATEWAY,
+                ip6: Some("fd00:10:244:1::2".parse().unwrap()),
+                gateway6: Some(GATEWAY6),
+            },
+            Response::Found {
+                ip: Some(Ipv4Addr::new(10, 244, 1, 2)),
+                ip6: Some("fd00:10:244:1::2".parse().unwrap()),
+            },
+            Response::Ready {
+                pod_cidr: "10.244.1.0/24".parse().unwrap(),
+                pod_cidr6: Some("fd00:10:244:1::/64".parse().unwrap()),
             },
             Response::Error {
                 kind: ErrorKind::Exhausted,
                 message: "full".into(),
             },
-            Response::Found { ip: None },
+            Response::Found {
+                ip: None,
+                ip6: None,
+            },
             Response::Attached,
             Response::Error {
                 kind: ErrorKind::Unavailable,
@@ -573,6 +614,26 @@ mod tests {
             let json = serde_json::to_string(&resp).unwrap();
             assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), resp);
         }
+        // Single stack, the answers read as they did before IPv6.
+        assert_eq!(
+            serde_json::to_string(&Response::Allocated {
+                ip: Ipv4Addr::new(10, 244, 1, 2),
+                gateway: GATEWAY,
+                ip6: None,
+                gateway6: None,
+            })
+            .unwrap(),
+            r#"{"result":"allocated","ip":"10.244.1.2","gateway":"169.254.1.1"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Response>(r#"{"result":"ready","pod_cidr":"10.244.1.0/24"}"#)
+                .unwrap(),
+            Response::Ready {
+                pod_cidr: "10.244.1.0/24".parse().unwrap(),
+                pod_cidr6: None,
+            }
+        );
+        assert_eq!(GATEWAY6.to_string(), "fe80::1");
     }
 
     #[test]
@@ -598,19 +659,27 @@ mod tests {
             node: "n1".into(),
             version: "0.2.0".into(),
             pod_cidr: "10.244.1.0/24".parse().unwrap(),
+            pod_cidr6: Some("fd00:10:244:1::/64".parse().unwrap()),
             capacity: 253,
             leases: vec![Lease {
                 ip: Ipv4Addr::new(10, 244, 1, 2),
+                ip6: Some("fd00:10:244:1::2".parse().unwrap()),
                 attachment: Attachment {
                     container_id: "c".into(),
                     ifname: "eth0".into(),
                 },
                 pod: PodRef::default(),
             }],
-            routes: vec![NodeRoute {
-                dst: "10.244.2.0/24".parse().unwrap(),
-                via: Ipv4Addr::new(172, 18, 0, 3),
-            }],
+            routes: vec![
+                NodeRoute {
+                    dst: "10.244.2.0/24".parse().unwrap(),
+                    via: IpAddr::V4(Ipv4Addr::new(172, 18, 0, 3)),
+                },
+                NodeRoute {
+                    dst: "fd00:10:244:2::/64".parse().unwrap(),
+                    via: "fc00::3".parse().unwrap(),
+                },
+            ],
             last_sync: Some(RouteSync { ok: true, at: 1 }),
             masquerade: true,
             mtu: None,
@@ -632,6 +701,13 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.starts_with(r#"{"result":"inventory","#), "{json}");
         assert!(json.contains(r#""routing":"geneve""#), "{json}");
+        assert!(
+            json.contains(r#""pod_cidr6":"fd00:10:244:1::/64""#)
+                && json.contains(r#""ip6":"fd00:10:244:1::2""#)
+                && json.contains(r#"{"dst":"10.244.2.0/24","via":"172.18.0.3"}"#)
+                && json.contains(r#"{"dst":"fd00:10:244:2::/64","via":"fc00::3"}"#),
+            "{json}"
+        );
         assert!(json.contains(r#""peer":"172.18.0.9:179""#), "{json}");
         assert!(json.contains(r#""state":"open_confirm""#), "{json}");
         assert_eq!(BgpState::OpenConfirm.to_string(), "open_confirm");
@@ -644,6 +720,14 @@ mod tests {
         };
         assert_eq!(older.routing, Routing::Native);
         assert_eq!(older.bgp, None);
+        // Nor IPv6: its leases and pod CIDR are IPv4 alone.
+        let single = json
+            .replace(r#""pod_cidr6":"fd00:10:244:1::/64","#, "")
+            .replace(r#""ip6":"fd00:10:244:1::2","#, "");
+        let Response::Inventory(single) = serde_json::from_str::<Response>(&single).unwrap() else {
+            panic!("not an inventory: {single}");
+        };
+        assert_eq!((single.pod_cidr6, single.leases[0].ip6), (None, None));
         let encrypted = json.replace(r#""routing":"geneve""#, r#""routing":"wireguard""#);
         let Response::Inventory(encrypted) = serde_json::from_str::<Response>(&encrypted).unwrap()
         else {
@@ -747,6 +831,7 @@ mod tests {
             );
             let resp = Response::Ready {
                 pod_cidr: "10.244.1.0/24".parse().unwrap(),
+                pod_cidr6: None,
             };
             serde_json::to_writer(&mut conn, &resp).unwrap();
         });
@@ -756,7 +841,8 @@ mod tests {
         assert_eq!(
             resp,
             Response::Ready {
-                pod_cidr: "10.244.1.0/24".parse().unwrap()
+                pod_cidr: "10.244.1.0/24".parse().unwrap(),
+                pod_cidr6: None,
             }
         );
     }

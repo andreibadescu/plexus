@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 /// How logs are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,13 +258,70 @@ fn bgp(get: &impl Fn(&str) -> Option<String>, cluster: Ipv4Net) -> anyhow::Resul
     }))
 }
 
+/// The longest IPv6 cluster CIDR prefix: every node's IPv6 pod CIDR comes from it.
+const MAX_IPV6_PREFIX: u8 = 112;
+
+/// Parses `PLEXUS_CLUSTER_CIDR`: an IPv4 CIDR and optionally an IPv6 CIDR, comma-separated in
+/// either order, as the controller manager's `--cluster-cidr`.
+fn cluster_cidrs(text: &str) -> anyhow::Result<(Ipv4Net, Option<Ipv6Net>)> {
+    let mut v4 = None;
+    let mut v6 = None;
+    for item in text.split(',').map(str::trim) {
+        let cidr: IpNet = item
+            .parse()
+            .with_context(|| format!("PLEXUS_CLUSTER_CIDR {text:?}: {item:?} is not a CIDR"))?;
+        if cidr.trunc() != cidr {
+            bail!("PLEXUS_CLUSTER_CIDR {text:?}: {item:?} has host bits set");
+        }
+        match cidr {
+            IpNet::V4(net) if v4.is_none() => v4 = Some(net),
+            IpNet::V6(net) if v6.is_none() => {
+                if net.prefix_len() > MAX_IPV6_PREFIX {
+                    bail!(
+                        "PLEXUS_CLUSTER_CIDR {text:?}: {item:?} is longer than /{MAX_IPV6_PREFIX}"
+                    );
+                }
+                v6 = Some(net);
+            }
+            _ => bail!("PLEXUS_CLUSTER_CIDR {text:?} has two CIDRs of one family"),
+        }
+    }
+    let v4 = v4.with_context(|| {
+        format!("PLEXUS_CLUSTER_CIDR {text:?} has no IPv4 CIDR, which plexus needs")
+    })?;
+    Ok((v4, v6))
+}
+
+/// Checks the settings an IPv6 cluster CIDR cannot run with. The eBPF programs pass IPv6
+/// untouched, so neither network policy nor plexus' Services would cover pods' IPv6 traffic.
+fn dual_stack(policy: bool, service_proxy: ServiceProxy, mtu: Option<u32>) -> anyhow::Result<()> {
+    if policy {
+        bail!(
+            "PLEXUS_CLUSTER_CIDR with an IPv6 CIDR needs PLEXUS_POLICY=false: network policies are not enforced on IPv6 yet"
+        );
+    }
+    if service_proxy == ServiceProxy::Plexus {
+        bail!(
+            "PLEXUS_CLUSTER_CIDR with an IPv6 CIDR needs PLEXUS_SERVICES=false: plexus does not balance IPv6 Services yet, kube-proxy does"
+        );
+    }
+    if let Some(mtu) = mtu.filter(|m| *m < 1280) {
+        bail!("PLEXUS_MTU {mtu} is below 1280, which IPv6 needs with an IPv6 PLEXUS_CLUSTER_CIDR");
+    }
+    Ok(())
+}
+
 /// Agent settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// This node's name (`NODE_NAME`, from the downward API).
     pub node_name: String,
-    /// The CIDR all pod CIDRs come from (`PLEXUS_CLUSTER_CIDR`); traffic leaving it is masqueraded.
+    /// The IPv4 CIDR all IPv4 pod CIDRs come from (`PLEXUS_CLUSTER_CIDR`); traffic leaving it is
+    /// masqueraded.
     pub cluster_cidr: Ipv4Net,
+    /// The IPv6 CIDR all IPv6 pod CIDRs come from, in a dual-stack cluster: the second CIDR of
+    /// `PLEXUS_CLUSTER_CIDR`. Traffic leaving it is masqueraded.
+    pub cluster_cidr6: Option<Ipv6Net>,
     /// Whether to masquerade traffic leaving the cluster CIDR (`PLEXUS_MASQUERADE`, default true).
     pub masquerade: bool,
     /// MTU of pod interfaces (`PLEXUS_MTU`); when unset, the kernel default (1500) with native
@@ -337,12 +394,7 @@ impl Config {
 
         let node_name = get("NODE_NAME").context("NODE_NAME is not set")?;
         let cidr = get("PLEXUS_CLUSTER_CIDR").context("PLEXUS_CLUSTER_CIDR is not set")?;
-        let cluster_cidr: Ipv4Net = cidr
-            .parse()
-            .with_context(|| format!("PLEXUS_CLUSTER_CIDR {cidr:?} is not an IPv4 CIDR"))?;
-        if cluster_cidr.trunc() != cluster_cidr {
-            bail!("PLEXUS_CLUSTER_CIDR {cidr:?} has host bits set");
-        }
+        let (cluster_cidr, cluster_cidr6) = cluster_cidrs(&cidr)?;
 
         // Switches that are on unless set to false.
         let on = |key: &str| match get(key).as_deref() {
@@ -404,6 +456,10 @@ impl Config {
             Some(other) => bail!("PLEXUS_LOG_FORMAT {other:?} must be text or json"),
         };
 
+        if cluster_cidr6.is_some() {
+            dual_stack(policy, service_proxy, mtu)?;
+        }
+
         let resync = get("PLEXUS_RESYNC_SECONDS")
             .map(|v| {
                 v.parse::<u64>().ok().filter(|s| *s >= 5).with_context(|| {
@@ -416,6 +472,7 @@ impl Config {
         Ok(Self {
             node_name,
             cluster_cidr,
+            cluster_cidr6,
             masquerade,
             mtu,
             routing,
@@ -554,6 +611,86 @@ mod tests {
         ] {
             let err = Config::from_lookup(lookup(&[(key, value)])).unwrap_err();
             assert!(err.to_string().contains(key), "{key}={value}: {err}");
+        }
+    }
+
+    #[test]
+    fn dual_stack_cluster_cidrs_are_checked() {
+        let c = Config::from_lookup(lookup(&[])).unwrap();
+        assert_eq!(c.cluster_cidr6, None);
+        let dual = [("PLEXUS_POLICY", "false")];
+        for text in [
+            "10.244.0.0/16,fd00:10:244::/56",
+            "fd00:10:244::/56, 10.244.0.0/16",
+        ] {
+            let c = Config::from_lookup(lookup(&[dual[0], ("PLEXUS_CLUSTER_CIDR", text)])).unwrap();
+            assert_eq!(
+                c.cluster_cidr,
+                "10.244.0.0/16".parse::<Ipv4Net>().unwrap(),
+                "{text}"
+            );
+            assert_eq!(
+                c.cluster_cidr6,
+                Some("fd00:10:244::/56".parse().unwrap()),
+                "{text}"
+            );
+        }
+        let c = Config::from_lookup(lookup(&[
+            dual[0],
+            ("PLEXUS_CLUSTER_CIDR", "10.244.0.0/16,fd00:10:244::/56"),
+            ("PLEXUS_MTU", "1280"),
+            ("PLEXUS_SERVICES", "false"),
+        ]))
+        .unwrap();
+        assert_eq!(c.mtu, Some(1280));
+        for (vars, key) in [
+            (
+                vec![("PLEXUS_CLUSTER_CIDR", "10.244.0.0/16,10.245.0.0/16")],
+                "PLEXUS_CLUSTER_CIDR",
+            ),
+            (
+                vec![("PLEXUS_CLUSTER_CIDR", "10.244.0.0/16,fd00::/56,fd01::/56")],
+                "PLEXUS_CLUSTER_CIDR",
+            ),
+            (
+                vec![("PLEXUS_CLUSTER_CIDR", "fd00:10:244::/56")],
+                "PLEXUS_CLUSTER_CIDR",
+            ),
+            (
+                vec![("PLEXUS_CLUSTER_CIDR", "10.244.0.0/16,fd00:10:244::1/56")],
+                "PLEXUS_CLUSTER_CIDR",
+            ),
+            (
+                vec![("PLEXUS_CLUSTER_CIDR", "10.244.0.0/16,fd00::/120")],
+                "PLEXUS_CLUSTER_CIDR",
+            ),
+            (
+                vec![("PLEXUS_CLUSTER_CIDR", "10.244.0.0/16;fd00::/56")],
+                "PLEXUS_CLUSTER_CIDR",
+            ),
+            (
+                vec![("PLEXUS_CLUSTER_CIDR", "10.244.0.0/16,fd00::/56")],
+                "PLEXUS_POLICY",
+            ),
+            (
+                vec![
+                    ("PLEXUS_CLUSTER_CIDR", "10.244.0.0/16,fd00::/56"),
+                    dual[0],
+                    ("PLEXUS_SERVICES", "true"),
+                ],
+                "PLEXUS_SERVICES",
+            ),
+            (
+                vec![
+                    ("PLEXUS_CLUSTER_CIDR", "10.244.0.0/16,fd00::/56"),
+                    dual[0],
+                    ("PLEXUS_MTU", "1200"),
+                ],
+                "PLEXUS_MTU",
+            ),
+        ] {
+            let err = Config::from_lookup(lookup(&vars)).unwrap_err();
+            assert!(err.to_string().contains(key), "{vars:?}: {err}");
         }
     }
 

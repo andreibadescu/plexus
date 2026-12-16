@@ -44,7 +44,7 @@ Usage as root anywhere:
   frames.py INTERFACE capture SECONDS MARKER PORT PREFIX
           counts the frames on INTERFACE for SECONDS and prints "frames N marker N port N
           prefix N": all frames, those holding MARKER, IPv4 UDP ones from or to PORT, and
-          IPv4 ones with an address starting with PREFIX
+          IPv4 or IPv6 ones with an address starting with PREFIX
 """
 
 import errno
@@ -157,7 +157,7 @@ def geneve(port, node, inner_src, inner_dst):
 
 def capture(interface, seconds, marker, port, prefix):
     """Counts the frames on INTERFACE for SECONDS: all of them, those holding MARKER, IPv4 UDP
-    ones from or to PORT, and IPv4 ones with an address starting with PREFIX."""
+    ones from or to PORT, and IPv4 or IPv6 ones with an address starting with PREFIX."""
     counts = {"frames": 0, "marker": 0, "port": 0, "prefix": 0}
     mark = marker.encode()
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003)) as sock:
@@ -172,6 +172,12 @@ def capture(interface, seconds, marker, port, prefix):
             counts["frames"] += 1
             if mark in frame:
                 counts["marker"] += 1
+            if len(frame) >= 54 and frame[12:14] == b"\x86\xdd":
+                src = socket.inet_ntop(socket.AF_INET6, frame[22:38])
+                dst = socket.inet_ntop(socket.AF_INET6, frame[38:54])
+                if src.startswith(prefix) or dst.startswith(prefix):
+                    counts["prefix"] += 1
+                continue
             if len(frame) < 34 or frame[12:14] != b"\x08\x00":
                 continue
             packet = frame[14:]

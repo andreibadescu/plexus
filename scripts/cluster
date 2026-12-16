@@ -1,9 +1,16 @@
 #!/bin/sh
-# The kind cluster in the test VM: scripts/cluster up | down | load ARCHIVE SHA256 | kubectl ARGS...
-# The cluster has no CNI of its own (tests/kind/cluster.yaml).
+# The kind cluster in the test VM: scripts/cluster [--dual] up | down | load ARCHIVE SHA256 | kubectl ARGS...
+# The cluster has no CNI of its own (tests/kind/cluster.yaml). --dual works on the dual-stack
+# cluster plexus-dual instead (tests/kind/cluster-dual.yaml).
 set -eu
 root=$(cd -P "$(dirname "$0")/.." && pwd -P)
 name=plexus
+config=cluster.yaml
+if [ "${1-}" = --dual ]; then
+    name=plexus-dual
+    config=cluster-dual.yaml
+    shift
+fi
 node_image=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
 vm() { "$root/scripts/vm" ssh "$@"; }
 
@@ -13,15 +20,16 @@ case "${1-}" in
         if printf '%s\n' "$clusters" | grep -qx "$name"; then
             echo "Cluster $name already exists."
         else
-            vm sh -c 'cat > /tmp/plexus-kind.yaml' < "$root/tests/kind/cluster.yaml"
+            vm sh -c 'cat > /tmp/plexus-kind.yaml' < "$root/tests/kind/$config"
             vm kind create cluster --name "$name" --image "$node_image" --config /tmp/plexus-kind.yaml
         fi
         vm kubectl --context "kind-$name" get nodes -o wide
         ;;
     down)
         vm kind delete cluster --name "$name"
-        # The nodes pinned their datapath in the host's BPF file system.
-        vm sudo rm -rf /sys/fs/bpf/plexus
+        # The nodes pinned their datapath in the host's BPF file system, under their names.
+        # shellcheck disable=SC2016 # The script expands inside the VM.
+        vm sudo sh -c 'rm -rf /sys/fs/bpf/plexus/"$1"-*' sh "$name"
         ;;
     load)
         # SHA256 comes from the build record, so a swapped or changed archive is refused.
@@ -52,7 +60,7 @@ kind load image-archive "$tmp" --name "$2"' sh "$sum" "$name" < "$2"
         vm kubectl --context "kind-$name" "$@"
         ;;
     *)
-        echo 'Usage: scripts/cluster up | down | load ARCHIVE SHA256 | kubectl ARGS...' >&2
+        echo 'Usage: scripts/cluster [--dual] up | down | load ARCHIVE SHA256 | kubectl ARGS...' >&2
         exit 2
         ;;
 esac

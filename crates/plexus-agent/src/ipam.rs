@@ -1,12 +1,14 @@
-//! Per-node address management: hands out /32 addresses from the node's pod CIDR.
+//! Per-node address management: hands out /32 addresses from the node's pod CIDR and, in a
+//! dual-stack cluster, /128 addresses from its IPv6 pod CIDR, both to one lease.
 //!
 //! The network address, the broadcast address and the first host are never handed out; the
-//! first host is kept for a future node-side gateway address.
+//! first host is the overlay and WireGuard devices' address. Of the IPv6 range, the network
+//! address (the subnet-router anycast address) and the first host are never handed out.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use plexus_api::{Attachment, PodRef};
 
 pub use plexus_api::Lease;
@@ -14,50 +16,93 @@ pub use plexus_api::Lease;
 /// No address is left.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("no free address left in {0}")]
-pub struct Exhausted(pub Ipv4Net);
+pub struct Exhausted(pub IpNet);
 
-/// The addresses of one node's pod CIDR and who holds them.
+/// A saved lease [`Pool::restore`] did not take as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dropped {
+    /// The lease as saved.
+    pub lease: Lease,
+    /// Whether only its IPv6 address was dropped and the rest kept.
+    pub only_ip6: bool,
+}
+
+/// The addresses of one node's pod CIDRs and who holds them.
 #[derive(Debug, Clone)]
 pub struct Pool {
     cidr: Ipv4Net,
+    cidr6: Option<Ipv6Net>,
     leases: BTreeMap<Ipv4Addr, Lease>,
+    /// The IPv6 addresses the leases hold.
+    held6: BTreeSet<Ipv6Addr>,
     /// The last address handed out; the search continues after it, so a freed address is
     /// not reused straight away.
     cursor: u32,
+    /// The same for IPv6.
+    cursor6: u128,
 }
 
 impl Pool {
-    /// An empty pool for `cidr`.
+    /// An empty pool for `cidr` and, in a dual-stack cluster, `cidr6`.
     #[must_use]
-    pub fn new(cidr: Ipv4Net) -> Self {
+    pub fn new(cidr: Ipv4Net, cidr6: Option<Ipv6Net>) -> Self {
         let cidr = cidr.trunc();
+        let cidr6 = cidr6.map(|c| c.trunc());
         let (_, last) = usable(cidr);
         Self {
             cidr,
+            cidr6,
             leases: BTreeMap::new(),
+            held6: BTreeSet::new(),
             cursor: last,
+            cursor6: cidr6.map_or(0, |c| usable6(c).1),
         }
     }
 
     /// A pool holding saved leases. Returns the leases it dropped because they are outside
-    /// the CIDR, reserved, or duplicate an address or attachment.
+    /// the CIDR, reserved, or duplicate an address or attachment; of a lease whose IPv4
+    /// address is valid and IPv6 address is not, it drops only the IPv6 address, so the IPv4
+    /// address a running pod uses is never handed out again.
     #[must_use]
-    pub fn restore(cidr: Ipv4Net, saved: Vec<Lease>) -> (Self, Vec<Lease>) {
-        let mut pool = Self::new(cidr);
+    pub fn restore(
+        cidr: Ipv4Net,
+        cidr6: Option<Ipv6Net>,
+        saved: Vec<Lease>,
+    ) -> (Self, Vec<Dropped>) {
+        let mut pool = Self::new(cidr, cidr6);
         let (first, last) = usable(pool.cidr);
         let mut dropped = Vec::new();
-        for lease in saved {
+        for mut lease in saved {
             let n = u32::from(lease.ip);
             if n < first
                 || n > last
                 || pool.leases.contains_key(&lease.ip)
                 || pool.lookup(&lease.attachment).is_some()
             {
-                dropped.push(lease);
-            } else {
-                pool.cursor = n;
-                pool.leases.insert(lease.ip, lease);
+                dropped.push(Dropped {
+                    lease,
+                    only_ip6: false,
+                });
+                continue;
             }
+            if let Some(ip6) = lease.ip6 {
+                let valid = pool.cidr6.is_some_and(|c| {
+                    let (first, last) = usable6(c);
+                    (first..=last).contains(&u128::from(ip6))
+                }) && !pool.held6.contains(&ip6);
+                if valid {
+                    pool.cursor6 = u128::from(ip6);
+                    pool.held6.insert(ip6);
+                } else {
+                    dropped.push(Dropped {
+                        lease: lease.clone(),
+                        only_ip6: true,
+                    });
+                    lease.ip6 = None;
+                }
+            }
+            pool.cursor = n;
+            pool.leases.insert(lease.ip, lease);
         }
         (pool, dropped)
     }
@@ -68,80 +113,115 @@ impl Pool {
         self.cidr
     }
 
-    /// How many addresses the pool can hand out in total.
+    /// The IPv6 pod CIDR this pool allocates from, in a dual-stack cluster.
+    #[must_use]
+    pub fn cidr6(&self) -> Option<Ipv6Net> {
+        self.cidr6
+    }
+
+    /// How many IPv4 addresses the pool can hand out in total; every pod takes one.
     #[must_use]
     pub fn capacity(&self) -> u32 {
         let (first, last) = usable(self.cidr);
         if first > last { 0 } else { last - first + 1 }
     }
 
-    /// How many addresses are held.
+    /// How many leases are held.
     #[must_use]
     pub fn allocated(&self) -> usize {
         self.leases.len()
     }
 
-    /// Reserves an address for `attachment`, or returns the one it already holds.
+    /// Reserves an address of each family for `attachment`, or returns the lease it already
+    /// holds. An attachment leased before the node had an IPv6 pod CIDR keeps its IPv4
+    /// address alone.
     ///
     /// # Errors
     ///
-    /// Returns [`Exhausted`] when every usable address is taken.
-    pub fn allocate(
-        &mut self,
-        attachment: &Attachment,
-        pod: &PodRef,
-    ) -> Result<Ipv4Addr, Exhausted> {
-        if let Some(ip) = self.lookup(attachment) {
-            return Ok(ip);
+    /// Returns [`Exhausted`] when every usable address of a family is taken; then nothing is
+    /// reserved.
+    pub fn allocate(&mut self, attachment: &Attachment, pod: &PodRef) -> Result<Lease, Exhausted> {
+        if let Some(lease) = self.lookup(attachment) {
+            return Ok(lease.clone());
         }
+        let (ip, cursor) = self.free4().ok_or(Exhausted(IpNet::V4(self.cidr)))?;
+        let ip6 = match self.cidr6 {
+            None => None,
+            Some(cidr6) => Some(self.free6(cidr6).ok_or(Exhausted(IpNet::V6(cidr6)))?),
+        };
+        self.cursor = cursor;
+        if let Some(ip6) = ip6 {
+            self.cursor6 = u128::from(ip6);
+            self.held6.insert(ip6);
+        }
+        let lease = Lease {
+            ip,
+            ip6,
+            attachment: attachment.clone(),
+            pod: pod.clone(),
+        };
+        self.leases.insert(ip, lease.clone());
+        Ok(lease)
+    }
+
+    /// The next free IPv4 address after the cursor, as an address and an integer.
+    fn free4(&self) -> Option<(Ipv4Addr, u32)> {
         let (first, last) = usable(self.cidr);
         if first > last {
-            return Err(Exhausted(self.cidr));
+            return None;
         }
         let size = last - first + 1;
         let offset = self.cursor.saturating_sub(first);
-        for step in 1..=size {
-            let n = first + (offset + step) % size;
-            let ip = Ipv4Addr::from(n);
-            if !self.leases.contains_key(&ip) {
-                self.cursor = n;
-                self.leases.insert(
-                    ip,
-                    Lease {
-                        ip,
-                        attachment: attachment.clone(),
-                        pod: pod.clone(),
-                    },
-                );
-                return Ok(ip);
-            }
+        (1..=size)
+            .map(|step| first + (offset + step) % size)
+            .map(|n| (Ipv4Addr::from(n), n))
+            .find(|(ip, _)| !self.leases.contains_key(ip))
+    }
+
+    /// The next free IPv6 address of `cidr6` after the cursor. A range has at most as many
+    /// held addresses as the IPv4 range has, so the search ends within that many steps more.
+    fn free6(&self, cidr6: Ipv6Net) -> Option<Ipv6Addr> {
+        let (first, last) = usable6(cidr6);
+        if first > last {
+            return None;
         }
-        Err(Exhausted(self.cidr))
+        let size = last - first + 1;
+        let offset = self.cursor6.saturating_sub(first);
+        let steps = size.min(self.held6.len() as u128 + 1);
+        (1..=steps)
+            .map(|step| Ipv6Addr::from(first + (offset + step) % size))
+            .find(|ip| !self.held6.contains(ip))
     }
 
-    /// Frees the attachment's address and returns it, or `None` if it held none.
-    pub fn release(&mut self, attachment: &Attachment) -> Option<Ipv4Addr> {
-        let ip = self.lookup(attachment)?;
-        self.leases.remove(&ip);
-        Some(ip)
+    /// Frees the attachment's addresses and returns its lease, or `None` if it held none.
+    pub fn release(&mut self, attachment: &Attachment) -> Option<Lease> {
+        let ip = self.lookup(attachment)?.ip;
+        let lease = self.leases.remove(&ip)?;
+        if let Some(ip6) = lease.ip6 {
+            self.held6.remove(&ip6);
+        }
+        Some(lease)
     }
 
-    /// The attachment's address, if it holds one.
+    /// The attachment's lease, if it holds one.
     #[must_use]
-    pub fn lookup(&self, attachment: &Attachment) -> Option<Ipv4Addr> {
+    pub fn lookup(&self, attachment: &Attachment) -> Option<&Lease> {
         self.leases
             .values()
             .find(|lease| &lease.attachment == attachment)
-            .map(|lease| lease.ip)
     }
 
-    /// Frees every address whose attachment is not in `valid`; returns the freed attachments.
+    /// Frees every lease whose attachment is not in `valid`; returns the freed attachments.
     pub fn retain(&mut self, valid: &BTreeSet<Attachment>) -> Vec<Attachment> {
         let mut released = Vec::new();
+        let held6 = &mut self.held6;
         self.leases.retain(|_, lease| {
             let keep = valid.contains(&lease.attachment);
             if !keep {
                 released.push(lease.attachment.clone());
+                if let Some(ip6) = lease.ip6 {
+                    held6.remove(&ip6);
+                }
             }
             keep
         });
@@ -163,6 +243,14 @@ fn usable(cidr: Ipv4Net) -> (u32, u32) {
     (network.saturating_add(2), broadcast.saturating_sub(1))
 }
 
+/// The same for an IPv6 range, which has no broadcast address: from the second host to the
+/// last address.
+fn usable6(cidr: Ipv6Net) -> (u128, u128) {
+    let network = u128::from(cidr.network());
+    let last = u128::from(cidr.broadcast());
+    (network.saturating_add(2), last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,28 +263,30 @@ mod tests {
     }
 
     fn pool(cidr: &str) -> Pool {
-        Pool::new(cidr.parse().unwrap())
+        Pool::new(cidr.parse().unwrap(), None)
+    }
+
+    fn dual(cidr: &str, cidr6: &str) -> Pool {
+        Pool::new(cidr.parse().unwrap(), Some(cidr6.parse().unwrap()))
+    }
+
+    fn ip(pool: &mut Pool, id: &str) -> Ipv4Addr {
+        pool.allocate(&att(id), &PodRef::default()).unwrap().ip
     }
 
     #[test]
     fn allocates_from_the_cidr_skipping_reserved_addresses() {
         let mut p = pool("10.244.1.0/24");
-        let pod = PodRef::default();
-        assert_eq!(
-            p.allocate(&att("a"), &pod).unwrap(),
-            Ipv4Addr::new(10, 244, 1, 2)
-        );
-        assert_eq!(
-            p.allocate(&att("b"), &pod).unwrap(),
-            Ipv4Addr::new(10, 244, 1, 3)
-        );
+        assert_eq!(ip(&mut p, "a"), Ipv4Addr::new(10, 244, 1, 2));
+        assert_eq!(ip(&mut p, "b"), Ipv4Addr::new(10, 244, 1, 3));
+        assert_eq!(p.lookup(&att("a")).unwrap().ip6, None);
     }
 
     #[test]
     fn allocation_is_idempotent_per_attachment() {
         let mut p = pool("10.244.1.0/24");
-        let first = p.allocate(&att("a"), &PodRef::default()).unwrap();
-        assert_eq!(p.allocate(&att("a"), &PodRef::default()).unwrap(), first);
+        let first = ip(&mut p, "a");
+        assert_eq!(ip(&mut p, "a"), first);
         assert_eq!(p.leases().len(), 1);
     }
 
@@ -205,23 +295,22 @@ mod tests {
         // A /29 has 8 addresses: network, .1 (reserved), 5 usable, broadcast.
         let mut p = pool("10.0.0.0/29");
         for i in 0..5 {
-            p.allocate(&att(&i.to_string()), &PodRef::default())
-                .unwrap();
+            ip(&mut p, &i.to_string());
         }
         assert_eq!(
             p.allocate(&att("x"), &PodRef::default()),
             Err(Exhausted("10.0.0.0/29".parse().unwrap()))
         );
-        let freed = p.release(&att("2")).unwrap();
-        assert_eq!(p.allocate(&att("x"), &PodRef::default()).unwrap(), freed);
+        let freed = p.release(&att("2")).unwrap().ip;
+        assert_eq!(ip(&mut p, "x"), freed);
     }
 
     #[test]
     fn freed_addresses_are_not_reused_immediately() {
         let mut p = pool("10.244.1.0/24");
-        let a = p.allocate(&att("a"), &PodRef::default()).unwrap();
+        let a = ip(&mut p, "a");
         p.release(&att("a"));
-        assert_ne!(p.allocate(&att("b"), &PodRef::default()).unwrap(), a);
+        assert_ne!(ip(&mut p, "b"), a);
     }
 
     #[test]
@@ -235,48 +324,163 @@ mod tests {
         assert_eq!(pool("10.244.1.0/24").release(&att("nope")), None);
     }
 
-    #[test]
-    fn restore_drops_invalid_and_duplicate_leases() {
-        let lease = |ip: [u8; 4], id: &str| Lease {
+    fn lease(ip: [u8; 4], ip6: Option<&str>, id: &str) -> Lease {
+        Lease {
             ip: Ipv4Addr::from(ip),
+            ip6: ip6.map(|a| a.parse().unwrap()),
             attachment: att(id),
             pod: PodRef::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn restore_drops_invalid_and_duplicate_leases() {
         let (p, dropped) = Pool::restore(
             "10.244.1.0/24".parse().unwrap(),
+            None,
             vec![
-                lease([10, 244, 1, 7], "a"),
-                lease([10, 244, 2, 7], "outside"),
-                lease([10, 244, 1, 1], "reserved"),
-                lease([10, 244, 1, 7], "same-ip"),
-                lease([10, 244, 1, 9], "a"),
+                lease([10, 244, 1, 7], None, "a"),
+                lease([10, 244, 2, 7], None, "outside"),
+                lease([10, 244, 1, 1], None, "reserved"),
+                lease([10, 244, 1, 7], None, "same-ip"),
+                lease([10, 244, 1, 9], None, "a"),
             ],
         );
-        assert_eq!(p.leases(), vec![lease([10, 244, 1, 7], "a")]);
+        assert_eq!(p.leases(), vec![lease([10, 244, 1, 7], None, "a")]);
         assert_eq!(dropped.len(), 4);
+        assert!(dropped.iter().all(|d| !d.only_ip6));
     }
 
     #[test]
     fn restored_pool_continues_after_the_last_lease() {
-        let saved = vec![Lease {
-            ip: Ipv4Addr::new(10, 244, 1, 40),
-            attachment: att("a"),
-            pod: PodRef::default(),
-        }];
-        let (mut p, _) = Pool::restore("10.244.1.0/24".parse().unwrap(), saved);
-        assert_eq!(
-            p.allocate(&att("b"), &PodRef::default()).unwrap(),
-            Ipv4Addr::new(10, 244, 1, 41)
-        );
+        let saved = vec![lease([10, 244, 1, 40], None, "a")];
+        let (mut p, _) = Pool::restore("10.244.1.0/24".parse().unwrap(), None, saved);
+        assert_eq!(ip(&mut p, "b"), Ipv4Addr::new(10, 244, 1, 41));
     }
 
     #[test]
     fn retain_frees_attachments_no_longer_in_use() {
         let mut p = pool("10.244.1.0/24");
-        p.allocate(&att("a"), &PodRef::default()).unwrap();
-        p.allocate(&att("b"), &PodRef::default()).unwrap();
+        ip(&mut p, "a");
+        ip(&mut p, "b");
         let released = p.retain(&BTreeSet::from([att("b")]));
         assert_eq!(released, vec![att("a")]);
         assert!(p.lookup(&att("b")).is_some());
+    }
+
+    #[test]
+    fn both_families_are_allocated_together() {
+        let mut p = dual("10.244.1.0/24", "fd00:10:244:1::/64");
+        assert_eq!(p.cidr6(), Some("fd00:10:244:1::/64".parse().unwrap()));
+        let a = p.allocate(&att("a"), &PodRef::default()).unwrap();
+        let b = p.allocate(&att("b"), &PodRef::default()).unwrap();
+        // The network address and the first host (the devices' address) are never handed out.
+        assert_eq!(
+            (a.ip, a.ip6),
+            (
+                Ipv4Addr::new(10, 244, 1, 2),
+                Some("fd00:10:244:1::2".parse().unwrap())
+            )
+        );
+        assert_eq!(
+            (b.ip, b.ip6),
+            (
+                Ipv4Addr::new(10, 244, 1, 3),
+                Some("fd00:10:244:1::3".parse().unwrap())
+            )
+        );
+        assert_eq!(p.allocate(&att("a"), &PodRef::default()).unwrap(), a);
+        assert_eq!(p.allocated(), 2);
+        // A freed address is not reused straight away, and released leases free both.
+        assert_eq!(p.release(&att("a")).unwrap(), a);
+        let c = p.allocate(&att("c"), &PodRef::default()).unwrap();
+        assert_eq!(c.ip6, Some("fd00:10:244:1::4".parse().unwrap()));
+        p.retain(&BTreeSet::from([att("c")]));
+        assert_eq!(p.leases(), vec![c]);
+    }
+
+    #[test]
+    fn an_exhausted_ipv6_range_refuses_and_keeps_no_ipv4_address() {
+        // A /126 holds 4 addresses: the network address, the first host (reserved), 2 usable.
+        let mut p = dual("10.244.1.0/24", "fd00::/126");
+        let a = p.allocate(&att("a"), &PodRef::default()).unwrap();
+        let b = p.allocate(&att("b"), &PodRef::default()).unwrap();
+        assert_eq!(a.ip6, Some("fd00::2".parse().unwrap()));
+        assert_eq!(b.ip6, Some("fd00::3".parse().unwrap()));
+        assert_eq!(
+            p.allocate(&att("x"), &PodRef::default()),
+            Err(Exhausted("fd00::/126".parse().unwrap()))
+        );
+        assert!(p.lookup(&att("x")).is_none());
+        assert_eq!(p.allocated(), 2);
+        // The next IPv4 address is still free: it was not taken by the refused attachment.
+        p.release(&att("a"));
+        let x = p.allocate(&att("x"), &PodRef::default()).unwrap();
+        assert_eq!(
+            (x.ip, x.ip6),
+            (
+                Ipv4Addr::new(10, 244, 1, 4),
+                Some("fd00::2".parse().unwrap())
+            )
+        );
+        assert_eq!(
+            dual("10.244.1.0/24", "fd00::/127").allocate(&att("y"), &PodRef::default()),
+            Err(Exhausted("fd00::/127".parse().unwrap()))
+        );
+    }
+
+    #[test]
+    fn restore_checks_ipv6_addresses_and_keeps_their_ipv4_addresses() {
+        let (mut p, dropped) = Pool::restore(
+            "10.244.1.0/24".parse().unwrap(),
+            Some("fd00:10:244:1::/64".parse().unwrap()),
+            vec![
+                lease([10, 244, 1, 7], Some("fd00:10:244:1::7"), "a"),
+                lease([10, 244, 1, 8], Some("fd00:10:244:2::8"), "outside"),
+                lease([10, 244, 1, 9], Some("fd00:10:244:1::1"), "reserved"),
+                lease([10, 244, 1, 10], Some("fd00:10:244:1::7"), "same-ip"),
+                lease([10, 244, 1, 11], None, "single"),
+                lease([10, 244, 2, 12], Some("fd00:10:244:1::12"), "outside4"),
+            ],
+        );
+        let only: Vec<(&str, bool)> = dropped
+            .iter()
+            .map(|d| (d.lease.attachment.container_id.as_str(), d.only_ip6))
+            .collect();
+        assert_eq!(
+            only,
+            [
+                ("outside", true),
+                ("reserved", true),
+                ("same-ip", true),
+                ("outside4", false)
+            ]
+        );
+        let held: Vec<(Ipv4Addr, Option<Ipv6Addr>)> =
+            p.leases().iter().map(|l| (l.ip, l.ip6)).collect();
+        assert_eq!(
+            held,
+            [
+                (
+                    Ipv4Addr::new(10, 244, 1, 7),
+                    Some("fd00:10:244:1::7".parse().unwrap())
+                ),
+                (Ipv4Addr::new(10, 244, 1, 8), None),
+                (Ipv4Addr::new(10, 244, 1, 9), None),
+                (Ipv4Addr::new(10, 244, 1, 10), None),
+                (Ipv4Addr::new(10, 244, 1, 11), None),
+            ]
+        );
+        // The search continues after the last IPv6 address restored.
+        let next = p.allocate(&att("b"), &PodRef::default()).unwrap();
+        assert_eq!(next.ip6, Some("fd00:10:244:1::8".parse().unwrap()));
+        // A pool without an IPv6 range drops every IPv6 address.
+        let (single, dropped) = Pool::restore(
+            "10.244.1.0/24".parse().unwrap(),
+            None,
+            vec![lease([10, 244, 1, 7], Some("fd00:10:244:1::7"), "a")],
+        );
+        assert_eq!(single.leases()[0].ip6, None);
+        assert!(dropped[0].only_ip6);
     }
 }

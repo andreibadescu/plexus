@@ -5,10 +5,15 @@
 //! neighbour entry points at the host side's MAC. The host side has no address; a /32 route
 //! sends the pod's address into it. No bridge: the node routes every packet, which is
 //! where later eBPF programs attach.
+//!
+//! In a dual-stack cluster the pod also holds its IPv6 address as a /128, with a default route
+//! via [`plexus_api::GATEWAY6`] and a permanent neighbour entry for it, and the host routes the
+//! /128 into the veth with a permanent neighbour entry for the pod's address, so neither side
+//! waits for neighbour discovery.
 
 use std::fs::File;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
@@ -16,7 +21,7 @@ use futures::TryStreamExt;
 use nix::errno::Errno;
 use nix::sched::{CloneFlags, setns};
 use plexus_api::ROUTE_PROTO_POD;
-use rtnetlink::packet_route::address::AddressAttribute;
+use rtnetlink::packet_route::address::{AddressAttribute, AddressFlags};
 use rtnetlink::packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
 use rtnetlink::packet_route::neighbour::NeighbourState;
 use rtnetlink::packet_route::route::{RouteProtocol, RouteScope};
@@ -51,6 +56,8 @@ pub struct Setup<'a> {
     pub ip: Ipv4Addr,
     /// The pod's gateway.
     pub gateway: Ipv4Addr,
+    /// The pod's IPv6 address and gateway, in a dual-stack cluster.
+    pub ip6: Option<(Ipv6Addr, Ipv6Addr)>,
     /// MTU of both veth ends, if set.
     pub mtu: Option<u32>,
 }
@@ -108,6 +115,7 @@ pub fn setup(s: &Setup<'_>) -> Result<Wired, Error> {
 
     let host_mac_bytes = parse_mac(&host_mac)?;
     let pod_mac = in_netns(&netns, |handle| pod_side(handle, s, host_mac_bytes))?;
+    let pod_mac_bytes = parse_mac(&pod_mac)?;
 
     rt.block_on(async {
         let handle = connect()?;
@@ -129,9 +137,44 @@ pub fn setup(s: &Setup<'_>) -> Result<Wired, Error> {
             .replace()
             .execute()
             .await
-            .map_err(|e| Error::Netlink("adding the host route to the pod", e))
+            .map_err(|e| Error::Netlink("adding the host route to the pod", e))?;
+        if let Some((ip6, _)) = s.ip6 {
+            host_side6(&handle, host_index, ip6, pod_mac_bytes).await?;
+        }
+        Ok(())
     })?;
     Ok(Wired { host_mac, pod_mac })
+}
+
+/// The host's side of the pod's IPv6 address: its /128 route into the veth and a permanent
+/// neighbour entry for it.
+async fn host_side6(
+    handle: &Handle,
+    host_index: u32,
+    ip6: Ipv6Addr,
+    pod_mac: [u8; 6],
+) -> Result<(), Error> {
+    let route = RouteMessageBuilder::<Ipv6Addr>::new()
+        .destination_prefix(ip6, 128)
+        .output_interface(host_index)
+        .protocol(RouteProtocol::Other(ROUTE_PROTO_POD))
+        .build();
+    handle
+        .route()
+        .add(route)
+        .replace()
+        .execute()
+        .await
+        .map_err(|e| Error::Netlink("adding the host IPv6 route to the pod", e))?;
+    handle
+        .neighbours()
+        .add(host_index, IpAddr::V6(ip6))
+        .link_layer_address(&pod_mac)
+        .state(NeighbourState::Permanent)
+        .replace()
+        .execute()
+        .await
+        .map_err(|e| Error::Netlink("adding the pod's IPv6 neighbour", e))
 }
 
 async fn pod_side(handle: Handle, s: &Setup<'_>, host_mac: [u8; 6]) -> Result<String, Error> {
@@ -192,7 +235,53 @@ async fn pod_side(handle: Handle, s: &Setup<'_>, host_mac: [u8; 6]) -> Result<St
         .execute()
         .await
         .map_err(|e| Error::Netlink("adding the gateway neighbour", e))?;
+    if let Some((ip6, gateway6)) = s.ip6 {
+        pod_side6(&handle, index, ip6, gateway6, host_mac).await?;
+    }
     Ok(mac(&need_link(&handle, s.ifname).await?))
+}
+
+/// The pod's IPv6 address as a /128 without duplicate address detection (the agent alone hands
+/// it out), a permanent neighbour entry for the link-local gateway with the host side's MAC,
+/// and the default route via it.
+async fn pod_side6(
+    handle: &Handle,
+    index: u32,
+    ip6: Ipv6Addr,
+    gateway6: Ipv6Addr,
+    host_mac: [u8; 6],
+) -> Result<(), Error> {
+    let mut address = handle.address().add(index, IpAddr::V6(ip6), 128);
+    address
+        .message_mut()
+        .attributes
+        .push(AddressAttribute::Flags(AddressFlags::Nodad));
+    address
+        .execute()
+        .await
+        .map_err(|e| Error::Netlink("adding the pod IPv6 address", e))?;
+    handle
+        .neighbours()
+        .add(index, IpAddr::V6(gateway6))
+        .link_layer_address(&host_mac)
+        .state(NeighbourState::Permanent)
+        .replace()
+        .execute()
+        .await
+        .map_err(|e| Error::Netlink("adding the IPv6 gateway neighbour", e))?;
+    // A link-local gateway needs no route of its own, only the interface.
+    let default_route = RouteMessageBuilder::<Ipv6Addr>::new()
+        .gateway(gateway6)
+        .output_interface(index)
+        .build();
+    handle
+        .route()
+        .add(default_route)
+        .replace()
+        .execute()
+        .await
+        .map_err(|e| Error::Netlink("adding the IPv6 default route", e))?;
+    Ok(())
 }
 
 /// Deletes the attachment's host interface, which also deletes the pod side and the host
@@ -213,12 +302,18 @@ pub fn teardown(names: &Names) -> Result<(), Error> {
     })
 }
 
-/// Verifies the host interface is up and the pod interface holds `ip`.
+/// Verifies the host interface is up and the pod interface holds `ip`, and `ip6` if given.
 ///
 /// # Errors
 ///
 /// Describes the first thing that is missing.
-pub fn check(names: &Names, netns: &Path, ifname: &str, ip: Ipv4Addr) -> Result<(), Error> {
+pub fn check(
+    names: &Names,
+    netns: &Path,
+    ifname: &str,
+    ip: Ipv4Addr,
+    ip6: Option<Ipv6Addr>,
+) -> Result<(), Error> {
     runtime()?.block_on(async {
         let handle = connect()?;
         let host = need_link(&handle, &names.host).await?;
@@ -238,14 +333,20 @@ pub fn check(names: &Names, netns: &Path, ifname: &str, ip: Ipv4Addr) -> Result<
             .try_collect()
             .await
             .map_err(|e| Error::Netlink("listing pod addresses", e))?;
-        let has_ip = addresses
+        let held: Vec<IpAddr> = addresses
             .iter()
             .flat_map(|a| &a.attributes)
-            .any(|attr| matches!(attr, AddressAttribute::Address(IpAddr::V4(a)) if *a == ip));
-        if has_ip {
-            Ok(())
-        } else {
-            Err(Error::State(format!("{ifname} does not hold {ip}")))
+            .filter_map(|attr| match attr {
+                AddressAttribute::Address(a) => Some(*a),
+                _ => None,
+            })
+            .collect();
+        let missing = std::iter::once(IpAddr::V4(ip))
+            .chain(ip6.map(IpAddr::V6))
+            .find(|a| !held.contains(a));
+        match missing {
+            None => Ok(()),
+            Some(a) => Err(Error::State(format!("{ifname} does not hold {a}"))),
         }
     })
 }

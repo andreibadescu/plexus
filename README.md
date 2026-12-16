@@ -23,7 +23,8 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
 - **Routed pod networking.** A veth pair per pod, no bridge. Each node routes every other
   node's pod CIDR via that node, through a Geneve overlay when the network between the
   nodes doesn't carry pod addresses, or encrypted in WireGuard. Pods see each other's real
-  addresses. Traffic leaving the cluster is masqueraded.
+  addresses. Traffic leaving the cluster is masqueraded. IPv4, or dual stack with an IPv6
+  address for every pod too.
 - **Pod and Service addresses on your network.** With BGP on, each node announces its pod
   CIDR to your routers, so machines outside the cluster reach pods by their addresses, and
   the Service external and load-balancer IPs it serves, from every node or only those with a
@@ -54,7 +55,8 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
   kube-proxy: 105 checks, from "pods on different nodes connect" to "policy holds while the
   agent is away" and pods across a network that drops their addresses, over Geneve and
   WireGuard, with nothing readable on the wire, and pods and Services reached from an FRR
-  router that learned their routes over BGP.
+  router that learned their routes over BGP. Then 10 more in a dual-stack cluster: IPv6
+  between pods natively, over Geneve and in WireGuard, IPv6 Services and masquerade.
 
 ## How it works
 
@@ -129,7 +131,8 @@ plexus-worker         ready  0.3.0    10.244.1.0/24  2/253      2       ok, 12s 
 | BGP: each node announces its pod CIDR | done |
 | Agents limited to their own node's key annotation (admission policy) | done |
 | BGP: Service load-balancer and external IPs, peers chosen per node | done |
-| IPv6 and dual stack | next |
+| IPv6 and dual stack: pod addresses, routing and masquerade | done |
+| IPv6 and dual stack: network policy and flows, Services, BGP | next |
 | Services: session affinity and health-check node ports | planned |
 | WireGuard key rotation on a schedule | planned |
 

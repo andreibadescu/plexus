@@ -1,0 +1,15 @@
+# Dual stack: two nodes, each with an IPv4 and an IPv6 pod CIDR, no CNI, and kube-proxy, which
+# balances the Services while plexus' Service balancing covers IPv4 only. The nodes pin their
+# datapath under their own names in the host's BPF file system, next to the main cluster's.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  ipFamily: dual
+  disableDefaultCNI: true
+  podSubnet: 10.244.0.0/16,fd00:10:244::/56
+  serviceSubnet: 10.96.0.0/16,fd00:10:96::/112
+nodes:
+  - role: control-plane
+    extraMounts: [{hostPath: /sys/fs/bpf, containerPath: /sys/fs/bpf}]
+  - role: worker
+    extraMounts: [{hostPath: /sys/fs/bpf, containerPath: /sys/fs/bpf}]

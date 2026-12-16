@@ -23,7 +23,7 @@ pub(crate) enum Agent {
 pub(crate) struct NodeAgent {
     /// The node's name.
     pub(crate) node: String,
-    /// The pod CIDR Kubernetes assigned to the node, if any.
+    /// The pod CIDRs Kubernetes assigned to the node, comma-separated, if any.
     pub(crate) pod_cidr: Option<String>,
     /// Its agent.
     pub(crate) agent: Agent,
@@ -57,7 +57,7 @@ pub(crate) struct StatusRow {
     pub(crate) agent: String,
     /// The agent's version.
     pub(crate) version: Option<String>,
-    /// The node's pod CIDR.
+    /// The node's pod CIDR, and its IPv6 pod CIDR in a dual-stack cluster, comma-separated.
     pub(crate) pod_cidr: Option<String>,
     /// Addresses held by pods.
     pub(crate) allocated: Option<usize>,
@@ -80,6 +80,9 @@ pub(crate) struct EndpointRow {
     pub(crate) pod: String,
     /// Pod address.
     pub(crate) ip: String,
+    /// Pod IPv6 address, in a dual-stack cluster.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ip6: Option<String>,
     /// The node it runs on.
     pub(crate) node: String,
     /// The host side of its veth pair.
@@ -116,7 +119,10 @@ pub(crate) fn status(nodes: &[NodeAgent], now: u64) -> Vec<StatusRow> {
                 },
                 version: inventory.map(|i| i.version.clone()),
                 pod_cidr: inventory
-                    .map(|i| i.pod_cidr.to_string())
+                    .map(|i| match i.pod_cidr6 {
+                        Some(cidr6) => format!("{},{cidr6}", i.pod_cidr),
+                        None => i.pod_cidr.to_string(),
+                    })
                     .or_else(|| n.pod_cidr.clone()),
                 allocated: inventory.map(|i| i.leases.len()),
                 capacity: inventory.map(|i| i.capacity),
@@ -141,6 +147,7 @@ pub(crate) fn endpoints(nodes: &[NodeAgent], namespace: Option<&str>) -> Vec<End
                 namespace: lease.pod.namespace.clone(),
                 pod: lease.pod.name.clone(),
                 ip: lease.ip.to_string(),
+                ip6: lease.ip6.map(|a| a.to_string()),
                 node: n.node.clone(),
                 interface: Names::new(&lease.attachment).host,
             })
@@ -247,21 +254,26 @@ pub(crate) fn status_table(rows: &[StatusRow]) -> String {
     )
 }
 
-/// The endpoints table.
+/// The endpoints table, with an IPV6 column when a pod has an IPv6 address.
 #[must_use]
 pub(crate) fn endpoints_table(rows: &[EndpointRow]) -> String {
+    let dual = rows.iter().any(|r| r.ip6.is_some());
+    let mut header = vec!["NAMESPACE", "POD", "IP"];
+    if dual {
+        header.push("IPV6");
+    }
+    header.extend(["NODE", "INTERFACE"]);
     table(
-        &["NAMESPACE", "POD", "IP", "NODE", "INTERFACE"],
+        &header,
         &rows
             .iter()
             .map(|r| {
-                vec![
-                    r.namespace.clone(),
-                    r.pod.clone(),
-                    r.ip.clone(),
-                    r.node.clone(),
-                    r.interface.clone(),
-                ]
+                let mut row = vec![r.namespace.clone(), r.pod.clone(), r.ip.clone()];
+                if dual {
+                    row.push(r.ip6.clone().unwrap_or_else(|| "-".into()));
+                }
+                row.extend([r.node.clone(), r.interface.clone()]);
+                row
             })
             .collect::<Vec<_>>(),
     )
@@ -418,11 +430,13 @@ pub(crate) mod tests {
             node: node.into(),
             version: "0.2.0".into(),
             pod_cidr: cidr.parse().unwrap(),
+            pod_cidr6: None,
             capacity: 253,
             leases: pods
                 .iter()
                 .map(|(ns, name, ip)| Lease {
                     ip: (*ip).into(),
+                    ip6: None,
                     attachment: Attachment {
                         container_id: format!("{ns}-{name}"),
                         ifname: "eth0".into(),
@@ -544,6 +558,47 @@ pub(crate) mod tests {
             "{text}"
         );
         assert!(text.contains("172.18.0.9  geneve"), "{text}");
+    }
+
+    #[test]
+    fn dual_stack_nodes_show_both_families() {
+        let mut nodes = cluster();
+        if let Agent::Ready(inventory) = &mut nodes[0].agent {
+            inventory.pod_cidr6 = Some("fd00:10:244:1::/64".parse().unwrap());
+            inventory.leases[0].ip6 = Some("fd00:10:244:1::3".parse().unwrap());
+            inventory.routes.push(NodeRoute {
+                dst: "fd00:10:244:9::/64".parse().unwrap(),
+                via: "fc00::9".parse().unwrap(),
+            });
+        }
+        let rows = status(&nodes, 130);
+        assert_eq!(
+            rows[0].pod_cidr.as_deref(),
+            Some("10.244.1.0/24,fd00:10:244:1::/64")
+        );
+        assert_eq!(rows[1].pod_cidr.as_deref(), Some("10.244.2.0/24"));
+        assert!(status_table(&rows).contains("10.244.1.0/24,fd00:10:244:1::/64  2/253"));
+        let rows = endpoints(&nodes, None);
+        let b = rows.iter().find(|r| r.pod == "b-pod").unwrap();
+        assert_eq!(b.ip6.as_deref(), Some("fd00:10:244:1::3"));
+        let json = serde_json::to_value(&rows).unwrap();
+        assert_eq!(json[2]["ip6"], "fd00:10:244:1::3");
+        assert!(json[1].get("ip6").is_none(), "{json}");
+        let text = endpoints_table(&rows);
+        assert!(
+            text.starts_with("NAMESPACE  POD    IP          IPV6"),
+            "{text}"
+        );
+        assert!(text.contains("10.244.1.3  fd00:10:244:1::3  a"), "{text}");
+        assert!(text.contains("10.244.1.2  -                 a"), "{text}");
+        // Single stack, no IPV6 column.
+        assert!(!endpoints_table(&endpoints(&cluster(), None)).contains("IPV6"));
+        let rows = routes(&nodes);
+        assert!(
+            rows.iter().any(|r| r.node == "a"
+                && r.destination == "fd00:10:244:9::/64"
+                && r.via == "fc00::9")
+        );
     }
 
     #[test]

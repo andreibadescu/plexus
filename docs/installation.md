@@ -13,7 +13,8 @@
   node's address, or the [Geneve overlay](#nodes-on-different-networks) or
   [WireGuard](#encrypting-traffic-between-nodes) for networks that do not carry pod
   addresses. Linux nodes with nftables and IPv4 forwarding enabled.
-- IPv4 only for now.
+- **IPv4, or dual stack** with IPv6 forwarding enabled too ([dual stack](#dual-stack)).
+  IPv6-only clusters are not supported.
 - **Routers that speak BGP**, only to [route pod addresses](#routing-pod-addresses-with-bgp)
   and Service addresses outside the cluster (`bgp.enabled`).
 - **Linux 6.6 or newer and the BPF file system at `/sys/fs/bpf`** for network policy and the
@@ -207,6 +208,34 @@ kubectl label node node-1 node-2 rack=a
   into the Services' `status.loadBalancer`, a load-balancer IP allocator or an operator.
 - A node that loses the labels a peer selects ends that session with a cease, and the router
   withdraws the node's routes at once.
+
+## Dual stack
+
+In a dual-stack cluster every node has an IPv4 and an IPv6 pod CIDR, and plexus gives every
+pod an address from each. Give `clusterCIDR` both CIDRs, as the controller manager's
+`--cluster-cidr` has them. Network policy and plexus' Service balancing cover IPv4 only for
+now, so both must be off and kube-proxy balances the Services:
+
+```sh
+helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \
+  --set 'clusterCIDR=10.244.0.0/16\,fd00:10:244::/56' --set policy.enabled=false
+```
+
+(Helm splits `--set` values at commas, hence the backslash; a values file needs none.)
+
+- Every node needs an IPv6 pod CIDR inside the IPv6 cluster CIDR (kube-controller-manager
+  with both CIDRs in `--cluster-cidr`); an agent waits for its node's, and the node stays
+  `NotReady` meanwhile.
+- With native routing every node also needs an IPv6 `InternalIP` on the same network as the
+  others; Geneve and WireGuard carry IPv6 between the nodes' IPv4 addresses.
+- `net.ipv6.conf.all.forwarding=1` on every node, which dual-stack Kubernetes requires too.
+- IPv6 pod traffic leaving the IPv6 cluster CIDR is masqueraded to the node's IPv6 address
+  with `masquerade` on. With a globally routed IPv6 pod CIDR and routers that know it, turn
+  `masquerade` off; BGP announces only the IPv4 pod CIDRs so far.
+- The flow observer shows IPv4 flows only.
+
+On kind, use `ipFamily: dual` with `podSubnet: 10.244.0.0/16,fd00:10:244::/56` and
+`serviceSubnet: 10.96.0.0/16,fd00:10:96::/112`, and keep kube-proxy.
 
 ## Try it on kind
 

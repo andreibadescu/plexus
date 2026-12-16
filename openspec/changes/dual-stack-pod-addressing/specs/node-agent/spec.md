@@ -28,7 +28,7 @@ IPv6 pod CIDR unreachable and skip nodes without the addresses a route needs.
 ### Requirement: The agent waits for the node's IPv6 pod CIDR
 
 With an IPv6 cluster CIDR, the agent SHALL serve pods only once its node has an IPv6 pod
-CIDR inside it, and SHALL stop when that CIDR changes, as for IPv4.
+CIDR inside it, as it waits for the IPv4 one.
 
 #### Scenario: A node's pod CIDRs are chosen per family
 

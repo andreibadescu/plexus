@@ -2,13 +2,14 @@
 //! because only node addresses are routable outside the cluster. With Service load balancing,
 //! traffic from outside that the balancer sends to a backend on another node leaves with the
 //! node's address too, so the replies come back through it. With the Geneve overlay, the same
-//! table accepts Geneve only from the cluster's nodes.
+//! table accepts Geneve only from the cluster's nodes. In a dual-stack cluster, the `ip6 plexus`
+//! table masquerades pod traffic leaving the IPv6 cluster CIDR the same way.
 
 use std::net::Ipv4Addr;
 use std::process::Stdio;
 
 use anyhow::{Context, bail};
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -25,6 +26,8 @@ pub const FIRST_MASQUERADE_PORT: u16 = 32768;
 pub struct Rules {
     /// Masquerade pod traffic leaving this cluster CIDR.
     pub cluster: Option<Ipv4Net>,
+    /// Masquerade IPv6 pod traffic leaving this IPv6 cluster CIDR.
+    pub cluster6: Option<Ipv6Net>,
     /// Masquerade traffic from outside the balancer marked for a backend on another node.
     pub nodeports: bool,
     /// With the overlay: accept Geneve on this UDP port only from these node addresses.
@@ -72,21 +75,42 @@ pub fn ruleset(rules: &Rules) -> String {
             "\tchain input {{\n\t\ttype filter hook input priority filter; policy accept;\n{filter}\t}}\n"
         ));
     }
-    if chains.is_empty() {
+    let mut chains6 = Vec::new();
+    if let Some(cluster6) = rules.cluster6 {
+        chains6.push(format!(
+            "\tchain postrouting {{\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tip6 saddr {cluster6} ip6 daddr != {cluster6} masquerade\n\t}}\n"
+        ));
+    }
+    if let Some((port, _)) = &rules.overlay {
+        // The Geneve device listens on IPv6 too, and nodes talk over IPv4.
+        chains6.push(format!(
+            "\tchain input {{\n\t\ttype filter hook input priority filter; policy accept;\n\t\tudp dport {port} drop\n\t}}\n"
+        ));
+    }
+    if chains.is_empty() && chains6.is_empty() {
         return REMOVAL.to_string();
     }
-    let ip6 = match &rules.overlay {
-        // The Geneve device listens on IPv6 too, and nodes talk over IPv4.
-        Some((port, _)) => format!(
-            "table ip6 plexus\ndelete table ip6 plexus\ntable ip6 plexus {{\n\tchain input {{\n\t\ttype filter hook input priority filter; policy accept;\n\t\tudp dport {port} drop\n\t}}\n}}\n"
-        ),
-        None => REMOVAL_IP6.to_string(),
+    let ip4 = if chains.is_empty() {
+        REMOVAL_IP4.to_string()
+    } else {
+        format!(
+            "table ip plexus\ndelete table ip plexus\ntable ip plexus {{\n{}}}\n",
+            chains.concat()
+        )
     };
-    format!(
-        "table ip plexus\ndelete table ip plexus\ntable ip plexus {{\n{}}}\n{ip6}",
-        chains.concat()
-    )
+    let ip6 = if chains6.is_empty() {
+        REMOVAL_IP6.to_string()
+    } else {
+        format!(
+            "table ip6 plexus\ndelete table ip6 plexus\ntable ip6 plexus {{\n{}}}\n",
+            chains6.concat()
+        )
+    };
+    format!("{ip4}{ip6}")
 }
+
+/// Removes the `ip plexus` table; harmless if absent.
+const REMOVAL_IP4: &str = "table ip plexus\ndelete table ip plexus\n";
 
 /// Removes the `ip6 plexus` table; harmless if absent.
 const REMOVAL_IP6: &str = "table ip6 plexus\ndelete table ip6 plexus\n";
@@ -141,7 +165,7 @@ mod tests {
         let both = ruleset(&Rules {
             cluster,
             nodeports: true,
-            overlay: None,
+            ..Rules::default()
         });
         assert!(both.contains(
             "meta l4proto { tcp, udp } meta mark & 0x00400000 == 0x00400000 masquerade to :32768-65535"
@@ -156,12 +180,41 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_pod_traffic_leaving_the_cluster_is_masqueraded() {
+        let cluster = "10.244.0.0/16".parse().ok();
+        let cluster6 = "fd00:10:244::/56".parse().ok();
+        let rules = ruleset(&Rules {
+            cluster,
+            cluster6,
+            ..Rules::default()
+        });
+        assert!(rules.contains("ip saddr 10.244.0.0/16 ip daddr != 10.244.0.0/16 masquerade"));
+        assert!(rules.ends_with(
+            "table ip6 plexus\ndelete table ip6 plexus\ntable ip6 plexus {\n\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tip6 saddr fd00:10:244::/56 ip6 daddr != fd00:10:244::/56 masquerade\n\t}\n}\n"
+        ), "{rules}");
+        // With Geneve the IPv6 table holds both chains.
+        let geneve = ruleset(&Rules {
+            cluster,
+            cluster6,
+            overlay: Some((6081, vec![Ipv4Addr::new(172, 18, 0, 3)])),
+            ..Rules::default()
+        });
+        let ip6 = &geneve[geneve.find("table ip6 plexus {").unwrap()..];
+        assert!(
+            ip6.contains("ip6 saddr fd00:10:244::/56 ip6 daddr != fd00:10:244::/56 masquerade")
+        );
+        assert!(ip6.contains("\t\tudp dport 6081 drop\n"), "{geneve}");
+        // Without masquerade (and so without either cluster CIDR) or Geneve, both tables go.
+        assert_eq!(ruleset(&Rules::default()), REMOVAL);
+    }
+
+    #[test]
     fn geneve_is_accepted_only_from_nodes() {
         let nodes = vec![Ipv4Addr::new(172, 18, 0, 3), Ipv4Addr::new(172, 18, 0, 4)];
         let rules = ruleset(&Rules {
             cluster: "10.244.0.0/16".parse().ok(),
-            nodeports: false,
-            overlay: Some((6081, nodes)),
+            overlay: Some((6081, nodes.clone())),
+            ..Rules::default()
         });
         assert!(rules.contains("type filter hook input priority filter; policy accept;"));
         assert!(rules.contains("udp dport 6081 ip saddr != { 172.18.0.3, 172.18.0.4 } drop"));

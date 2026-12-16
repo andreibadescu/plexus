@@ -1,18 +1,19 @@
 //! The Geneve overlay: pod traffic to other nodes travels in UDP between the nodes' addresses,
 //! for networks that do not carry pod addresses.
 //!
-//! One device in collect-metadata mode carries IPv4 directly (no inner Ethernet header, so no
+//! One device in collect-metadata mode carries IPv4 and IPv6 directly (no inner Ethernet header, so no
 //! MACs and no neighbour entries). Each route to another node's pod CIDR names that node's
 //! address as tunnel destination (`routes.rs`), and the kernel hands it to the device with
-//! every packet. The device holds the first host of the node's pod CIDR, so replies to the
-//! node's own traffic come back through the overlay.
+//! every packet; the outer header is always IPv4, between the nodes' IPv4 addresses. The
+//! device holds the first host of the node's pod CIDR, and of its IPv6 pod CIDR in a
+//! dual-stack cluster, so replies to the node's own traffic come back through the overlay.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Context, bail};
 use futures::TryStreamExt;
-use ipnet::Ipv4Net;
-use rtnetlink::packet_route::address::AddressAttribute;
+use ipnet::{Ipv4Net, Ipv6Net};
+use rtnetlink::packet_route::address::{AddressAttribute, AddressFlags};
 use rtnetlink::packet_route::link::{
     InfoData, InfoGeneve, InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
 };
@@ -42,12 +43,20 @@ pub struct Tunnel {
     pub local: Ipv4Addr,
     /// The device's address: the source of the node's own packets into the overlay.
     pub address: Ipv4Addr,
+    /// The device's IPv6 address, in a dual-stack cluster.
+    pub address6: Option<Ipv6Addr>,
 }
 
 /// The node-side address: the first host of the pod CIDR, which IPAM never hands out.
 #[must_use]
 pub fn address(pod_cidr: Ipv4Net) -> Ipv4Addr {
     Ipv4Addr::from(u32::from(pod_cidr.network()).saturating_add(1))
+}
+
+/// The node-side IPv6 address: the first host of the IPv6 pod CIDR, which IPAM never hands out.
+#[must_use]
+pub fn address6(pod_cidr6: Ipv6Net) -> Ipv6Addr {
+    Ipv6Addr::from(u128::from(pod_cidr6.network()).saturating_add(1))
 }
 
 /// The pod MTU that leaves room for the overlay on an interface with `underlay` MTU.
@@ -168,8 +177,8 @@ pub async fn underlay_mtu(handle: &Handle, ip: Ipv4Addr) -> anyhow::Result<u32> 
         .with_context(|| format!("the interface holding {ip} reports no MTU"))
 }
 
-/// Makes the overlay device exist for `port`, up, with MTU `mtu` and `address` as its only
-/// address, and returns its index. A device of that name that differs is replaced.
+/// Makes the overlay device exist for `port`, up, with MTU `mtu` and `address` (and
+/// `address6`) as its only addresses, and returns its index. A device of that name that differs is replaced.
 ///
 /// # Errors
 ///
@@ -179,6 +188,7 @@ pub async fn ensure(
     port: u16,
     mtu: u32,
     address: Ipv4Addr,
+    address6: Option<Ipv6Addr>,
 ) -> anyhow::Result<u32> {
     let mut link = find(handle, DEVICE).await?;
     if let Some(existing) = link.as_ref().filter(|l| !is_overlay(l, port)) {
@@ -215,11 +225,11 @@ pub async fn ensure(
             .await?
             .with_context(|| format!("{DEVICE} is missing after it was created"))?
     };
-    settle(handle, &link, mtu, address).await
+    settle(handle, &link, mtu, address, address6).await
 }
 
-/// Brings `link`, a device the agent made, up with MTU `mtu` and `address` as its only
-/// address, and returns its index.
+/// Brings `link`, a device the agent made, up with MTU `mtu` and `address`, and in a
+/// dual-stack cluster `address6`, as its only addresses, and returns its index.
 ///
 /// # Errors
 ///
@@ -229,6 +239,7 @@ pub(crate) async fn settle(
     link: &LinkMessage,
     mtu: u32,
     address: Ipv4Addr,
+    address6: Option<Ipv6Addr>,
 ) -> anyhow::Result<u32> {
     let device = name(link).unwrap_or("the overlay device").to_string();
     let index = link.header.index;
@@ -240,7 +251,10 @@ pub(crate) async fn settle(
             .await
             .with_context(|| format!("setting the MTU of {device} and bringing it up"))?;
     }
-    let mut present = false;
+    let wanted: Vec<(IpAddr, u8)> = std::iter::once((IpAddr::V4(address), 32))
+        .chain(address6.map(|a| (IpAddr::V6(a), 128)))
+        .collect();
+    let mut present = Vec::new();
     let mut others = Vec::new();
     let mut addresses = handle
         .address()
@@ -248,15 +262,15 @@ pub(crate) async fn settle(
         .set_link_index_filter(index)
         .execute();
     while let Some(message) = addresses.try_next().await.context("listing addresses")? {
-        let mine = message.header.prefix_len == 32
-            && message
-                .attributes
-                .iter()
-                .any(|a| matches!(a, AddressAttribute::Address(IpAddr::V4(a)) if *a == address));
-        if mine {
-            present = true;
-        } else {
-            others.push(message);
+        let mine = message.attributes.iter().find_map(|a| match a {
+            AddressAttribute::Address(ip) if wanted.contains(&(*ip, message.header.prefix_len)) => {
+                Some(*ip)
+            }
+            _ => None,
+        });
+        match mine {
+            Some(ip) => present.push(ip),
+            None => others.push(message),
         }
     }
     for other in others {
@@ -267,13 +281,17 @@ pub(crate) async fn settle(
             .await
             .with_context(|| format!("removing another address from {device}"))?;
     }
-    if !present {
-        handle
-            .address()
-            .add(index, IpAddr::V4(address), 32)
-            .execute()
+    for (ip, prefix) in wanted.into_iter().filter(|(ip, _)| !present.contains(ip)) {
+        let mut add = handle.address().add(index, ip, prefix);
+        if ip.is_ipv6() {
+            // The agent alone hands out the address: nothing to detect, and no wait for it.
+            add.message_mut()
+                .attributes
+                .push(AddressAttribute::Flags(AddressFlags::Nodad));
+        }
+        add.execute()
             .await
-            .with_context(|| format!("adding {address}/32 to {device}"))?;
+            .with_context(|| format!("adding {ip}/{prefix} to {device}"))?;
     }
     Ok(index)
 }
@@ -329,6 +347,10 @@ mod tests {
         assert_eq!(
             address("10.244.4.0/23".parse().unwrap()),
             Ipv4Addr::new(10, 244, 4, 1)
+        );
+        assert_eq!(
+            address6("fd00:10:244:1::/64".parse().unwrap()),
+            "fd00:10:244:1::1".parse::<Ipv6Addr>().unwrap()
         );
         assert_eq!(inner_mtu(1500), 1464);
         assert_eq!(inner_mtu(9001), 8965);

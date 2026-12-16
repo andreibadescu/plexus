@@ -47,9 +47,9 @@ plexus-worker         172.18.0.9:179  64512  established  2m   10.244.1.0/24,198
 
 | Command | Shows |
 | --- | --- |
-| `plexus status` | Every node's agent. Exits 1 if any node has no ready agent or its routes haven't synced successfully, so scripts and CI can use it. |
-| `plexus endpoints [NAMESPACE]` | Pods with their address, node and the host side of their veth (`ip link show <interface>` on the node). |
-| `plexus routes` | The routes each node keeps to the other nodes' pod CIDRs, and how they get there: `native` via the other node's address, `geneve` through the overlay with that address as tunnel destination, or `wireguard` encrypted to it. |
+| `plexus status` | Every node's agent, with both pod CIDRs of a dual-stack node (`10.244.0.0/24,fd00:10:244::/64`). Exits 1 if any node has no ready agent or its routes haven't synced successfully, so scripts and CI can use it. |
+| `plexus endpoints [NAMESPACE]` | Pods with their address, node and the host side of their veth (`ip link show <interface>` on the node). In a dual-stack cluster an `IPV6` column (`ip6` in JSON) holds each pod's IPv6 address. |
+| `plexus routes` | The routes each node keeps to the other nodes' pod CIDRs, of both families in a dual-stack cluster, and how they get there: `native` via the other node's address, `geneve` through the overlay with that address as tunnel destination, or `wireguard` encrypted to it. |
 | `plexus bgp` | Each node's BGP sessions, one row per peer chosen for the node: the peer, its AS, the state and for how long, the prefixes announced (the pod CIDR and Service addresses; the table shows the first three and how many more, `-o json` all) and the last error. Exits 1 unless every session is established; says so when no agent speaks BGP, or when agents do but no node has a peer chosen. |
 | `plexus observe [NAMESPACE[/POD]]` | Recent flows on every node, newest last, or new ones with `--follow`. See [Flows](#flows). |
 | `plexus version` | The CLI's version and every agent's (`--client` for the CLI's only). |

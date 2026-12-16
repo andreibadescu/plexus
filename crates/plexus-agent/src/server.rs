@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use plexus_api::{
-    Attachment, ErrorKind, GATEWAY, Inventory, MAX_MESSAGE, NodeRoute, ObserveMessage, Request,
-    Response, RouteSync,
+    Attachment, ErrorKind, GATEWAY, GATEWAY6, Inventory, Lease, MAX_MESSAGE, NodeRoute,
+    ObserveMessage, Request, Response, RouteSync,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -353,6 +353,7 @@ fn status(shared: &Shared, pool: &Pool) -> Response {
         ),
         None => Response::Ready {
             pod_cidr: pool.cidr(),
+            pod_cidr6: pool.cidr6(),
         },
     }
 }
@@ -361,15 +362,20 @@ async fn answer(shared: &Shared, request: Request) -> Response {
     let mut pool = shared.pool.lock().await;
     match request {
         Request::Status => status(shared, &pool),
-        Request::Lookup { attachment } => Response::Found {
-            ip: pool.lookup(&attachment),
-        },
+        Request::Lookup { attachment } => {
+            let lease = pool.lookup(&attachment);
+            Response::Found {
+                ip: lease.map(|l| l.ip),
+                ip6: lease.and_then(|l| l.ip6),
+            }
+        }
         Request::Inventory => {
             let routes = shared.routes.lock().map_or_default(|r| r.clone());
             Response::Inventory(Box::new(Inventory {
                 node: shared.about.node.clone(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 pod_cidr: pool.cidr(),
+                pod_cidr6: pool.cidr6(),
                 capacity: pool.capacity(),
                 leases: pool.leases(),
                 routes: routes.routes,
@@ -404,34 +410,28 @@ async fn answer(shared: &Shared, request: Request) -> Response {
                     "network policy is on, and CNI_ARGS lacks K8S_POD_NAMESPACE or K8S_POD_NAME to find the pod's policies",
                 );
             }
-            if let Some(ip) = pool.lookup(&attachment) {
-                return Response::Allocated {
-                    ip,
-                    gateway: GATEWAY,
-                };
+            if let Some(lease) = pool.lookup(&attachment) {
+                return allocated(lease);
             }
             let before = pool.clone();
             match pool.allocate(&attachment, &pod) {
-                Ok(ip) => {
+                Ok(lease) => {
                     if let Err(response) = persist(shared, &mut pool, before) {
                         return response;
                     }
-                    info!(%ip, namespace = %pod.namespace, pod = %pod.name, container = %attachment.container_id, "allocated");
-                    Response::Allocated {
-                        ip,
-                        gateway: GATEWAY,
-                    }
+                    info!(ip = %lease.ip, ip6 = ?lease.ip6, namespace = %pod.namespace, pod = %pod.name, container = %attachment.container_id, "allocated");
+                    allocated(&lease)
                 }
                 Err(e) => error(ErrorKind::Exhausted, e.to_string()),
             }
         }
         Request::Release { attachment } => {
             let before = pool.clone();
-            if let Some(ip) = pool.release(&attachment) {
+            if let Some(lease) = pool.release(&attachment) {
                 if let Err(response) = persist(shared, &mut pool, before) {
                     return response;
                 }
-                info!(%ip, container = %attachment.container_id, "released");
+                info!(ip = %lease.ip, ip6 = ?lease.ip6, container = %attachment.container_id, "released");
             }
             Response::Released
         }
@@ -450,6 +450,16 @@ async fn answer(shared: &Shared, request: Request) -> Response {
             }
             Response::Collected { released }
         }
+    }
+}
+
+/// The answer to an allocation: the lease's addresses and their gateways.
+fn allocated(lease: &Lease) -> Response {
+    Response::Allocated {
+        ip: lease.ip,
+        gateway: GATEWAY,
+        ip6: lease.ip6,
+        gateway6: lease.ip6.map(|_| GATEWAY6),
     }
 }
 
@@ -490,7 +500,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Shared {
-            pool: Mutex::new(Pool::new(cidr.parse().unwrap())),
+            // "IPV4,IPV6" for a dual-stack node.
+            pool: Mutex::new(match cidr.split_once(',') {
+                Some((v4, v6)) => Pool::new(v4.parse().unwrap(), Some(v6.parse().unwrap())),
+                None => Pool::new(cidr.parse().unwrap(), None),
+            }),
             state_file: dir.join("ipam.json"),
             metrics: Arc::new(Metrics::register(&mut Registry::default())),
             about: About {
@@ -525,12 +539,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dual_stack_answers_carry_both_families() {
+        let s = shared("dual", "10.244.1.0/24,fd00:10:244:1::/64");
+        let allocated = Response::Allocated {
+            ip: "10.244.1.2".parse().unwrap(),
+            gateway: GATEWAY,
+            ip6: Some("fd00:10:244:1::2".parse().unwrap()),
+            gateway6: Some(GATEWAY6),
+        };
+        assert_eq!(handle(&s, allocate("a")).await, allocated);
+        assert_eq!(handle(&s, allocate("a")).await, allocated);
+        let saved = std::fs::read_to_string(&s.state_file).unwrap();
+        assert!(saved.contains("fd00:10:244:1::2"), "{saved}");
+        assert_eq!(
+            handle(
+                &s,
+                Request::Lookup {
+                    attachment: att("a")
+                }
+            )
+            .await,
+            Response::Found {
+                ip: Some("10.244.1.2".parse().unwrap()),
+                ip6: Some("fd00:10:244:1::2".parse().unwrap()),
+            }
+        );
+        assert_eq!(
+            handle(&s, Request::Status).await,
+            Response::Ready {
+                pod_cidr: "10.244.1.0/24".parse().unwrap(),
+                pod_cidr6: Some("fd00:10:244:1::/64".parse().unwrap()),
+            }
+        );
+        let Response::Inventory(inventory) = handle(&s, Request::Inventory).await else {
+            panic!("no inventory");
+        };
+        assert_eq!(
+            inventory.pod_cidr6,
+            Some("fd00:10:244:1::/64".parse().unwrap())
+        );
+        assert_eq!(
+            inventory.leases[0].ip6,
+            Some("fd00:10:244:1::2".parse().unwrap())
+        );
+        handle(
+            &s,
+            Request::Release {
+                attachment: att("a"),
+            },
+        )
+        .await;
+        assert_eq!(
+            handle(
+                &s,
+                Request::Lookup {
+                    attachment: att("a")
+                }
+            )
+            .await,
+            Response::Found {
+                ip: None,
+                ip6: None
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn allocate_saves_and_release_frees() {
         let s = shared("alloc", "10.244.1.0/24");
-        let Response::Allocated { ip, gateway } = handle(&s, allocate("a")).await else {
+        let Response::Allocated {
+            ip, gateway, ip6, ..
+        } = handle(&s, allocate("a")).await
+        else {
             panic!("not allocated")
         };
         assert_eq!(gateway, GATEWAY);
+        assert_eq!(ip6, None);
         let saved = std::fs::read_to_string(&s.state_file).unwrap();
         assert!(saved.contains(&ip.to_string()));
         assert_eq!(
@@ -551,7 +635,10 @@ mod tests {
                 }
             )
             .await,
-            Response::Found { ip: None }
+            Response::Found {
+                ip: None,
+                ip6: None
+            }
         );
         assert_eq!(
             handle(

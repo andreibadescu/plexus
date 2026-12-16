@@ -267,6 +267,49 @@ deleted and the node registers again with a new one. Drain the node first, so th
 agent frees its pods' addresses, then restart the agent: one that finds leases from the old
 CIDR refuses to start, as above.
 
+## Dual stack
+
+With an IPv6 CIDR in `clusterCIDR`, every pod also gets an IPv6 address from its node's IPv6
+pod CIDR (the second CIDR in the node's `spec.podCIDRs`), and everything above is repeated
+for IPv6:
+
+```text
+ pod netns                       node (host netns)
+ eth0 fd00:10:244:1::5/128       plx3fa9c2e81d04 (no address)
+ default via fe80::1        ───► fd00:10:244:1::5/128 dev plx… proto 113
+ neigh fe80::1 = MAC of plx…     neigh fd00:10:244:1::5 = MAC of eth0
+                                 fd00:10:244:2::/64 via fc00::4 proto 112 ──► other node
+                                 unreachable fd00:10:244:1::/64 proto 112
+                                 nftables table ip6 plexus: masquerade fd00:10:244::/56 → outside
+```
+
+- **One lease, two addresses.** The agent hands out both from one request and saves them in
+  one lease, so a pod never holds one family without the other; if the IPv6 range is full
+  the IPv4 address is given back. Of the IPv6 range, the network address and the first host
+  are never handed out. A pod started before its node had an IPv6 pod CIDR keeps its IPv4
+  address alone until it is recreated.
+- **The same wiring.** The pod holds its IPv6 address as a /128 without duplicate address
+  detection, and its default gateway is the link-local `fe80::1`, answered by a permanent
+  neighbour entry like `169.254.1.1`. The host also keeps a permanent neighbour entry for the
+  pod's address, so neither side waits for neighbour discovery.
+- **Routes between nodes.** Natively, each other node's IPv6 pod CIDR goes via its IPv6
+  `InternalIP`; a node without one gets no IPv6 route. The Geneve and WireGuard devices carry
+  IPv6 too, still between the nodes' IPv4 addresses: the IPv6 route into the overlay has
+  the node's IPv4 address as tunnel destination, and WireGuard allows each peer its IPv6 pod
+  CIDR as well, so its per-peer source check covers IPv6. Both devices hold the first host of
+  the node's IPv6 pod CIDR as the source of the node's own IPv6 packets.
+- **Masquerade.** The `ip6 plexus` table masquerades IPv6 pod traffic leaving the IPv6
+  cluster CIDR, as `ip plexus` does for IPv4.
+- **IPv4 only, for now:** network policy, the flow observer, plexus' Service balancing and
+  BGP. An agent with an IPv6 cluster CIDR refuses to start with `policy.enabled` or
+  `services.enabled`, since a policy or a Service would hold for IPv4 and not for IPv6;
+  kube-proxy balances Services of both families. The flow observer shows IPv4 flows, and BGP
+  announces the IPv4 prefixes.
+
+IPv6 forwarding must be on (`net.ipv6.conf.all.forwarding=1`), as dual-stack Kubernetes
+requires; the agent warns when it is off and leaves it to the node's configuration, because
+turning it on also changes how the node treats router advertisements.
+
 ## Plugin and agent
 
 The plugin derives interface names from the pod: `plx` plus 48 bits of an FNV-1a hash of
@@ -505,3 +548,4 @@ outside (see above).
 | NetworkPolicy | eBPF, node-local label identities, Service backends resolved before NAT | eBPF, cluster-wide identities, its own Service load balancing |
 | Visibility | Prometheus metrics, eBPF flow events with verdicts (`plexus observe`) | Hubble flows and metrics |
 | IPAM | per-node CIDR from Kubernetes | several modes |
+| IP families | IPv4, or dual stack with IPv4-only policy, flows, Services and BGP | IPv4, IPv6 and dual stack throughout |
