@@ -76,6 +76,7 @@ packet.
 #### Scenario: A pod cannot send router advertisements or redirects
 
 - **WHEN** no policy isolates client-a in the dual-stack cluster and it sends a router
-  advertisement and a redirect from a link-local address with hop limit 255
+  advertisement and a redirect with hop limit 255 from its own IPv6 address, which the
+  source check lets through
 - **THEN** both are counted as egress drops on its node and `plexus observe` shows them
   dropped

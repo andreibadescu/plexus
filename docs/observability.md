@@ -121,6 +121,8 @@ event, within milliseconds of the packet.
 IPv6 flows show the same way; an IPv6 address without a pod is written in brackets before
 its port (`[fd00:10:244:1::5]:8080`), and `--protocol icmpv6` selects ICMPv6. IPv6 neighbour
 discovery and multicast listener messages within the link are not shown, as ARP is not.
+Neighbour discovery with a hop limit other than 255, multicast listener messages with one
+other than 1, and router advertisements and redirects from pods show as `type N code M`.
 
 What it does not show yet: traffic of host-network pods. Flows live in memory, so an
 agent restart starts with none, and the next packets of existing connections show up as new

@@ -365,15 +365,18 @@ until the datapath runs with every policy written.
   payload length, not the frame, which can carry padding), IPv6 packets whose transport
   header it does not find within six extension headers, and packets the pod sends from
   another address than its own of that family. It passes packets that match `CONNTRACK`
-  (replies and later packets of an allowed connection, and ICMP or ICMPv6 errors about one)
+  (replies and later packets of an allowed connection, and ICMP or ICMPv6 errors about one,
+  addressed to the source of the packet they quote, whose header is of their own version)
   and traffic to and from the node, and otherwise looks up the peer's identities in
   `POLICY`: its pod or Service identity, its prefix and "any". `POLICY` is a
   longest-prefix-match trie whose keys end with the protocol and the port in network order,
   so one entry covers every protocol, every port of one, or an aligned block of a range. An
   allowed packet is recorded in `CONNTRACK` or `CONNTRACK6`, LRU tables of 65,536
-  connections each per node. IPv6 neighbour discovery and multicast listener messages to a
+  connections each per node. IPv6 neighbour discovery with a hop limit of 255, which proves
+  it was sent on the link, and multicast listener messages with a hop limit of 1 to a
   link-local address or group pass untouched, as ARP does: the node never forwards them, and
-  the neighbour entries between a pod and its node are permanent.
+  the neighbour entries between a pod and its node are permanent. Router advertisements and
+  redirects from a pod are dropped: a pod is never a router.
 - **Services before NAT.** Egress is decided where the pod sends, before kube-proxy rewrites
   a cluster IP, so each Service's cluster IP has an identity, one per family, allowed for a
   port when the rules allow every ready backend of that family. Ingress is decided after
@@ -410,9 +413,10 @@ until the datapath runs with every policy written.
   silent for 30 seconds, or a TCP SYN, FIN or RST the flow has not reported. Observing never
   changes a packet. Frames that still carry a VLAN tag, TCP headers shorter than 20 bytes,
   transport headers cut short by the end of the IP packet, and IPv6 neighbour discovery and
-  multicast listener messages within the link are not observed. Events dropped on a full
-  ring buffer are counted per CPU and read every second. Load-time switches turn observation
-  and enforcement on or off, and the verifier removes the code that is off.
+  multicast listener messages within the link, with their hop limits, are not observed.
+  Events dropped on a full ring buffer are counted per CPU and read every second. Load-time
+  switches turn observation and enforcement on or off, and the verifier removes the code
+  that is off.
 - **Links.** The agent loads the programs with aya and attaches them through TCX links
   (Linux 6.6+), found through netlink link events and re-listed at every resync. With policy
   off, the agent holds the links: when it stops, the kernel detaches the programs, so nothing

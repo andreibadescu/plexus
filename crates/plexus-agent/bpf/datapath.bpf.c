@@ -21,7 +21,9 @@
  * ICMPv6 packet whose header does not fit within the IP packet, and an IPv6 packet whose
  * transport header is not found within IP6_EXTENSIONS extension headers, are cut: not
  * observed, and with ENFORCE dropped. Neighbour discovery and multicast listener messages
- * addressed within the link pass untouched, as ARP does: the node never forwards them.
+ * addressed within the link, with the hop limits that keep them on it, pass untouched, as
+ * ARP does: the node never forwards them. With ENFORCE, router advertisements and redirects
+ * from a pod are dropped.
  *
  * struct flow_event is decoded field by field in crates/plexus-agent/src/flows.rs, and the
  * policy maps are written by crates/plexus-agent/src/datapath.rs. Change them together.
@@ -61,8 +63,20 @@ const volatile __u8 ENFORCE = 0;
 #define ICMP6_DEST_UNREACH 1
 #define ICMP6_PARAMPROB 4
 #define ICMP6_MLD_QUERY 130
+#define ICMP6_MLD_DONE 132
+#define ICMP6_ROUTER_SOLICIT 133
+#define ICMP6_ROUTER_ADVERT 134
+#define ICMP6_NEIGHBOUR_SOLICIT 135
+#define ICMP6_NEIGHBOUR_ADVERT 136
 #define ICMP6_REDIRECT 137
 #define ICMP6_MLD2_REPORT 143
+
+/*
+ * The hop limit neighbour discovery arrives with, which proves it was sent on the link, and
+ * the one multicast listener messages are sent with, which keeps them on it.
+ */
+#define HOP_LIMIT_ND 255
+#define HOP_LIMIT_MLD 1
 
 #define IPPROTO_SCTP_ 132
 #define IPPROTO_ICMPV6_ 58
@@ -120,7 +134,8 @@ struct packet {
 	__u8 observable;
 	/* The transport header does not fit within the IP packet, or was not found. */
 	__u8 cut;
-	__u8 pad;
+	/* IPv6 only. */
+	__u8 hop_limit;
 };
 
 /* A pod interface: its pod's IPv4 address (0 if unknown) and whether the pod is isolated. */
@@ -325,10 +340,33 @@ struct {
 } LOST SEC(".maps");
 
 /*
+ * Whether an ICMPv6 message is neighbour discovery with the hop limit 255, or a multicast
+ * listener message with the hop limit 1. Router advertisements and redirects are not: only
+ * routers send them, and a pod is never one.
+ */
+static __always_inline int link_message(__u8 type, __u8 hop_limit)
+{
+	if (type == ICMP6_ROUTER_SOLICIT || type == ICMP6_NEIGHBOUR_SOLICIT ||
+	    type == ICMP6_NEIGHBOUR_ADVERT)
+		return hop_limit == HOP_LIMIT_ND;
+	if ((type >= ICMP6_MLD_QUERY && type <= ICMP6_MLD_DONE) || type == ICMP6_MLD2_REPORT)
+		return hop_limit == HOP_LIMIT_MLD;
+	return 0;
+}
+
+/* A router advertisement or a redirect, which only routers send. */
+static __always_inline int router_message(const struct packet *p)
+{
+	return p->family == FAMILY_IPV6 && p->protocol == IPPROTO_ICMPV6_ &&
+	       (p->icmp_type == ICMP6_ROUTER_ADVERT || p->icmp_type == ICMP6_REDIRECT);
+}
+
+/*
  * Reads the transport header at p->l4. Returns 0 for a packet to pass untouched: neighbour
- * discovery and multicast listener messages addressed within the link. Marks a TCP, UDP,
- * SCTP, ICMP or ICMPv6 packet cut when its header does not fit within the IP packet, a first
- * fragment too short for it included: its ports cannot be read, and receivers discard it.
+ * discovery and multicast listener messages addressed within the link, with their hop
+ * limits (link_message). Marks a TCP, UDP, SCTP, ICMP or ICMPv6 packet cut when its header
+ * does not fit within the IP packet, a first fragment too short for it included: its ports
+ * cannot be read, and receivers discard it.
  */
 static __always_inline int transport(struct __sk_buff *skb, struct packet *p)
 {
@@ -373,9 +411,7 @@ static __always_inline int transport(struct __sk_buff *skb, struct packet *p)
 			goto cut;
 		p->icmp_type = header[0];
 		p->icmp_code = header[1];
-		if (p->protocol == IPPROTO_ICMPV6_ &&
-		    ((header[0] >= ICMP6_MLD_QUERY && header[0] <= ICMP6_REDIRECT) ||
-		     header[0] == ICMP6_MLD2_REPORT)) {
+		if (p->protocol == IPPROTO_ICMPV6_ && link_message(header[0], p->hop_limit)) {
 			/* To a link-local address or a link-local multicast group. */
 			__u32 first = bpf_ntohl(p->daddr[0]);
 
@@ -447,6 +483,7 @@ static __always_inline int parse6(struct __sk_buff *skb, struct packet *p, struc
 	p->family = FAMILY_IPV6;
 	__builtin_memcpy(p->saddr, &ip6->saddr, sizeof(p->saddr));
 	__builtin_memcpy(p->daddr, &ip6->daddr, sizeof(p->daddr));
+	p->hop_limit = ip6->hop_limit;
 	p->observable = 1;
 
 	__u32 payload = bpf_ntohs(ip6->payload_len);
@@ -584,7 +621,10 @@ static __always_inline void ct_record(const struct packet *p, __u64 now)
 
 /*
  * Whether an ICMP error is about a connection allowed at this interface: it carries the IP
- * header and the first 8 bytes of the packet it reports.
+ * header and the first 8 bytes of the packet it reports. Only that packet's source gets an
+ * error about it, so an error addressed elsewhere, which would let a pod reach a peer its
+ * policies refuse by quoting a connection they allow, is judged as a new packet, and so is
+ * one quoting a header of another IP version.
  */
 static __always_inline int ct_related4(struct __sk_buff *skb, const struct packet *p, __u64 now)
 {
@@ -597,7 +637,8 @@ static __always_inline int ct_related4(struct __sk_buff *skb, const struct packe
 		return 0;
 	/* Like the packet's own headers, the reported packet must lie within the IPv4 packet. */
 	if (p->l4 + 8 + sizeof(inner) > p->end ||
-	    bpf_skb_load_bytes(skb, p->l4 + 8, &inner, sizeof(inner)) < 0 || inner.ihl < 5)
+	    bpf_skb_load_bytes(skb, p->l4 + 8, &inner, sizeof(inner)) < 0 || inner.ihl < 5 ||
+	    inner.version != 4 || inner.saddr != p->daddr[0])
 		return 0;
 	__u16 sport = 0, dport = 0;
 
@@ -633,7 +674,12 @@ static __always_inline int ct_related6(struct __sk_buff *skb, const struct packe
 	    p->icmp_type > ICMP6_PARAMPROB)
 		return 0;
 	if (p->l4 + 8 + sizeof(inner) > p->end ||
-	    bpf_skb_load_bytes(skb, p->l4 + 8, &inner, sizeof(inner)) < 0)
+	    bpf_skb_load_bytes(skb, p->l4 + 8, &inner, sizeof(inner)) < 0 || inner.version != 6)
+		return 0;
+	if (inner.saddr.in6_u.u6_addr32[0] != p->daddr[0] ||
+	    inner.saddr.in6_u.u6_addr32[1] != p->daddr[1] ||
+	    inner.saddr.in6_u.u6_addr32[2] != p->daddr[2] ||
+	    inner.saddr.in6_u.u6_addr32[3] != p->daddr[3])
 		return 0;
 	__u16 sport = 0, dport = 0;
 
@@ -744,6 +790,9 @@ static __always_inline int decide(struct __sk_buff *skb, const struct packet *p,
 
 	/* A pod sends only with its own address, so nobody can borrow another's identity. */
 	if (direction == FROM_POD && !own_source(p, own))
+		return 0;
+	/* Nor does it send router messages, whatever its policies allow. */
+	if (direction == FROM_POD && router_message(p))
 		return 0;
 	if (ct_known(p->ifindex, p->family, p->saddr, p->daddr, p->sport, p->dport, p->protocol,
 		     now))

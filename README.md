@@ -55,9 +55,9 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
   kube-proxy: 105 checks, from "pods on different nodes connect" to "policy holds while the
   agent is away" and pods across a network that drops their addresses, over Geneve and
   WireGuard, with nothing readable on the wire, and pods and Services reached from an FRR
-  router that learned their routes over BGP. Then 21 more in a dual-stack cluster: IPv6
+  router that learned their routes over BGP. Then 25 more in a dual-stack cluster: IPv6
   between pods natively, over Geneve and in WireGuard, IPv6 Services and masquerade, and
-  network policy, spoofed sources and flows over IPv6.
+  network policy, spoofed sources, crafted ICMPv6 and flows over IPv6.
 
 ## How it works
 

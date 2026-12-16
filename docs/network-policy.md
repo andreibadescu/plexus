@@ -22,11 +22,17 @@ pod's interface. It is on by default (`policy.enabled`, see [configuration](conf
   not hide the ports: the programs step over up to six of them, and drop a packet whose
   transport header they cannot find.
 - **Replies pass.** Replies to an allowed connection, and ICMP or ICMPv6 errors about it,
-  pass in both directions whatever the other side's policies.
+  pass in both directions whatever the other side's policies. An error is about a
+  connection only when it goes to the source of the packet it quotes, so a pod cannot reach
+  a peer its policies refuse by quoting a connection they allow, and only when the quoted
+  header is of the error's own IP version. Other errors are judged as new packets.
 - **Pods keep their own addresses.** A pod's packets with a source other than its own
   address of that family are dropped, and IPv6 from a pod without an IPv6 address (one
-  started before its node had an IPv6 pod CIDR) too. IPv6 neighbour discovery and multicast
-  listener messages addressed within the link pass, as ARP does.
+  started before its node had an IPv6 pod CIDR) too. IPv6 neighbour discovery with a hop
+  limit of 255 and multicast listener messages with a hop limit of 1, addressed within the
+  link, pass, as ARP does; with other hop limits they are judged as any ICMPv6 packet.
+- **Pods are not routers.** Router advertisements and redirects a pod sends are dropped
+  whatever its policies allow; those sent to a pod are judged as any ICMPv6 packet.
 - **The pod's node** can always reach the pod and be reached from it, so kubelet probes work
   under any policy.
 - **Services.** An egress rule judges a connection to a Service's cluster IP by its backends:

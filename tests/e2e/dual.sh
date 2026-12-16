@@ -392,6 +392,73 @@ spoof_seen() {
 retry 20 spoof_seen || fail "A pod cannot send with another pod's IPv6 address" "no dropped SYN from server-b's IPv6 address on $cp: $(flows6 40110)"
 pass "A pod cannot send with another pod's IPv6 address" "a SYN with source [$sb6]:40110 sent from client-a's eth0: $(echo "$spoof_row" | awk '{ print $1, $2, $3, "->", $4, $5 }')"
 
+# ICMPv6 control messages and ICMP errors, crafted on the host side of client-a's veth as
+# above or from its eth0.
+drops_out() { metric "$1" 'plexus_policy_drops_total{direction="egress"}'; }
+# icmp_flows: the ICMP and ICMPv6 flows plexus observe shows, one per line:
+# NODE DIRECTION SOURCE-IP DESTINATION-IP VERDICT TYPE
+icmp_flows() {
+    plexus -o json observe --last 1000 2>/dev/null | python3 -c '
+import json, sys
+for f in json.load(sys.stdin):
+    if f.get("icmp"):
+        print(f["node"], f["direction"], f["source"]["ip"], f["destination"]["ip"], f["verdict"], f["icmp"][0])
+'
+}
+router_before=$(drops_out "$cp")
+in_pod client-a "$cp" python3 "$dir/tests/e2e/frames.py" eth0 router6 255 "$ca6" >/dev/null
+routers_seen() {
+    router_rows=$(icmp_flows | grep -E "^$cp egress $ca6 (ff02::1 dropped 134|fe80::1 dropped 137)\$" | sort -u)
+    [ "$(echo "$router_rows" | grep -c .)" = 2 ]
+}
+retry 20 routers_seen || fail "A pod cannot send router advertisements or redirects" "no dropped router advertisement and redirect from [$ca6] on $cp: $(icmp_flows | grep " $ca6 ")"
+sleep 2 # the counters are read every second
+router_after=$(drops_out "$cp")
+[ "$router_after" = $((${router_before:-0} + 2)) ] || fail "A pod cannot send router advertisements or redirects" "egress drops on $cp $router_before -> $router_after"
+pass "A pod cannot send router advertisements or redirects" "no policy isolates client-a: its router advertisement to ff02::1 and redirect to fe80::1, from its own [$ca6] with hop limit 255, raised egress drops on $cp $router_before -> $router_after; plexus observe: $(echo "$router_rows" | awk '{ print $3, "->", $4, $5, "type", $6 }' | paste -sd ';' -)"
+
+ca4=$(pod_ip4 client-a)
+policy client-icmp '  podSelector: {matchLabels: {app: client-a}}
+  policyTypes: [Ingress, Egress]
+  egress: [{to: [{podSelector: {matchLabels: {app: server-b}}}]}]'
+if ! retry 30 isolated "$cp" ingress 1 || ! retry 30 isolated "$cp" egress 1; then
+    fail "Neighbour discovery passes only with its hop limit" "client-a is not isolated both ways on $cp"
+fi
+nd_before=$(drops_in "$cp")
+nd_frames=$(dropped_there ns6 255)$(dropped_there mld6 1)$(dropped_there ns6 64)$(dropped_there mld6 64)
+sleep 2
+nd_after=$(drops_in "$cp")
+if [ "$nd_frames" != 0011 ] || [ "$nd_after" != $((${nd_before:-0} + 2)) ]; then
+    fail "Neighbour discovery passes only with its hop limit" "dropped at the hook (solicitation 255, report 1, solicitation 64, report 64): $nd_frames; ingress drops on $cp $nd_before -> $nd_after"
+fi
+pass "Neighbour discovery passes only with its hop limit" "client-a allows no ingress: on $ca_if ($cp) a neighbour solicitation with hop limit 255 and a multicast listener report with hop limit 1 passed; the same with hop limit 64 failed to send (ENOBUFS), ingress drops $nd_before -> $nd_after"
+
+# client-a sends UDP datagrams to server-b, which its egress allows, then errors quoting
+# server-b's answer to them: to server-a, which it may not reach, and to server-b.
+in_pod client-a "$cp" python3 "$dir/tests/e2e/frames.py" - datagram 40320 "$sb4" >/dev/null
+in_pod client-a "$cp" python3 "$dir/tests/e2e/frames.py" - datagram 40321 "$sb6" >/dev/null
+quote_from_a() { in_pod client-a "$cp" python3 "$dir/tests/e2e/frames.py" eth0 quote "$@" >/dev/null; }
+quote_from_a 40320 "$ca4" "$sa4" "$sb4" "$ca4"
+quote_from_a 40320 "$ca4" "$sb4" "$sb4" "$ca4"
+quote_from_a 40321 "$ca6" "$sa6" "$sb6" "$ca6"
+quote_from_a 40321 "$ca6" "$sb6" "$sb6" "$ca6"
+errors_seen() {
+    error_rows=$(icmp_flows | grep -E "^$cp egress ($ca4 $sa4 dropped 3|$ca4 $sb4 forwarded 3|$ca6 $sa6 dropped 1|$ca6 $sb6 forwarded 1)\$" | sort -u)
+    [ "$(echo "$error_rows" | grep -c .)" = 4 ]
+}
+retry 20 errors_seen || fail "Errors reach only the source of the packet they quote" "port-unreachable errors from client-a quoting server-b's answer: $(icmp_flows | grep "^$cp egress \($ca4\|$ca6\) ")"
+pass "Errors reach only the source of the packet they quote" "client-a allows egress to server-b only, after UDP datagrams to $sb4:40320 and [$sb6]:40321: its port-unreachable errors quoting server-b's answer, plexus observe on $cp: $(echo "$error_rows" | awk '{ print $3, "->", $4, $5 }' | paste -sd ';' -)"
+
+# The same quotes reaching client-a's interface: its own datagram, with the other IP version
+# in the quoted header, and server-b's answer.
+quoted=$(dropped_there quote 40320 192.0.2.1 "$ca4" "$ca4" "$sb4")$(dropped_there quote 40320 192.0.2.1 "$ca4" "$ca4" "$sb4" 6)$(dropped_there quote 40320 192.0.2.1 "$ca4" "$sb4" "$ca4")
+quoted6=$(dropped_there quote 40321 2001:db8::1 "$ca6" "$ca6" "$sb6")$(dropped_there quote 40321 2001:db8::1 "$ca6" "$ca6" "$sb6" 4)$(dropped_there quote 40321 2001:db8::1 "$ca6" "$sb6" "$ca6")
+if [ "$quoted" != 011 ] || [ "$quoted6" != 011 ]; then
+    fail "Errors quoting another IP version are judged as new packets" "dropped at the hook (own datagram, other version, server-b's answer): ICMP $quoted, ICMPv6 $quoted6"
+fi
+pass "Errors quoting another IP version are judged as new packets" "client-a allows no ingress: on $ca_if ($cp) ICMP and ICMPv6 port-unreachable errors quoting its datagrams to server-b passed; quoting them with IPv6 in the IPv4 header or IPv4 in the IPv6 header, or quoting server-b's answer, they failed to send (ENOBUFS)"
+unpolicy client-icmp
+
 echo "== Geneve overlay, dual stack"
 # The test VM's bridge between the nodes drops frames with IPv6 pod addresses, as a network
 # that does not carry them would. The main cluster on the same bridge has no IPv6 pods.

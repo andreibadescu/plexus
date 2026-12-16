@@ -19,6 +19,12 @@ Usage: frames.py INTERFACE KIND PORT [COUNT]
   cut6    an IPv6 UDP packet from [2001:db8::1]:PORT whose payload length ends after 2
           bytes of its header; the frame carries the rest of the header after the packet
   laterfrag6 the SYN's second IPv6 fragment, the rest of its TCP header at offset 8
+  ns6     a neighbour solicitation for 2001:db8::2 to ff02::1:ff00:2 with hop limit PORT
+  mld6    an MLDv2 report from fe80::2 to ff02::16 behind a hop-by-hop header, hop limit PORT
+  quote   PORT SOURCE DESTINATION INNER_SOURCE INNER_DESTINATION [VERSION]: an ICMP or ICMPv6
+          port-unreachable error from SOURCE to DESTINATION quoting a UDP datagram from
+          INNER_SOURCE:PORT to INNER_DESTINATION:PORT whose IP header says VERSION (by
+          default the error's own); from a pod's eth0 too
 
 Run these as root in the node's network namespace on the host side of a pod's veth. The
 frames leave through the interface's egress hook, where the to_pod program sees them, and
@@ -30,6 +36,10 @@ Usage in a pod's network namespace:
   frames.py eth0 spoof PORT SOURCE DESTINATION
           a TCP SYN from SOURCE:PORT to DESTINATION:8080 out of the pod's interface, where
           the from_pod program sees it on the host side; IPv6 for IPv6 addresses
+  frames.py eth0 router6 HOP_LIMIT SOURCE
+          a router advertisement to ff02::1 and a redirect to fe80::1 from SOURCE
+  frames.py - datagram PORT HOST
+          one UDP datagram from PORT to HOST:PORT
   frames.py - udp PORT HOST [MESSAGE]
           sends MESSAGE (default "hostname") to HOST:PORT over UDP and prints "answered",
           "refused" (an ICMP or ICMPv6 port-unreachable error arrived) or "timeout"; HOST
@@ -77,10 +87,11 @@ def checksum(data):
 MORE_FRAGMENTS = 0x2000
 
 
-def ipv4(protocol, payload, src=SRC, dst=DST, total=None, fragment=0, ident=0):
-    """An IPv4 packet; total overrides its total length, fragment holds flags and offset."""
+def ipv4(protocol, payload, src=SRC, dst=DST, total=None, fragment=0, ident=0, version=4):
+    """An IPv4 packet; total overrides its total length, fragment holds flags and offset, and
+    version the header's version field."""
     length = 20 + len(payload) if total is None else total
-    header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, length, ident, fragment, 64, protocol, 0, src, dst)
+    header = struct.pack("!BBHHHBBH4s4s", version << 4 | 5, 0, length, ident, fragment, 64, protocol, 0, src, dst)
     return header[:10] + struct.pack("!H", checksum(header)) + header[12:] + payload
 
 
@@ -89,15 +100,69 @@ DST6 = socket.inet_pton(socket.AF_INET6, "2001:db8::2")
 HOP_BY_HOP, DESTINATION_OPTIONS, FRAGMENT6 = 0, 60, 44
 
 
-def ipv6(next_header, payload, src=SRC6, dst=DST6, length=None):
-    """An IPv6 packet; length overrides its payload length."""
+def ipv6(next_header, payload, src=SRC6, dst=DST6, length=None, hop_limit=64, version=6):
+    """An IPv6 packet; length overrides its payload length, and version the header's version
+    field."""
     length = len(payload) if length is None else length
-    return struct.pack("!IHBB16s16s", 0x60000000, length, next_header, 64, src, dst) + payload
+    return struct.pack("!IHBB16s16s", version << 28, length, next_header, hop_limit, src, dst) + payload
 
 
 def options(next_header):
     """An 8-byte hop-by-hop or destination options header: one PadN option."""
     return struct.pack("!BBBB4x", next_header, 0, 1, 4)
+
+
+ICMP, ICMPV6 = 1, 58
+ALL_NODES = socket.inet_pton(socket.AF_INET6, "ff02::1")
+ROUTER = socket.inet_pton(socket.AF_INET6, "fe80::1")
+
+
+def address(text):
+    return socket.inet_pton(family(text), text)
+
+
+def neighbour_solicitation(hop_limit):
+    """A neighbour solicitation for 2001:db8::2 to its solicited-node group."""
+    group = socket.inet_pton(socket.AF_INET6, "ff02::1:ff00:2")
+    message = struct.pack("!BBH4x16s", 135, 0, 0, DST6)
+    return ipv6(ICMPV6, message, dst=group, hop_limit=hop_limit)
+
+
+def listener_report(hop_limit):
+    """An MLDv2 report from fe80::2 to ff02::16, without records, behind a hop-by-hop header."""
+    group = socket.inet_pton(socket.AF_INET6, "ff02::16")
+    message = struct.pack("!BBH2xH", 143, 0, 0, 0)
+    src = socket.inet_pton(socket.AF_INET6, "fe80::2")
+    return ipv6(HOP_BY_HOP, options(ICMPV6) + message, src=src, dst=group, hop_limit=hop_limit)
+
+
+def router_messages(hop_limit, src):
+    """A router advertisement to ff02::1 and a redirect to fe80::1, both from src."""
+    advert = struct.pack("!BBHBBHII", 134, 0, 0, 64, 0, 1800, 0, 0)
+    redirect = struct.pack("!BBH4x16s16s", 137, 0, 0, ROUTER, DST6)
+    return [
+        ipv6(ICMPV6, advert, src=src, dst=ALL_NODES, hop_limit=hop_limit),
+        ipv6(ICMPV6, redirect, src=src, dst=ROUTER, hop_limit=hop_limit),
+    ]
+
+
+def quote(port, src, dst, inner_src, inner_dst, version):
+    """An ICMP or ICMPv6 port-unreachable error from src to dst quoting a UDP datagram from
+    inner_src:port to inner_dst:port whose IP header carries version."""
+    datagram = struct.pack("!HHHH", port, port, 8, 0)
+    if ":" in src:
+        inner = ipv6(17, datagram, src=address(inner_src), dst=address(inner_dst), version=version)
+        return ipv6(ICMPV6, struct.pack("!BBH4x", 1, 4, 0) + inner, src=address(src), dst=address(dst))
+    inner = ipv4(17, datagram, src=address(inner_src), dst=address(inner_dst), version=version)
+    return ipv4(ICMP, struct.pack("!BBH4x", 3, 3, 0) + inner, src=address(src), dst=address(dst))
+
+
+def datagram(port, host):
+    """One UDP datagram from port to host:port."""
+    with socket.socket(family(host), socket.SOCK_DGRAM) as sock:
+        sock.bind(("", port))
+        sock.sendto(b"quote me", (host, port))
+    print(f"sent a UDP datagram from port {port} to {host}:{port}")
 
 
 def tcp_syn(sport, data_offset, dport=80):
@@ -235,8 +300,21 @@ def main():
     if kind == "httpfrom":
         http_from(port, sys.argv[4], int(sys.argv[5]))
         return
+    if kind == "datagram":
+        datagram(port, sys.argv[4])
+        return
     count = int(sys.argv[4]) if len(sys.argv) > 4 and kind == "flood" else 1
-    if kind == "spoof" and ":" in sys.argv[4]:
+    if kind == "ns6":
+        frames = [ethernet(neighbour_solicitation(port))]
+    elif kind == "mld6":
+        frames = [ethernet(listener_report(port))]
+    elif kind == "router6":
+        frames = [ethernet(packet) for packet in router_messages(port, address(sys.argv[4]))]
+    elif kind == "quote":
+        own = 6 if ":" in sys.argv[4] else 4
+        version = int(sys.argv[8]) if len(sys.argv) > 8 else own
+        frames = [ethernet(quote(port, *sys.argv[4:8], version))]
+    elif kind == "spoof" and ":" in sys.argv[4]:
         src = socket.inet_pton(socket.AF_INET6, sys.argv[4])
         dst = socket.inet_pton(socket.AF_INET6, sys.argv[5])
         frames = [ethernet(ipv6(6, tcp_syn(port, 5, dport=8080), src=src, dst=dst))]
