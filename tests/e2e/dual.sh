@@ -381,7 +381,7 @@ ext_after=$(drops_in "$cp")
 if [ "$hidden" != 1 ] || [ "$allowed" != 0 ] || [ "$ext_after" != $((${ext_before:-0} + 1)) ]; then
     fail "Extension headers do not hide the ports" "SYNs behind hop-by-hop and destination options headers: to 9 dropped $hidden, to 8080 dropped $allowed; ingress drops $ext_before -> $ext_after"
 fi
-pass "Extension headers do not hide the ports" "client-a allows ingress on TCP 8080 only: IPv6 SYNs behind a hop-by-hop and a destination options header to port 9 was dropped at its interface ($ext_before -> $ext_after ingress drops), to port 8080 passed"
+pass "Extension headers do not hide the ports" "client-a allows ingress on TCP 8080 only: of two IPv6 SYNs behind a hop-by-hop and a destination options header, the one to port 9 was dropped at its interface ($ext_before -> $ext_after ingress drops), the one to port 8080 passed"
 unpolicy client-8080
 
 in_pod client-a "$cp" python3 "$dir/tests/e2e/frames.py" eth0 spoof 40110 "$sb6" "$sa6" >/dev/null
