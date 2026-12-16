@@ -409,7 +409,6 @@ static __always_inline int parse4(struct __sk_buff *skb, struct packet *p, struc
 		return 0;
 	if (ip->frag_off & bpf_htons(IP_OFFSET_MASK))
 		return 0;
-	__builtin_memset(p, 0, sizeof(*p));
 	p->ifindex = skb->ifindex;
 	p->family = FAMILY_IPV4;
 	p->saddr[0] = ip->saddr;
@@ -443,7 +442,6 @@ static __always_inline int parse6(struct __sk_buff *skb, struct packet *p, struc
 
 	if ((void *)(ip6 + 1) > data_end || ip6->version != 6)
 		return 0;
-	__builtin_memset(p, 0, sizeof(*p));
 	__builtin_memset(ext, 0, sizeof(ext));
 	p->ifindex = skb->ifindex;
 	p->family = FAMILY_IPV6;
@@ -871,6 +869,12 @@ static __always_inline int handle(struct __sk_buff *skb, __u8 direction)
 {
 	struct packet p;
 
+	/*
+	 * Zeroed before parsing, on every path: without CAP_PERFMON the verifier refuses a read
+	 * of stack it has not seen written, and it rejected p.cut on a path through parse6 when
+	 * parse4 and parse6 zeroed the packet themselves.
+	 */
+	__builtin_memset(&p, 0, sizeof(p));
 	if (!parse(skb, &p))
 		return TCX_NEXT;
 	__u64 now = bpf_ktime_get_ns();
