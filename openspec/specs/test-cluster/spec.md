@@ -67,3 +67,15 @@ install plexus and check pod networking inside the test VM.
 
 - **WHEN** `scripts/e2e` runs again on the same cluster
 - **THEN** every check passes and it exits 0
+
+### Requirement: Dual-stack test cluster
+
+`scripts/e2e` SHALL also run dual-stack checks in a second kind cluster, `plexus-dual`, of
+one control plane and one worker, dual stack with kube-proxy, created after the main checks
+pass and deleted after its own, leaving the main cluster in place.
+
+#### Scenario: The dual-stack checks run in their own cluster
+
+- **WHEN** `scripts/e2e --fresh` runs
+- **THEN** after the main checks it creates `plexus-dual` with an IPv4 and an IPv6 pod CIDR
+  per node, runs the dual-stack checks, deletes it, and the main cluster still exists
