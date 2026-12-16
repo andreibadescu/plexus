@@ -19,10 +19,12 @@ printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --p
 
 # One multi-architecture image from the per-architecture images, signed by digest.
 set --
+amd64='' arm64=''
 for build in "$builds"/*/; do
     [ -f "$build/digest" ] || continue
     arch=$(basename "$build")
     digest=$(cat "$build/digest")
+    case $arch in amd64) amd64=$digest ;; arm64) arm64=$digest ;; *) ;; esac
     set -- "$@" "$image@$digest"
     cp "$build/sbom.cdx.json" "$dist/plexus-$version-$arch.cdx.json"
     # The SBOM is attached to the image it describes as a signed attestation.
@@ -31,6 +33,11 @@ done
 docker buildx imagetools create -t "$image:$version" -t "$image:${version%.*}" -t "$image:latest" "$@"
 index=$(docker buildx imagetools inspect "$image:$version" --format '{{json .Manifest}}' | jq -r .digest)
 cosign sign --yes "$image@$index"
+# The notes name each architecture's image, the digest its SBOM is attested to. Rendered
+# now, outside dist (SHA256SUMS covers dist), so a missing value stops before the chart.
+notes=$(mktemp)
+scripts/release-notes "$notes" "$version" "$image" "$index" "$amd64" "$arm64" "$charts" \
+    "${GITHUB_REPOSITORY:?}"
 
 # The Helm chart as an OCI artifact, signed.
 helm package deploy/helm/plexus --version "$version" --app-version "$version" -d "$dist" >/dev/null
@@ -51,10 +58,7 @@ ls "$dist"/plexus-linux-* "$dist"/plexus-darwin-* >/dev/null
 scripts/manifest --stdout --set "image.tag=$version" --set "image.digest=$index" > "$dist/plexus.yaml"
 (cd "$dist" && sha256sum -- * > SHA256SUMS)
 
-sed -e "s|@VERSION@|$version|g" -e "s|@IMAGE@|$image|g" -e "s|@DIGEST@|$index|g" \
-    -e "s|@CHARTS@|$charts|g" -e "s|@REPOSITORY@|${GITHUB_REPOSITORY:?}|g" \
-    docs/release-notes.md > "$dist/NOTES.md"
-gh release create "v$version" --verify-tag --title "plexus $version" --notes-file "$dist/NOTES.md" \
+gh release create "v$version" --verify-tag --title "plexus $version" --notes-file "$notes" \
     "$dist/plexus.yaml" "$dist/plexus-$version.tgz" "$dist"/*.cdx.json "$dist/SHA256SUMS" \
     "$dist"/plexus-linux-* "$dist"/plexus-darwin-*
 echo "Released $image:$version ($index) and $charts/plexus:$version ($chart_digest)"

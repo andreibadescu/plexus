@@ -24,6 +24,37 @@ strict_build() {
 }
 project_tests() {
     cargo test --workspace --locked --quiet
+    release_notes
+}
+# The release notes render with every value, name each architecture's image and refuse an
+# incomplete set of values without writing anything.
+release_notes() {
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    index=sha256:$(printf '%064d' 1) amd64=sha256:$(printf '%064d' 2) arm64=sha256:$(printf '%064d' 3)
+    set -- 0.9.0 ghcr.io/o/plexus "$index"
+    scripts/release-notes "$dir/ok.md" "$@" "$amd64" "$arm64" ghcr.io/o/charts o/plexus
+    grep -q "^cosign verify ghcr.io/o/plexus@$index " "$dir/ok.md" ||
+        fail 'release notes: no signature check of the multi-architecture image'
+    grep -q "^cosign verify-attestation --type cyclonedx ghcr.io/o/plexus@$amd64 " "$dir/ok.md" ||
+        fail 'release notes: no SBOM check of the amd64 image'
+    grep -q "| linux/arm64 | \`ghcr.io/o/plexus@$arm64\` |" "$dir/ok.md" ||
+        fail 'release notes: no arm64 image'
+    for bad in '' latest "$amd64"; do
+        if scripts/release-notes "$dir/bad.md" "$@" "$amd64" "$bad" ghcr.io/o/charts o/plexus 2>/dev/null ||
+            [ -e "$dir/bad.md" ]; then
+            fail "release notes: accepted the arm64 digest '$bad'"
+        fi
+    done
+    if scripts/release-notes "$dir/bad.md" "$@" "$amd64" "$arm64" 'ghcr.io/o|x' o/plexus 2>/dev/null ||
+        [ -e "$dir/bad.md" ]; then
+        fail 'release notes: accepted a | in a value'
+    fi
+    printf '@IMAGE@ @DIGEST_RISCV64@\n' > "$dir/template.md"
+    if RELEASE_NOTES_TEMPLATE=$dir/template.md scripts/release-notes "$dir/bad.md" "$@" "$amd64" \
+        "$arm64" ghcr.io/o/charts o/plexus 2>/dev/null || [ -e "$dir/bad.md" ]; then
+        fail 'release notes: left a placeholder without a value'
+    fi
 }
 # Security mode needs network: scripts/dev --net ./check security
 security_checks() {

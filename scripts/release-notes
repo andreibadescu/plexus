@@ -1,0 +1,35 @@
+#!/bin/sh
+# Render the release notes from docs/release-notes.md (scripts/release runs it).
+# Usage: scripts/release-notes OUT VERSION IMAGE INDEX AMD64 ARM64 CHARTS REPOSITORY
+# INDEX, AMD64 and ARM64 are the sha256 digests of the multi-architecture image and of each
+# architecture's image, the one its SBOM is attested to. OUT is written only when every
+# value is valid and no placeholder is left. RELEASE_NOTES_TEMPLATE replaces the template in tests.
+set -eu
+usage() {
+    echo 'Usage: scripts/release-notes OUT VERSION IMAGE INDEX AMD64 ARM64 CHARTS REPOSITORY' >&2
+    exit 2
+}
+fail() { printf 'release-notes: %s\n' "$*" >&2; exit 1; }
+[ $# -eq 8 ] || usage
+out=$1 version=$2 image=$3 index=$4 amd64=$5 arm64=$6 charts=$7 repository=$8
+template=${RELEASE_NOTES_TEMPLATE:-$(dirname "$0")/../docs/release-notes.md}
+
+for pair in "VERSION=$version" "IMAGE=$image" "INDEX=$index" "AMD64=$amd64" "ARM64=$arm64" \
+    "CHARTS=$charts" "REPOSITORY=$repository"; do
+    name=${pair%%=*} value=${pair#*=}
+    [ -n "$value" ] || fail "$name is empty"
+    # The values go into sed replacements with | as the separator and into Markdown code.
+    case $value in *[!A-Za-z0-9./:_+-]*) fail "$name has a character outside A-Z a-z 0-9 . / : _ + -: $value" ;; *) ;; esac
+done
+for pair in "INDEX=$index" "AMD64=$amd64" "ARM64=$arm64"; do
+    name=${pair%%=*} value=${pair#*=}
+    printf '%s\n' "$value" | grep -Eqx 'sha256:[0-9a-f]{64}' || fail "$name is not a sha256 digest: $value"
+done
+[ "$amd64" != "$arm64" ] || fail "AMD64 and ARM64 are the same digest: $amd64"
+
+notes=$(sed -e "s|@VERSION@|$version|g" -e "s|@IMAGE@|$image|g" -e "s|@DIGEST@|$index|g" \
+    -e "s|@DIGEST_AMD64@|$amd64|g" -e "s|@DIGEST_ARM64@|$arm64|g" \
+    -e "s|@CHARTS@|$charts|g" -e "s|@REPOSITORY@|$repository|g" "$template")
+left=$(printf '%s\n' "$notes" | grep -Eo '@[A-Z0-9_]+@' | sort -u | tr '\n' ' ')
+[ -z "$left" ] || fail "placeholders without a value in $template: ${left% }"
+printf '%s\n' "$notes" > "$out"

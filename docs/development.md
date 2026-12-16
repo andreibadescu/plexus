@@ -64,7 +64,9 @@ evidence that each scenario passed. Archived changes and the living specs are in
 2. Tag `vX.Y.Z` on a commit whose CI passed, and push the tag.
 3. `.github/workflows/release.yml` checks the version, builds and scans the amd64 and arm64
    images, pushes them to GHCR, signs the multi-architecture image and the chart with
-   cosign, attests the SBOMs and creates the GitHub release with the manifest pinned to the
-   image digest.
+   cosign, attests each architecture's SBOM to that image's digest and creates the GitHub
+   release with the manifest pinned to the image digest. `scripts/release-notes` renders
+   the notes from `docs/release-notes.md` and refuses missing values; `./check` renders
+   them with sample values.
 4. Put the version's `CHANGELOG.md` section above the generated notes on the release page
    (`gh release edit vX.Y.Z --notes-file`).

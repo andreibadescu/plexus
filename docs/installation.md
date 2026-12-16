@@ -264,16 +264,28 @@ kubectl run client --rm -it --image=busybox -- wget -qO- http://web
 ## Verify what you install
 
 Images and charts are signed with [cosign](https://docs.sigstore.dev) by the release workflow
-(keyless, no long-lived keys), and each image carries a signed CycloneDX SBOM:
+(keyless, no long-lived keys):
 
 ```sh
 cosign verify ghcr.io/andreibadescu/plexus:0.3.0 \
   --certificate-identity-regexp '^https://github.com/andreibadescu/plexus/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-cosign verify-attestation --type cyclonedx ghcr.io/andreibadescu/plexus:0.3.0 \
-  --certificate-identity-regexp '^https://github.com/andreibadescu/plexus/' \
+```
+
+Each architecture's image carries a signed CycloneDX SBOM, attested to that image's own
+digest rather than to the multi-architecture tag. Release notes after 0.3.0 list both; or
+look one up in the tag and verify its SBOM:
+
+```sh
+digest=$(docker buildx imagetools inspect ghcr.io/andreibadescu/plexus:0.3.0 --format \
+  '{{range .Manifest.Manifests}}{{if eq .Platform.Architecture "amd64"}}{{.Digest}}{{end}}{{end}}')
+cosign verify-attestation --type cyclonedx "ghcr.io/andreibadescu/plexus@$digest" \
+  --certificate-identity-regexp '^https://github.com/andreibadescu/plexus/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
+
+Use `arm64` for the other architecture. The same SBOMs are attached to each release as
+`plexus-VERSION-ARCH.cdx.json`.
 
 Each release also lists `SHA256SUMS` for its files.
 

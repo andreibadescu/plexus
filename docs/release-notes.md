@@ -1,5 +1,5 @@
 <!-- markdownlint-disable-file MD041 -- GitHub shows the release title above these notes. -->
-<!-- Template for scripts/release: the @NAMES@ are replaced. -->
+<!-- Template for scripts/release-notes, which replaces each name between at signs. -->
 ## Install
 
 ```sh
@@ -29,8 +29,21 @@ cosign verify @IMAGE@@@DIGEST@ \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-Each image carries a signed CycloneDX SBOM (`cosign verify-attestation --type cyclonedx`),
-each CLI binary a cosign bundle (`cosign verify-blob --bundle plexus-linux-amd64.sigstore.json`),
-and `SHA256SUMS` covers the files below.
+Each architecture's image carries a signed CycloneDX SBOM, attested to that image's digest:
+
+| Platform | Image |
+| --- | --- |
+| linux/amd64 | `@IMAGE@@@DIGEST_AMD64@` |
+| linux/arm64 | `@IMAGE@@@DIGEST_ARM64@` |
+
+```sh
+cosign verify-attestation --type cyclonedx @IMAGE@@@DIGEST_AMD64@ \
+  --certificate-identity-regexp '^https://github.com/@REPOSITORY@/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+For arm64 use its digest. Each CLI binary has a cosign bundle
+(`cosign verify-blob --bundle plexus-linux-amd64.sigstore.json`), and `SHA256SUMS` covers the
+files below.
 
 Documentation: <https://github.com/@REPOSITORY@/tree/v@VERSION@/docs>
