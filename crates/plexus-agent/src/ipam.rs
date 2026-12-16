@@ -3,7 +3,8 @@
 //!
 //! The network address, the broadcast address and the first host are never handed out; the
 //! first host is the overlay and WireGuard devices' address. Of the IPv6 range, the network
-//! address (the subnet-router anycast address) and the first host are never handed out.
+//! address and the first host are never handed out, nor the subnet anycast addresses of any
+//! /64 in it (the subnet-router anycast address and RFC 2526's reserved ones).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -89,7 +90,8 @@ impl Pool {
                 let valid = pool.cidr6.is_some_and(|c| {
                     let (first, last) = usable6(c);
                     (first..=last).contains(&u128::from(ip6))
-                }) && !pool.held6.contains(&ip6);
+                }) && !anycast6(ip6)
+                    && !pool.held6.contains(&ip6);
                 if valid {
                     pool.cursor6 = u128::from(ip6);
                     pool.held6.insert(ip6);
@@ -178,8 +180,10 @@ impl Pool {
             .find(|(ip, _)| !self.leases.contains_key(ip))
     }
 
-    /// The next free IPv6 address of `cidr6` after the cursor. A range has at most as many
-    /// held addresses as the IPv4 range has, so the search ends within that many steps more.
+    /// The next free IPv6 address of `cidr6` after the cursor that is not a subnet anycast
+    /// address. A range has at most as many held addresses as the IPv4 range has, far fewer
+    /// than a /64, so the search crosses at most one /64 boundary and meets at most the
+    /// anycast addresses of two /64s on its way: it ends within that many steps more.
     fn free6(&self, cidr6: Ipv6Net) -> Option<Ipv6Addr> {
         let (first, last) = usable6(cidr6);
         if first > last {
@@ -187,10 +191,10 @@ impl Pool {
         }
         let size = last - first + 1;
         let offset = self.cursor6.saturating_sub(first);
-        let steps = size.min(self.held6.len() as u128 + 1);
+        let steps = size.min(self.held6.len() as u128 + 1 + 2 * ANYCAST_PER_64);
         (1..=steps)
             .map(|step| Ipv6Addr::from(first + (offset + step) % size))
-            .find(|ip| !self.held6.contains(ip))
+            .find(|ip| !anycast6(*ip) && !self.held6.contains(ip))
     }
 
     /// Frees the attachment's addresses and returns its lease, or `None` if it held none.
@@ -249,6 +253,22 @@ fn usable6(cidr: Ipv6Net) -> (u128, u128) {
     let network = u128::from(cidr.network());
     let last = u128::from(cidr.broadcast());
     (network.saturating_add(2), last)
+}
+
+/// How many subnet anycast addresses [`anycast6`] finds in each /64.
+const ANYCAST_PER_64: u128 = 1 + 128 + 128;
+
+/// Whether an IPv6 address is a subnet anycast address of its /64: the subnet-router anycast
+/// address (interface identifier 0, RFC 4291), or one of RFC 2526's reserved subnet anycast
+/// addresses, `fdff:ffff:ffff:ff80` to `fdff:ffff:ffff:ffff` for interface identifiers in
+/// modified EUI-64 format and the 128 highest identifiers otherwise.
+fn anycast6(ip: Ipv6Addr) -> bool {
+    // The interface identifier: the last 64 bits, which the cast keeps.
+    #[allow(clippy::cast_possible_truncation)]
+    let iid = u128::from(ip) as u64;
+    iid == 0
+        || iid >= 0xffff_ffff_ffff_ff80
+        || (0xfdff_ffff_ffff_ff80..=0xfdff_ffff_ffff_ffff).contains(&iid)
 }
 
 #[cfg(test)]
@@ -482,5 +502,85 @@ mod tests {
         );
         assert_eq!(single.leases()[0].ip6, None);
         assert!(dropped[0].only_ip6);
+    }
+
+    #[test]
+    fn subnet_anycast_addresses_are_never_handed_out() {
+        let handed = |p: &mut Pool, n: usize| -> Vec<String> {
+            (0..n)
+                .map(|i| {
+                    p.allocate(&att(&format!("p{i}")), &PodRef::default())
+                        .map_or_else(|e| e.to_string(), |l| l.ip6.unwrap().to_string())
+                })
+                .collect()
+        };
+        // The top 256 addresses of a /64: 128 ordinary ones, then RFC 2526's 128.
+        let mut top = dual("10.244.0.0/16", "fd00:10:244:1:ffff:ffff:ffff:ff00/120");
+        let got = handed(&mut top, 127);
+        assert_eq!(got[0], "fd00:10:244:1:ffff:ffff:ffff:ff02");
+        assert_eq!(got[125], "fd00:10:244:1:ffff:ffff:ffff:ff7f");
+        assert_eq!(
+            got[126], "no free address left in fd00:10:244:1:ffff:ffff:ffff:ff00/120",
+            "only the reserved addresses are left"
+        );
+        // A range ending with the modified EUI-64 block.
+        let mut eui = dual("10.244.0.0/16", "fd00:10:244:1:fdff:ffff:ffff:ff00/120");
+        let got = handed(&mut eui, 200);
+        assert!(
+            got.iter().all(|a| {
+                a.parse::<Ipv6Addr>().map_or(true, |ip| {
+                    let iid = u128::from(ip) & u128::from(u64::MAX);
+                    !(0xfdff_ffff_ffff_ff80..=0xfdff_ffff_ffff_ffff).contains(&iid)
+                })
+            }),
+            "{got:?}"
+        );
+        assert_eq!(got[125], "fd00:10:244:1:fdff:ffff:ffff:ff7f");
+        assert!(got[126].starts_with("no free address left"), "{}", got[126]);
+        // Inside a larger range, the anycast addresses of every /64 are skipped, and the
+        // search crosses into the next /64 past its subnet-router anycast address.
+        let mut wide = dual("10.244.0.0/16", "fd00:10:244::/63");
+        wide.cursor6 = u128::from(
+            "fd00:10:244:0:ffff:ffff:ffff:ff7e"
+                .parse::<Ipv6Addr>()
+                .unwrap(),
+        );
+        assert_eq!(
+            handed(&mut wide, 2),
+            ["fd00:10:244:0:ffff:ffff:ffff:ff7f", "fd00:10:244:1::1"]
+        );
+        // Saved reserved addresses are dropped, their IPv4 addresses kept.
+        let (p, dropped) = Pool::restore(
+            "10.244.1.0/24".parse().unwrap(),
+            Some("fd00:10:244:1::/64".parse().unwrap()),
+            vec![
+                lease(
+                    [10, 244, 1, 7],
+                    Some("fd00:10:244:1:fdff:ffff:ffff:ff90"),
+                    "eui",
+                ),
+                lease(
+                    [10, 244, 1, 8],
+                    Some("fd00:10:244:1:ffff:ffff:ffff:ffff"),
+                    "top",
+                ),
+                lease(
+                    [10, 244, 1, 9],
+                    Some("fd00:10:244:1:ffff:ffff:ffff:ff7f"),
+                    "below",
+                ),
+            ],
+        );
+        assert_eq!(dropped.len(), 2);
+        assert!(dropped.iter().all(|d| d.only_ip6));
+        let held: Vec<Option<Ipv6Addr>> = p.leases().iter().map(|l| l.ip6).collect();
+        assert_eq!(
+            held,
+            [
+                None,
+                None,
+                Some("fd00:10:244:1:ffff:ffff:ffff:ff7f".parse().unwrap())
+            ]
+        );
     }
 }

@@ -746,12 +746,13 @@ mod tests {
     fn sample_flow(time_ms: u64) -> plexus_api::Flow {
         let bytes = [
             7u32.to_ne_bytes().as_slice(),
-            &[10, 244, 1, 5, 10, 244, 2, 3],
+            &[10, 244, 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[10, 244, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             &40312u16.to_ne_bytes(),
             &8080u16.to_ne_bytes(),
             &1u64.to_ne_bytes(),
             &74u64.to_ne_bytes(),
-            &[6, 0, 1, 0x02, 0, 0, 0, 0],
+            &[6, 0, 1, 0x02, 0, 0, 0, 4],
         ]
         .concat();
         let event = crate::flows::decode(&bytes).unwrap();

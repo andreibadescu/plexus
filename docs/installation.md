@@ -213,12 +213,13 @@ kubectl label node node-1 node-2 rack=a
 
 In a dual-stack cluster every node has an IPv4 and an IPv6 pod CIDR, and plexus gives every
 pod an address from each. Give `clusterCIDR` both CIDRs, as the controller manager's
-`--cluster-cidr` has them. Network policy and plexus' Service balancing cover IPv4 only for
-now, so both must be off and kube-proxy balances the Services:
+`--cluster-cidr` has them. Network policy and the flow observer cover both families. plexus'
+Service balancing covers IPv4 only for now, so it must stay off and kube-proxy balances the
+Services:
 
 ```sh
 helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \
-  --set 'clusterCIDR=10.244.0.0/16\,fd00:10:244::/56' --set policy.enabled=false
+  --set 'clusterCIDR=10.244.0.0/16\,fd00:10:244::/56'
 ```
 
 (Helm splits `--set` values at commas, hence the backslash; a values file needs none.)
@@ -232,7 +233,10 @@ helm install plexus oci://ghcr.io/andreibadescu/charts/plexus -n kube-system \
 - IPv6 pod traffic leaving the IPv6 cluster CIDR is masqueraded to the node's IPv6 address
   with `masquerade` on. With a globally routed IPv6 pod CIDR and routers that know it, turn
   `masquerade` off; BGP announces only the IPv4 pod CIDRs so far.
-- The flow observer shows IPv4 flows only.
+- With Geneve or WireGuard, the node interface's MTU must leave the device at least 1280
+  bytes, which IPv6 needs: 1316 for Geneve, 1340 for WireGuard. An agent whose device would
+  get less stops, naming both MTUs, and its node stays `NotReady`.
+- Upgrade the `plexus` CLI with the agents: earlier versions cannot read IPv6 flows.
 
 On kind, use `ipFamily: dual` with `podSubnet: 10.244.0.0/16,fd00:10:244::/56` and
 `serviceSubnet: 10.96.0.0/16,fd00:10:96::/112`, and keep kube-proxy.

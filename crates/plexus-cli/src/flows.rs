@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 use clap::ValueEnum;
 use plexus_api::{Direction, Endpoint, Flow, FlowEvent, PodName, Protocol, Verdict};
@@ -16,6 +16,7 @@ pub(crate) enum ProtocolFilter {
     Tcp,
     Udp,
     Icmp,
+    Icmpv6,
 }
 
 /// A verdict to filter by.
@@ -81,6 +82,7 @@ impl Filter {
                     ProtocolFilter::Tcp => Protocol::Tcp,
                     ProtocolFilter::Udp => Protocol::Udp,
                     ProtocolFilter::Icmp => Protocol::Icmp,
+                    ProtocolFilter::Icmpv6 => Protocol::Icmpv6,
                 }
         });
         let port = self
@@ -97,27 +99,26 @@ impl Filter {
     }
 }
 
-/// Every pod address the agents reported, with its pod.
-pub(crate) fn pods(nodes: &[NodeAgent]) -> HashMap<Ipv4Addr, PodName> {
+/// Every pod address the agents reported, of both families, with its pod.
+pub(crate) fn pods(nodes: &[NodeAgent]) -> HashMap<IpAddr, PodName> {
     nodes
         .iter()
         .filter_map(NodeAgent::inventory)
         .flat_map(|i| &i.leases)
         .filter(|lease| !lease.pod.name.is_empty())
-        .map(|lease| {
-            (
-                lease.ip,
-                PodName {
-                    namespace: lease.pod.namespace.clone(),
-                    name: lease.pod.name.clone(),
-                },
-            )
+        .flat_map(|lease| {
+            let name = PodName {
+                namespace: lease.pod.namespace.clone(),
+                name: lease.pod.name.clone(),
+            };
+            let ip6 = lease.ip6.map(|ip6| (IpAddr::V6(ip6), name.clone()));
+            std::iter::once((IpAddr::V4(lease.ip), name)).chain(ip6)
         })
         .collect()
 }
 
 /// Names the ends of `flow` that its agent left unnamed, from `pods`.
-pub(crate) fn label(flow: &mut Flow, pods: &HashMap<Ipv4Addr, PodName>) {
+pub(crate) fn label(flow: &mut Flow, pods: &HashMap<IpAddr, PodName>) {
     for end in [&mut flow.source, &mut flow.destination] {
         if end.pod.is_none() {
             end.pod = pods.get(&end.ip).cloned();
@@ -125,12 +126,14 @@ pub(crate) fn label(flow: &mut Flow, pods: &HashMap<Ipv4Addr, PodName>) {
     }
 }
 
-/// `ns/pod:port`, or `ip:port` for addresses without a pod; no port for protocols without.
+/// `ns/pod:port`, or `ip:port` for addresses without a pod, an IPv6 address in brackets
+/// (`[fd00::5]:8080`); no port for protocols without.
 pub(crate) fn endpoint(end: &Endpoint) -> String {
-    let name = end
-        .pod
-        .as_ref()
-        .map_or_else(|| end.ip.to_string(), PodName::to_string);
+    let name = match (&end.pod, end.ip) {
+        (Some(pod), _) => pod.to_string(),
+        (None, IpAddr::V6(ip)) if end.port != 0 => format!("[{ip}]"),
+        (None, ip) => ip.to_string(),
+    };
     if end.port == 0 {
         name
     } else {
@@ -138,10 +141,19 @@ pub(crate) fn endpoint(end: &Endpoint) -> String {
     }
 }
 
-/// What happened: TCP flags, an ICMP message or `new`, with the counts for TCP state changes.
+/// What happened: TCP flags, an ICMP or ICMPv6 message or `new`, with the counts for TCP state
+/// changes.
 pub(crate) fn event(flow: &Flow) -> String {
     let mut text = match (&flow.tcp_flags, flow.icmp) {
         (Some(flags), _) => flags.clone(),
+        (None, Some((kind, code))) if flow.protocol == Protocol::Icmpv6 => match (kind, code) {
+            (129, _) => "echo reply".into(),
+            (128, _) => "echo request".into(),
+            (1, code) => format!("unreachable (code {code})"),
+            (2, _) => "packet too big".into(),
+            (3, _) => "time exceeded".into(),
+            (kind, code) => format!("type {kind} code {code}"),
+        },
         (None, Some((kind, code))) => match (kind, code) {
             (0, _) => "echo reply".into(),
             (8, _) => "echo request".into(),
@@ -225,12 +237,12 @@ pub(crate) fn widths(nodes: &[NodeAgent]) -> Vec<usize> {
 mod tests {
     use super::*;
 
-    fn flow(
-        source: (&str, [u8; 4], u16),
-        destination: (&str, [u8; 4], u16),
+    fn flow<A: Into<IpAddr>>(
+        source: (&str, A, u16),
+        destination: (&str, A, u16),
         protocol: Protocol,
     ) -> Flow {
-        let end = |(pod, ip, port): (&str, [u8; 4], u16)| Endpoint {
+        let end = |(pod, ip, port): (&str, A, u16)| Endpoint {
             ip: ip.into(),
             port,
             pod: pod.split_once('/').map(|(namespace, name)| PodName {
@@ -248,7 +260,11 @@ mod tests {
             source: end(source),
             destination: end(destination),
             tcp_flags: (protocol == Protocol::Tcp).then(|| "SYN".into()),
-            icmp: (protocol == Protocol::Icmp).then_some((8, 0)),
+            icmp: match protocol {
+                Protocol::Icmp => Some((8, 0)),
+                Protocol::Icmpv6 => Some((128, 0)),
+                _ => None,
+            },
             packets: 1,
             bytes: 74,
             verdict: Verdict::Forwarded,
@@ -369,6 +385,43 @@ mod tests {
         );
         assert_eq!(endpoint(&ping.destination), "8.8.8.8");
         assert_eq!(event(&ping), "echo request");
+        assert_eq!(super::cells(&ping)[5], "ICMP");
+        let six = |text: &str| text.parse::<std::net::Ipv6Addr>().unwrap();
+        let mut f6 = flow(
+            ("", six("fd00:10:244::3"), 40000),
+            ("", six("fd00:10:244:1::5"), 8080),
+            Protocol::Tcp,
+        );
+        assert_eq!(endpoint(&f6.destination), "[fd00:10:244:1::5]:8080");
+        let mut nodes6 = crate::view::tests::cluster();
+        if let crate::view::Agent::Ready(inventory) = &mut nodes6[0].agent {
+            for lease in &mut inventory.leases {
+                if lease.pod.name == "a-pod" {
+                    lease.ip6 = Some(six("fd00:10:244::3"));
+                }
+            }
+        }
+        label(&mut f6, &super::pods(&nodes6));
+        assert_eq!(
+            endpoint(&f6.source),
+            "web/a-pod:40000",
+            "a pod is named by its IPv6 address too"
+        );
+        let ping6 = flow(
+            ("", six("fd00:10:244::3"), 0),
+            ("", six("fd00:10:244:1::5"), 0),
+            Protocol::Icmpv6,
+        );
+        assert_eq!(endpoint(&ping6.destination), "fd00:10:244:1::5");
+        assert_eq!(event(&ping6), "echo request");
+        assert_eq!(super::cells(&ping6)[5], "ICMPv6");
+        let all = [&f6, &ping6, &ping];
+        let selected: Vec<Protocol> = all
+            .iter()
+            .filter(|f| Filter::new(None, Some(ProtocolFilter::Icmpv6), None, None).matches(f))
+            .map(|f| f.protocol)
+            .collect();
+        assert_eq!(selected, vec![Protocol::Icmpv6]);
         assert_eq!(
             line(&["a".into(), "b".into(), "c".into()], &[3, 1, 1]),
             "a    b  c"

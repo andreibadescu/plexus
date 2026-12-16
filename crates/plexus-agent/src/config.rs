@@ -292,14 +292,9 @@ fn cluster_cidrs(text: &str) -> anyhow::Result<(Ipv4Net, Option<Ipv6Net>)> {
     Ok((v4, v6))
 }
 
-/// Checks the settings an IPv6 cluster CIDR cannot run with. The eBPF programs pass IPv6
-/// untouched, so neither network policy nor plexus' Services would cover pods' IPv6 traffic.
-fn dual_stack(policy: bool, service_proxy: ServiceProxy, mtu: Option<u32>) -> anyhow::Result<()> {
-    if policy {
-        bail!(
-            "PLEXUS_CLUSTER_CIDR with an IPv6 CIDR needs PLEXUS_POLICY=false: network policies are not enforced on IPv6 yet"
-        );
-    }
+/// Checks the settings an IPv6 cluster CIDR cannot run with: plexus' Services would not cover
+/// IPv6 cluster IPs, and IPv6 needs an MTU of at least 1280.
+fn dual_stack(service_proxy: ServiceProxy, mtu: Option<u32>) -> anyhow::Result<()> {
     if service_proxy == ServiceProxy::Plexus {
         bail!(
             "PLEXUS_CLUSTER_CIDR with an IPv6 CIDR needs PLEXUS_SERVICES=false: plexus does not balance IPv6 Services yet, kube-proxy does"
@@ -457,7 +452,7 @@ impl Config {
         };
 
         if cluster_cidr6.is_some() {
-            dual_stack(policy, service_proxy, mtu)?;
+            dual_stack(service_proxy, mtu)?;
         }
 
         let resync = get("PLEXUS_RESYNC_SECONDS")
@@ -619,11 +614,16 @@ mod tests {
         let c = Config::from_lookup(lookup(&[])).unwrap();
         assert_eq!(c.cluster_cidr6, None);
         let dual = [("PLEXUS_POLICY", "false")];
-        for text in [
-            "10.244.0.0/16,fd00:10:244::/56",
-            "fd00:10:244::/56, 10.244.0.0/16",
+        for (text, policy) in [
+            ("10.244.0.0/16,fd00:10:244::/56", "true"),
+            ("fd00:10:244::/56, 10.244.0.0/16", "false"),
         ] {
-            let c = Config::from_lookup(lookup(&[dual[0], ("PLEXUS_CLUSTER_CIDR", text)])).unwrap();
+            let c = Config::from_lookup(lookup(&[
+                ("PLEXUS_POLICY", policy),
+                ("PLEXUS_CLUSTER_CIDR", text),
+            ]))
+            .unwrap();
+            assert_eq!(c.policy, policy == "true", "{text}");
             assert_eq!(
                 c.cluster_cidr,
                 "10.244.0.0/16".parse::<Ipv4Net>().unwrap(),
@@ -667,10 +667,6 @@ mod tests {
             (
                 vec![("PLEXUS_CLUSTER_CIDR", "10.244.0.0/16;fd00::/56")],
                 "PLEXUS_CLUSTER_CIDR",
-            ),
-            (
-                vec![("PLEXUS_CLUSTER_CIDR", "10.244.0.0/16,fd00::/56")],
-                "PLEXUS_POLICY",
             ),
             (
                 vec![

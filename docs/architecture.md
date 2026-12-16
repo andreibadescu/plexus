@@ -286,8 +286,10 @@ for IPv6:
 - **One lease, two addresses.** The agent hands out both from one request and saves them in
   one lease, so a pod never holds one family without the other; if the IPv6 range is full
   the IPv4 address is given back. Of the IPv6 range, the network address and the first host
-  are never handed out. A pod started before its node had an IPv6 pod CIDR keeps its IPv4
-  address alone until it is recreated.
+  are never handed out, nor the subnet anycast addresses of any /64 in it: interface
+  identifier 0 and RFC 2526's reserved ones, `fdff:ffff:ffff:ff80` to `fdff:ffff:ffff:ffff`
+  and `ffff:ffff:ffff:ff80` and up. A pod started before its node had an IPv6 pod CIDR
+  keeps its IPv4 address alone until it is recreated.
 - **The same wiring.** The pod holds its IPv6 address as a /128 without duplicate address
   detection, and its default gateway is the link-local `fe80::1`, answered by a permanent
   neighbour entry like `169.254.1.1`. The host also keeps a permanent neighbour entry for the
@@ -297,14 +299,17 @@ for IPv6:
   IPv6 too, still between the nodes' IPv4 addresses: the IPv6 route into the overlay has
   the node's IPv4 address as tunnel destination, and WireGuard allows each peer its IPv6 pod
   CIDR as well, so its per-peer source check covers IPv6. Both devices hold the first host of
-  the node's IPv6 pod CIDR as the source of the node's own IPv6 packets.
+  the node's IPv6 pod CIDR as the source of the node's own IPv6 packets. Linux turns IPv6 off
+  on a device below 1280 bytes, so an agent whose Geneve or WireGuard device would get less
+  (the node interface's MTU less the encapsulation) stops with both MTUs in its message, and
+  the node stays `NotReady`.
 - **Masquerade.** The `ip6 plexus` table masquerades IPv6 pod traffic leaving the IPv6
   cluster CIDR, as `ip plexus` does for IPv4.
-- **IPv4 only, for now:** network policy, the flow observer, plexus' Service balancing and
-  BGP. An agent with an IPv6 cluster CIDR refuses to start with `policy.enabled` or
-  `services.enabled`, since a policy or a Service would hold for IPv4 and not for IPv6;
-  kube-proxy balances Services of both families. The flow observer shows IPv4 flows, and BGP
-  announces the IPv4 prefixes.
+- **Network policy and flows** cover IPv6 as IPv4 ([network policy](#network-policy), [the
+  flow observer](#the-flow-observer)).
+- **IPv4 only, for now:** plexus' Service balancing and BGP. An agent with an IPv6 cluster
+  CIDR refuses to start with `services.enabled`, since a Service would hold for IPv4 and not
+  for IPv6; kube-proxy balances Services of both families. BGP announces the IPv4 prefixes.
 
 IPv6 forwarding must be on (`net.ipv6.conf.all.forwarding=1`), as dual-stack Kubernetes
 requires; the agent warns when it is off and leaves it to the node's configuration, because
@@ -337,6 +342,7 @@ until the datapath runs with every policy written.
                  POLICY      interface, identity, direction, protocol, port block → allowed
                  CONNTRACK   interface, tuple → last seen (replies, later packets)
                  ENDPOINTS   interface → the pod's address, isolation flags
+                 IDENTITIES6, CIDRS6, CONNTRACK6, ENDPOINTS6: the same for IPv6
 ```
 
 - **Label identities.** Every distinct label set (a pod's labels, its namespace's labels and
@@ -349,20 +355,31 @@ until the datapath runs with every policy written.
   identity. Prefixes nest or do not overlap, so an address's longest matching prefix decides
   which blocks contain it, and a rule for a block lists the prefixes inside it and outside
   its exceptions. Pod addresses are looked up as pods and as prefixes.
+- **Two families, one set of rules.** IPv6 addresses and prefixes have maps of their own,
+  next to the IPv4 ones, whose layout they leave unchanged; `POLICY` is shared, since
+  identities do not depend on the family: a pod's two addresses map to one identity, and an
+  `ipBlock` is a prefix in the trie of its family only. The IPv6 maps sit in the same pinned
+  directory, so an agent from before them finds its maps as it left them.
 - **One decision per connection.** The program on the pod's interface drops packets whose
-  transport header does not fit within the IPv4 packet (its total length, not the frame,
-  which can carry padding) and packets the pod sends from another address. It passes packets
-  that match `CONNTRACK` (replies and later packets of an allowed connection, and ICMP errors
-  about one) and traffic to and from the node, and otherwise looks up the peer's identities
-  in `POLICY`: its pod or Service identity, its prefix and "any". `POLICY` is a
+  transport header does not fit within the IP packet (the IPv4 total length or the IPv6
+  payload length, not the frame, which can carry padding), IPv6 packets whose transport
+  header it does not find within six extension headers, and packets the pod sends from
+  another address than its own of that family. It passes packets that match `CONNTRACK`
+  (replies and later packets of an allowed connection, and ICMP or ICMPv6 errors about one)
+  and traffic to and from the node, and otherwise looks up the peer's identities in
+  `POLICY`: its pod or Service identity, its prefix and "any". `POLICY` is a
   longest-prefix-match trie whose keys end with the protocol and the port in network order,
   so one entry covers every protocol, every port of one, or an aligned block of a range. An
-  allowed packet is recorded in `CONNTRACK`, an LRU table of 65,536 connections per node.
+  allowed packet is recorded in `CONNTRACK` or `CONNTRACK6`, LRU tables of 65,536
+  connections each per node. IPv6 neighbour discovery and multicast listener messages to a
+  link-local address or group pass untouched, as ARP does: the node never forwards them, and
+  the neighbour entries between a pod and its node are permanent.
 - **Services before NAT.** Egress is decided where the pod sends, before kube-proxy rewrites
-  a cluster IP, so each Service's cluster IP has an identity, allowed for a port when the
-  rules allow every ready backend of it. Ingress is decided after kube-proxy, on the real
-  client and port. With plexus balancing Services, the pod's packets already carry the
-  backend's address, so egress is judged on the backend the connection was sent to.
+  a cluster IP, so each Service's cluster IP has an identity, one per family, allowed for a
+  port when the rules allow every ready backend of that family. Ingress is decided after
+  kube-proxy, on the real client and port. With plexus balancing Services, the pod's
+  packets already carry the backend's address, so egress is judged on the backend the
+  connection was sent to.
 - **No gaps.** The plugin's ADD asks the agent to `attach` after wiring a pod; the agent writes
   the pod's rules, attaches the programs and only then answers, so containers start
   isolated. An ADD without the pod's namespace and name is refused before anything is wired,
@@ -387,14 +404,15 @@ until the datapath runs with every policy written.
 
 - **The same two traffic-control programs per pod interface** that enforce network policy
   (`crates/plexus-agent/bpf/datapath.bpf.c`, C compiled with clang, MIT OR GPL-2.0). They
-  parse Ethernet, IPv4 and the TCP, UDP, SCTP or ICMP header once, decide, then look the flow
-  up in an LRU hash table (16,384 flows) and write a 40-byte event with the verdict to a
-  256 KiB ring buffer for a new flow, a flow silent for 30 seconds, or a TCP SYN, FIN or RST
-  the flow has not reported. Observing never changes a packet. Frames that still carry a VLAN
-  tag, TCP headers shorter than 20 bytes and transport headers cut short by the end of the
-  IPv4 packet are not observed. Events dropped on a full ring buffer are counted per CPU and
-  read every second. Load-time switches turn observation and enforcement on or off, and the
-  verifier removes the code that is off.
+  parse Ethernet, IPv4 or IPv6 with its extension headers, and the TCP, UDP, SCTP, ICMP or
+  ICMPv6 header once, decide, then look the flow up in an LRU hash table (16,384 flows) and
+  write a 64-byte event with the verdict to a 256 KiB ring buffer for a new flow, a flow
+  silent for 30 seconds, or a TCP SYN, FIN or RST the flow has not reported. Observing never
+  changes a packet. Frames that still carry a VLAN tag, TCP headers shorter than 20 bytes,
+  transport headers cut short by the end of the IP packet, and IPv6 neighbour discovery and
+  multicast listener messages within the link are not observed. Events dropped on a full
+  ring buffer are counted per CPU and read every second. Load-time switches turn observation
+  and enforcement on or off, and the verifier removes the code that is off.
 - **Links.** The agent loads the programs with aya and attaches them through TCX links
   (Linux 6.6+), found through netlink link events and re-listed at every resync. With policy
   off, the agent holds the links: when it stops, the kernel detaches the programs, so nothing
@@ -507,14 +525,18 @@ outside (see above).
   anyway, may change its own key annotation, which only affects traffic to that node, and
   has the kubelet's credentials, which the NodeRestriction admission plugin keeps to that
   node.
-- The programs read packet headers up to the ports and TCP flags, and the headers of the
-  packet an ICMP error reports, only within the IPv4 packet, never payloads. The pinned
+- The programs read packet headers up to the ports and TCP flags, IPv6 extension headers on
+  the way, and the headers of the packet an ICMP or ICMPv6 error reports, only within the IP
+  packet, never payloads. The pinned
   policy maps and links are in a root-only directory of the BPF file system; the flow maps
   are not pinned, so no other process can open them. Flows are visible to whoever may exec
   into the agent pods. The Service programs change only the destination of sockets and
   packets for a frontend and the source of their replies.
-- A pod's packets with a source address other than its own are dropped, so no pod can take
-  another's identity.
+- With network policy on (`policy.enabled`, the default), the programs drop a pod's packets
+  whose source is not its own address of that family, and IPv6 from a pod that holds no
+  IPv6 address, so no pod can take another's identity. With policy off plexus checks no
+  sources: only the node's own reverse-path filter, where it is strict, stops a pod sending
+  IPv4 from another pod's address, and nothing stops it for IPv6.
 - The Geneve overlay is not encrypted. Each node accepts Geneve only from the other nodes'
   `InternalIP`s; a machine that can forge one of those addresses on the network between the
   nodes can still inject packets, as with any unauthenticated overlay. With WireGuard, pod
@@ -548,4 +570,4 @@ outside (see above).
 | NetworkPolicy | eBPF, node-local label identities, Service backends resolved before NAT | eBPF, cluster-wide identities, its own Service load balancing |
 | Visibility | Prometheus metrics, eBPF flow events with verdicts (`plexus observe`) | Hubble flows and metrics |
 | IPAM | per-node CIDR from Kubernetes | several modes |
-| IP families | IPv4, or dual stack with IPv4-only policy, flows, Services and BGP | IPv4, IPv6 and dual stack throughout |
+| IP families | IPv4, or dual stack with IPv4-only Services and BGP | IPv4, IPv6 and dual stack throughout |

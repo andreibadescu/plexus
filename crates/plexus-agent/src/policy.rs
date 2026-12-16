@@ -5,12 +5,14 @@
 //! labels and the namespace) is one identity, numbered by this node's agent. The kernel maps
 //! pod addresses to identities (`IDENTITIES`), address-block prefixes to identities
 //! (`CIDRS`) and looks up allowed identity, protocol and port blocks per pod interface and
-//! direction (`POLICY`). `bpf/datapath.bpf.c` reads what [`compute`] produces.
+//! direction (`POLICY`). IPv6 addresses and prefixes go to maps of their own (`IDENTITIES6`,
+//! `CIDRS6`, `ENDPOINTS6`); identities and rules are shared by both families.
+//! `bpf/datapath.bpf.c` reads what [`compute`] produces.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ipnet::Ipv4Net;
+use ipnet::IpNet;
 use k8s_openapi::api::core::v1 as core;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::networking::v1 as networking;
@@ -152,6 +154,8 @@ pub struct Pod {
     pub labels: Labels,
     /// Its IPv4 address, once it has one.
     pub ip: Option<Ipv4Addr>,
+    /// Its IPv6 address, in a dual-stack cluster.
+    pub ip6: Option<Ipv6Addr>,
     /// Named container ports.
     pub ports: Vec<NamedPort>,
 }
@@ -172,13 +176,22 @@ impl Pod {
         ) {
             return None;
         }
-        let ip = status.and_then(|s| {
+        let addresses: Vec<IpAddr> = status.map_or_else(Vec::new, |s| {
             s.pod_ips
                 .iter()
                 .flatten()
                 .map(|p| p.ip.as_str())
                 .chain(s.pod_ip.as_deref())
-                .find_map(|ip| ip.parse::<Ipv4Addr>().ok())
+                .filter_map(|ip| ip.parse::<IpAddr>().ok())
+                .collect()
+        });
+        let ip = addresses.iter().find_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(*v4),
+            IpAddr::V6(_) => None,
+        });
+        let ip6 = addresses.iter().find_map(|ip| match ip {
+            IpAddr::V6(v6) => Some(*v6),
+            IpAddr::V4(_) => None,
         });
         let ports = spec
             .containers
@@ -198,6 +211,7 @@ impl Pod {
             name: pod.metadata.name.clone()?,
             labels: pod.metadata.labels.clone().unwrap_or_default(),
             ip,
+            ip6,
             ports,
         })
     }
@@ -214,12 +228,12 @@ pub enum Peer {
         /// Pod selector.
         pods: Option<Selector>,
     },
-    /// Addresses in `cidr` outside every `except`.
+    /// Addresses in `cidr` outside every `except`, of the block's family only.
     Block {
         /// The block.
-        cidr: Ipv4Net,
+        cidr: IpNet,
         /// Exceptions inside it.
-        except: Vec<Ipv4Net>,
+        except: Vec<IpNet>,
     },
 }
 
@@ -321,14 +335,14 @@ impl Policy {
 /// A peer that cannot be understood allows nothing: a selector that matches nothing.
 fn peer(peer: &networking::NetworkPolicyPeer) -> Option<Peer> {
     if let Some(block) = &peer.ip_block {
-        let Ok(cidr) = block.cidr.parse::<Ipv4Net>() else {
+        let Ok(cidr) = block.cidr.parse::<IpNet>() else {
             return None;
         };
         let except = block
             .except
             .iter()
             .flatten()
-            .filter_map(|e| e.parse::<Ipv4Net>().ok())
+            .filter_map(|e| e.parse::<IpNet>().ok())
             .map(|e| e.trunc())
             .collect();
         return Some(Peer::Block {
@@ -385,19 +399,19 @@ pub struct ServicePort {
     pub protocol: u8,
     /// The port on the cluster IP.
     pub port: u16,
-    /// The backends' addresses and target ports.
-    pub backends: Vec<(Ipv4Addr, u16)>,
+    /// The backends' addresses, of both families, and target ports.
+    pub backends: Vec<(IpAddr, u16)>,
 }
 
-/// A Service with an IPv4 cluster IP.
+/// A Service with a cluster IP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {
     /// Namespace.
     pub namespace: String,
     /// Name.
     pub name: String,
-    /// Its cluster IP.
-    pub ip: Ipv4Addr,
+    /// Its cluster IPs, at most one per family.
+    pub ips: Vec<IpAddr>,
     /// Its ports with their backends.
     pub ports: Vec<ServicePort>,
 }
@@ -406,16 +420,25 @@ impl Service {
     /// A Service from its object and its endpoint slices, with the backends kube-proxy would
     /// use: the ready ones, or the serving terminating ones when none is ready. Like
     /// kube-proxy, it ignores slice ports without a name or a number, or numbered 0. `None`
-    /// for Services without an IPv4 cluster IP.
+    /// for Services without a cluster IP.
     #[must_use]
     pub fn from_k8s(service: &core::Service, slices: &[&EndpointSlice]) -> Option<Self> {
         let spec = service.spec.as_ref()?;
-        let ip = spec
+        let mut ips: Vec<IpAddr> = Vec::new();
+        for ip in spec
             .cluster_ips
             .iter()
             .flatten()
             .chain(spec.cluster_ip.as_ref())
-            .find_map(|ip| ip.parse::<Ipv4Addr>().ok())?;
+            .filter_map(|ip| ip.parse::<IpAddr>().ok())
+        {
+            if !ips.iter().any(|known| known.is_ipv4() == ip.is_ipv4()) {
+                ips.push(ip);
+            }
+        }
+        if ips.is_empty() {
+            return None;
+        }
         let ports = spec
             .ports
             .iter()
@@ -425,7 +448,10 @@ impl Service {
                 let name = sp.name.clone().unwrap_or_default();
                 let mut ready = Vec::new();
                 let mut serving = Vec::new();
-                for slice in slices.iter().filter(|s| s.address_type == "IPv4") {
+                for slice in slices
+                    .iter()
+                    .filter(|s| s.address_type == "IPv4" || s.address_type == "IPv6")
+                {
                     let Some(number) = slice_port(slice, &name, proto) else {
                         continue;
                     };
@@ -434,7 +460,7 @@ impl Service {
                         let is_ready = conditions.and_then(|c| c.ready).unwrap_or(true);
                         let is_serving = conditions.and_then(|c| c.serving).unwrap_or(is_ready);
                         for address in &endpoint.addresses {
-                            let Ok(address) = address.parse::<Ipv4Addr>() else {
+                            let Ok(address) = address.parse::<IpAddr>() else {
                                 continue;
                             };
                             if is_ready {
@@ -458,7 +484,7 @@ impl Service {
         Some(Self {
             namespace: service.metadata.namespace.clone()?,
             name: service.metadata.name.clone()?,
-            ip,
+            ips,
             ports,
         })
     }
@@ -484,6 +510,8 @@ pub struct Local {
     pub ifindex: u32,
     /// The pod's address, from the agent's leases.
     pub ip: Option<Ipv4Addr>,
+    /// The pod's IPv6 address, from the agent's leases.
+    pub ip6: Option<Ipv6Addr>,
     /// The pod's namespace and name, when the plugin was told.
     pub pod: Option<(String, String)>,
 }
@@ -500,15 +528,17 @@ pub enum IdentityKey {
         /// The namespace's labels.
         namespace_labels: Labels,
     },
-    /// A Service's cluster IP.
+    /// A Service's cluster IP of one family.
     Service {
         /// Namespace.
         namespace: String,
         /// Name.
         name: String,
+        /// Whether it is the IPv6 cluster IP.
+        ipv6: bool,
     },
     /// The addresses whose longest matching prefix is this one.
-    Prefix(Ipv4Net),
+    Prefix(IpNet),
 }
 
 /// The agent's identity numbers. A number is never given to another key while the agent
@@ -545,10 +575,10 @@ impl Numbering {
     }
 }
 
-/// A pod interface's entry: its address (unspecified if unknown) and isolation flags.
+/// A pod interface's entry: its IPv4 address (unspecified if unknown) and isolation flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Endpoint {
-    /// The pod's address; packets it sends from another are dropped.
+    /// The pod's IPv4 address; packets it sends from another are dropped.
     pub addr: Ipv4Addr,
     /// [`ISOLATED_EGRESS`] and [`ISOLATED_INGRESS`].
     pub flags: u32,
@@ -605,10 +635,12 @@ impl RuleKey {
 pub struct State {
     /// `ENDPOINTS`: pod interfaces.
     pub endpoints: BTreeMap<u32, Endpoint>,
-    /// `IDENTITIES`: addresses of pods, Services and the node.
-    pub identities: BTreeMap<Ipv4Addr, u32>,
-    /// `CIDRS`: address-block prefixes.
-    pub cidrs: BTreeMap<Ipv4Net, u32>,
+    /// `ENDPOINTS6`: the IPv6 addresses of the pods that have one.
+    pub endpoints6: BTreeMap<u32, Ipv6Addr>,
+    /// `IDENTITIES` and `IDENTITIES6`: addresses of pods, Services and the node.
+    pub identities: BTreeMap<IpAddr, u32>,
+    /// `CIDRS` and `CIDRS6`: address-block prefixes.
+    pub cidrs: BTreeMap<IpNet, u32>,
     /// `POLICY`: allowed peers.
     pub rules: BTreeSet<RuleKey>,
 }
@@ -690,7 +722,7 @@ fn namespace_labels(cluster: &Cluster, namespace: &str) -> Labels {
 pub fn compute(
     cluster: &Cluster,
     local: &[Local],
-    host: &[Ipv4Addr],
+    host: &[IpAddr],
     numbering: &mut Numbering,
 ) -> State {
     let mut state = State::default();
@@ -699,18 +731,21 @@ pub fn compute(
     for &ip in host {
         state.identities.insert(ip, HOST);
     }
-    let services: Vec<(&Service, u32)> = cluster
+    // One identity per cluster IP, so each family follows its own backends.
+    let services: Vec<(&Service, bool, u32)> = cluster
         .services
         .iter()
-        .map(|s| {
+        .flat_map(|s| s.ips.iter().map(move |ip| (s, *ip)))
+        .map(|(s, ip)| {
             let key = IdentityKey::Service {
                 namespace: s.namespace.clone(),
                 name: s.name.clone(),
+                ipv6: ip.is_ipv6(),
             };
             let number = numbering.number(&key);
             used.insert(key);
-            state.identities.entry(s.ip).or_insert(number);
-            (s, number)
+            state.identities.entry(ip).or_insert(number);
+            (s, ip.is_ipv6(), number)
         })
         .collect();
     // Every address block and exception is a prefix with an identity.
@@ -747,14 +782,17 @@ pub fn compute(
                 flags,
             },
         );
+        if let Some(ip6) = endpoint.ip6 {
+            state.endpoints6.insert(endpoint.ifindex, ip6);
+        }
     }
     numbering.retain(&used);
     state
 }
 
-/// Groups the pods that have an address by label set and maps their addresses to the
-/// group's identity. The agent's own leases give local pods their address before the API
-/// does, and win over an address another pod object still claims.
+/// Groups the pods that have an address by label set and maps their addresses of both
+/// families to the group's identity. The agent's own leases give local pods their addresses
+/// before the API does, and win over an address another pod object still claims.
 fn label_groups<'a>(
     cluster: &'a Cluster,
     local: &[Local],
@@ -762,11 +800,16 @@ fn label_groups<'a>(
     used: &mut HashSet<IdentityKey>,
     state: &mut State,
 ) -> Vec<Group<'a>> {
-    let local_ips: HashMap<(&str, &str), Ipv4Addr> = local
+    let local_ips: HashMap<(&str, &str), Vec<IpAddr>> = local
         .iter()
         .filter_map(|l| {
             let (ns, name) = l.pod.as_ref()?;
-            Some(((ns.as_str(), name.as_str()), l.ip?))
+            let ips: Vec<IpAddr> =
+                l.ip.map(IpAddr::V4)
+                    .into_iter()
+                    .chain(l.ip6.map(IpAddr::V6))
+                    .collect();
+            (!ips.is_empty()).then_some(((ns.as_str(), name.as_str()), ips))
         })
         .collect();
     let mut groups: Vec<Group<'a>> = Vec::new();
@@ -775,10 +818,17 @@ fn label_groups<'a>(
     pods.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     for pod in pods {
         let name = (pod.namespace.as_str(), pod.name.as_str());
-        let leased = local_ips.get(&name).copied();
-        let Some(ip) = leased.or(pod.ip) else {
+        let leased = local_ips.get(&name);
+        let ips: Vec<IpAddr> = leased.cloned().unwrap_or_else(|| {
+            pod.ip
+                .map(IpAddr::V4)
+                .into_iter()
+                .chain(pod.ip6.map(IpAddr::V6))
+                .collect()
+        });
+        if ips.is_empty() {
             continue;
-        };
+        }
         let namespace_labels = namespace_labels(cluster, &pod.namespace);
         let key = IdentityKey::Labels {
             namespace: pod.namespace.clone(),
@@ -798,8 +848,10 @@ fn label_groups<'a>(
         });
         groups[index].ports.extend(pod.ports.iter().cloned());
         used.insert(key);
-        if leased.is_some() || !state.identities.contains_key(&ip) {
-            state.identities.insert(ip, number);
+        for ip in ips {
+            if leased.is_some() || !state.identities.contains_key(&ip) {
+                state.identities.insert(ip, number);
+            }
         }
     }
     groups
@@ -813,7 +865,7 @@ fn endpoint_rules(
     endpoint: &Local,
     pod: &Pod,
     groups: &[Group<'_>],
-    services: &[(&Service, u32)],
+    services: &[(&Service, bool, u32)],
 ) -> u32 {
     let selecting: Vec<&Policy> = cluster
         .policies
@@ -963,10 +1015,11 @@ pub fn allows(
     state: &State,
     ifindex: u32,
     direction: Direction,
-    addr: Ipv4Addr,
+    addr: impl Into<IpAddr>,
     protocol: u8,
     port: u16,
 ) -> bool {
+    let addr = addr.into();
     let identity = state.identities.get(&addr).copied();
     if identity == Some(HOST) {
         return true;
@@ -998,14 +1051,24 @@ pub fn allows(
     identity.is_some_and(|i| i != ANY && range(i)) || prefix.is_some_and(range) || range(ANY)
 }
 
-/// Allows the Service ports whose every backend the egress rules allow.
-fn allow_services(state: &mut State, endpoint: &Local, services: &[(&Service, u32)]) {
+/// Allows each cluster IP's Service ports whose every backend of that family the egress rules
+/// allow.
+fn allow_services(state: &mut State, endpoint: &Local, services: &[(&Service, bool, u32)]) {
+    let own = |addr: IpAddr| match addr {
+        IpAddr::V4(v4) => Some(v4) == endpoint.ip,
+        IpAddr::V6(v6) => Some(v6) == endpoint.ip6,
+    };
     let mut keys = Vec::new();
-    for (service, identity) in services {
+    for (service, ipv6, identity) in services {
         for port in &service.ports {
-            let allowed = !port.backends.is_empty()
-                && port.backends.iter().all(|&(addr, number)| {
-                    Some(addr) == endpoint.ip
+            let mut backends = port
+                .backends
+                .iter()
+                .filter(|(addr, _)| addr.is_ipv6() == *ipv6)
+                .peekable();
+            let allowed = backends.peek().is_some()
+                && backends.all(|&(addr, number)| {
+                    own(addr)
                         || allows(
                             state,
                             endpoint.ifindex,
@@ -1035,17 +1098,21 @@ pub enum Change {
     /// Add an allowed peer.
     AddRule(RuleKey),
     /// Add or change a prefix's identity.
-    SetCidr(Ipv4Net, u32),
+    SetCidr(IpNet, u32),
     /// Add or change an address's identity.
-    SetIdentity(Ipv4Addr, u32),
+    SetIdentity(IpAddr, u32),
+    /// Add or change a pod interface's IPv6 address.
+    SetEndpoint6(u32, Ipv6Addr),
     /// Add or change a pod interface.
     SetEndpoint(u32, Endpoint),
     /// Remove a pod interface.
     RemoveEndpoint(u32),
+    /// Remove a pod interface's IPv6 address.
+    RemoveEndpoint6(u32),
     /// Remove an address.
-    RemoveIdentity(Ipv4Addr),
+    RemoveIdentity(IpAddr),
     /// Remove a prefix.
-    RemoveCidr(Ipv4Net),
+    RemoveCidr(IpNet),
     /// Remove an allowed peer.
     RemoveRule(RuleKey),
 }
@@ -1078,6 +1145,13 @@ pub fn changes(current: &State, desired: &State) -> Vec<Change> {
     );
     out.extend(
         desired
+            .endpoints6
+            .iter()
+            .filter(|(k, v)| current.endpoints6.get(k) != Some(v))
+            .map(|(k, v)| Change::SetEndpoint6(*k, *v)),
+    );
+    out.extend(
+        desired
             .endpoints
             .iter()
             .filter(|(k, v)| current.endpoints.get(k) != Some(v))
@@ -1089,6 +1163,13 @@ pub fn changes(current: &State, desired: &State) -> Vec<Change> {
             .keys()
             .filter(|k| !desired.endpoints.contains_key(k))
             .map(|k| Change::RemoveEndpoint(*k)),
+    );
+    out.extend(
+        current
+            .endpoints6
+            .keys()
+            .filter(|k| !desired.endpoints6.contains_key(k))
+            .map(|k| Change::RemoveEndpoint6(*k)),
     );
     out.extend(
         current
@@ -1130,6 +1211,7 @@ mod tests {
             name: name.into(),
             labels: labels(pairs),
             ip: Some(Ipv4Addr::from(ip)),
+            ip6: None,
             ports: Vec::new(),
         }
     }
@@ -1138,6 +1220,7 @@ mod tests {
         Local {
             ifindex,
             ip: pod.ip,
+            ip6: pod.ip6,
             pod: Some((pod.namespace.clone(), pod.name.clone())),
         }
     }
@@ -1220,7 +1303,7 @@ mod tests {
         };
         let mut numbering = Numbering::above(0);
         let state = compute(&cluster, &[], &[], &mut numbering);
-        let id = |s: &State, p: &Pod| s.identities[&p.ip.unwrap()];
+        let id = |s: &State, p: &Pod| s.identities[&IpAddr::from(p.ip.unwrap())];
         assert_eq!(id(&state, &a), id(&state, &b));
         assert_ne!(id(&state, &a), id(&state, &c));
         assert!(id(&state, &a) >= FIRST_IDENTITY);
@@ -1268,7 +1351,7 @@ mod tests {
         let state = compute(
             &cluster,
             &locals,
-            &[Ipv4Addr::new(172, 18, 0, 2)],
+            &[IpAddr::from([172, 18, 0, 2])],
             &mut Numbering::above(0),
         );
         assert_eq!(state.endpoints[&10].flags, ISOLATED_INGRESS);
@@ -1427,11 +1510,11 @@ mod tests {
         Service {
             namespace: "ns".into(),
             name: name.into(),
-            ip: Ipv4Addr::from(ip),
+            ips: vec![Ipv4Addr::from(ip).into()],
             ports: vec![ServicePort {
                 protocol: TCP,
                 port: 80,
-                backends: backends.to_vec(),
+                backends: backends.iter().map(|&(a, p)| (a.into(), p)).collect(),
             }],
         }
     }
@@ -1536,7 +1619,7 @@ mod tests {
         );
         assert_eq!(
             backends(&service, &[&no_number, &zero, &usable]),
-            vec![(Ipv4Addr::new(10, 244, 2, 4), 8080)]
+            vec![(IpAddr::from([10, 244, 2, 4]), 8080)]
         );
         // A client whose egress rules allow every pod still cannot use a port without backends.
         let client = pod("ns", "client", [10, 244, 1, 3], &[("app", "client")]);
@@ -1584,23 +1667,34 @@ mod tests {
             addr: Ipv4Addr::new(10, 244, 1, 2),
             flags,
         };
-        let old_addr = Ipv4Addr::new(10, 244, 1, 3);
+        let old_addr = IpAddr::from([10, 244, 1, 3]);
+        let old6: Ipv6Addr = "fd00:10:244:1::3".parse().unwrap();
         let current = State {
             endpoints: BTreeMap::from([(1, endpoint(0)), (2, endpoint(0))]),
-            identities: BTreeMap::from([(old_addr, 300), (Ipv4Addr::new(10, 244, 1, 4), 301)]),
+            endpoints6: BTreeMap::from([(2, old6)]),
+            identities: BTreeMap::from([
+                (old_addr, 300),
+                (IpAddr::from([10, 244, 1, 4]), 301),
+                (IpAddr::V6(old6), 301),
+            ]),
             cidrs: BTreeMap::from([("10.0.0.0/8".parse().unwrap(), 302)]),
             rules: BTreeSet::from([rule(300), rule(301)]),
         };
+        let new6: Ipv6Addr = "fd00:10:244:1::2".parse().unwrap();
         let desired = State {
             endpoints: BTreeMap::from([(1, endpoint(ISOLATED_INGRESS))]),
-            identities: BTreeMap::from([(old_addr, 303)]),
-            cidrs: BTreeMap::from([("10.1.0.0/16".parse().unwrap(), 304)]),
+            endpoints6: BTreeMap::from([(1, new6)]),
+            identities: BTreeMap::from([(old_addr, 303), (IpAddr::V6(new6), 303)]),
+            cidrs: BTreeMap::from([
+                ("10.1.0.0/16".parse().unwrap(), 304),
+                ("fd00:10:244::/56".parse().unwrap(), 305),
+            ]),
             rules: BTreeSet::from([rule(300), rule(303)]),
         };
         let plan = changes(&current, &desired);
         let rank = |c: &Change| match c {
             Change::AddRule(_) | Change::SetCidr(..) => 0,
-            Change::SetIdentity(..) | Change::SetEndpoint(..) => 1,
+            Change::SetIdentity(..) | Change::SetEndpoint(..) | Change::SetEndpoint6(..) => 1,
             _ => 2,
         };
         assert!(
@@ -1611,6 +1705,11 @@ mod tests {
         assert!(plan.contains(&Change::SetIdentity(old_addr, 303)));
         assert!(plan.contains(&Change::SetEndpoint(1, endpoint(ISOLATED_INGRESS))));
         assert!(plan.contains(&Change::RemoveEndpoint(2)));
+        assert!(plan.contains(&Change::SetEndpoint6(1, new6)));
+        assert!(plan.contains(&Change::RemoveEndpoint6(2)));
+        assert!(plan.contains(&Change::SetIdentity(IpAddr::V6(new6), 303)));
+        assert!(plan.contains(&Change::RemoveIdentity(IpAddr::V6(old6))));
+        assert!(plan.contains(&Change::SetCidr("fd00:10:244::/56".parse().unwrap(), 305)));
         assert!(plan.contains(&Change::RemoveRule(rule(301))));
         assert!(!plan.contains(&Change::RemoveRule(rule(300))));
         assert_eq!(changes(&desired, &desired), Vec::new());
@@ -1739,12 +1838,12 @@ mod tests {
         }))
         .unwrap();
         let s = Service::from_k8s(&service, &[&slice]).unwrap();
-        assert_eq!(s.ip, Ipv4Addr::new(10, 96, 0, 10));
+        assert_eq!(s.ips, vec![IpAddr::from([10, 96, 0, 10])]);
         assert_eq!(
             s.ports[0].backends,
             vec![
-                (Ipv4Addr::new(10, 244, 1, 9), 8080),
-                (Ipv4Addr::new(10, 244, 3, 9), 8080)
+                (IpAddr::from([10, 244, 1, 9]), 8080),
+                (IpAddr::from([10, 244, 3, 9]), 8080)
             ]
         );
         assert_eq!(s.ports[1].backends, Vec::new(), "no slice serves dns");
@@ -1754,5 +1853,155 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(Service::from_k8s(&headless, &[]), None);
+        // Dual stack: both cluster IPs, and the backends of both slices.
+        let dual: core::Service = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": "ns", "name": "web"},
+            "spec": {"clusterIP": "fd00:10:96::a", "clusterIPs": ["fd00:10:96::a", "10.96.0.10"],
+                     "ports": [{"name": "http", "port": 80}]}
+        }))
+        .unwrap();
+        let slice6: EndpointSlice = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": "ns", "name": "web-2"},
+            "addressType": "IPv6",
+            "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}],
+            "endpoints": [{"addresses": ["fd00:10:244:1::9"], "conditions": {"ready": true}}]
+        }))
+        .unwrap();
+        let s = Service::from_k8s(&dual, &[&slice, &slice6]).unwrap();
+        assert_eq!(
+            s.ips,
+            vec![
+                "fd00:10:96::a".parse::<IpAddr>().unwrap(),
+                IpAddr::from([10, 96, 0, 10])
+            ]
+        );
+        assert_eq!(
+            s.ports[0].backends,
+            vec![
+                (IpAddr::from([10, 244, 1, 9]), 8080),
+                (IpAddr::from([10, 244, 3, 9]), 8080),
+                ("fd00:10:244:1::9".parse().unwrap(), 8080)
+            ]
+        );
+    }
+
+    /// A dual-stack pod in `ns` labelled `app=NAME`.
+    fn dual(name: &str, ip: [u8; 4], ip6: &str) -> Pod {
+        Pod {
+            ip6: Some(ip6.parse().unwrap()),
+            ..pod("ns", name, ip, &[("app", name)])
+        }
+    }
+
+    #[test]
+    fn peers_of_both_families_get_their_identities() {
+        let client = dual("client", [10, 244, 1, 3], "fd00:10:244:1::3");
+        let web = dual("web", [10, 244, 2, 4], "fd00:10:244:2::4");
+        let db = dual("db", [10, 244, 2, 5], "fd00:10:244:2::5");
+        let v6 = |p: &Pod| IpAddr::V6(p.ip6.unwrap());
+        let v4 = |p: &Pod| IpAddr::V4(p.ip.unwrap());
+        // Egress to the web pods by label, to the IPv4 pod range, and to the IPv6 range
+        // except db's address.
+        let mut p = policy("ns", Selector::labels(&[("app", "client")]));
+        p.egress = Some(vec![
+            Rule {
+                peers: Some(vec![Peer::Pods {
+                    namespaces: None,
+                    pods: Some(Selector::labels(&[("app", "web")])),
+                }]),
+                ports: vec![tcp(8080)],
+            },
+            Rule {
+                peers: Some(vec![Peer::Block {
+                    cidr: "10.244.0.0/16".parse().unwrap(),
+                    except: Vec::new(),
+                }]),
+                ports: vec![tcp(9000)],
+            },
+            Rule {
+                peers: Some(vec![Peer::Block {
+                    cidr: "fd00:10:244::/56".parse().unwrap(),
+                    except: vec!["fd00:10:244:2::5/128".parse().unwrap()],
+                }]),
+                ports: vec![tcp(9100)],
+            },
+        ]);
+        let svc = |name: &str, ips: [&str; 2], backends: Vec<(IpAddr, u16)>| Service {
+            namespace: "ns".into(),
+            name: name.into(),
+            ips: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+            ports: vec![ServicePort {
+                protocol: TCP,
+                port: 80,
+                backends,
+            }],
+        };
+        let cluster = Cluster {
+            pods: vec![client.clone(), web.clone(), db.clone()],
+            policies: vec![p],
+            services: vec![
+                svc(
+                    "web",
+                    ["10.96.0.10", "fd00:10:96::a"],
+                    vec![(v4(&web), 8080), (v6(&web), 8080)],
+                ),
+                // IPv4 backends on 9000 (allowed by the IPv4 block), IPv6 ones on 9100 with
+                // db among them (refused by the exception).
+                svc(
+                    "split",
+                    ["10.96.0.11", "fd00:10:96::b"],
+                    vec![(v4(&db), 9000), (v6(&web), 9100), (v6(&db), 9100)],
+                ),
+            ],
+            ..Cluster::default()
+        };
+        let node6: IpAddr = "fd00:10:244:1::1".parse().unwrap();
+        let state = compute(
+            &cluster,
+            &[local(3, &client)],
+            &[IpAddr::from([172, 18, 0, 2]), node6],
+            &mut Numbering::above(0),
+        );
+        assert_eq!(state.identities[&v4(&web)], state.identities[&v6(&web)]);
+        assert_ne!(state.identities[&v6(&web)], state.identities[&v6(&db)]);
+        assert_eq!(state.identities[&node6], HOST);
+        assert_eq!(state.endpoints6[&3], client.ip6.unwrap());
+        assert_eq!(state.endpoints[&3].addr, client.ip.unwrap());
+        let to = |addr: IpAddr, port| allows(&state, 3, Direction::Egress, addr, TCP, port);
+        assert!(
+            to(v6(&web), 8080) && to(v4(&web), 8080),
+            "labels cover both addresses"
+        );
+        assert!(!to(v6(&db), 8080));
+        assert!(to(v4(&db), 9000), "inside the IPv4 block");
+        assert!(!to(v6(&db), 9000), "an IPv4 block never matches IPv6");
+        assert!(to(v6(&web), 9100), "inside the IPv6 block");
+        assert!(!to(v6(&db), 9100), "the IPv6 exception");
+        assert!(!to(v4(&web), 9100), "an IPv6 block never matches IPv4");
+        assert!(to(node6, 22), "the node's IPv6 address is the host");
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        assert!(to(ip("10.96.0.10"), 80) && to(ip("fd00:10:96::a"), 80));
+        assert!(to(ip("10.96.0.11"), 80), "the IPv4 backends are allowed");
+        assert!(!to(ip("fd00:10:96::b"), 80), "one IPv6 backend is refused");
+        assert_ne!(
+            state.identities[&ip("10.96.0.11")],
+            state.identities[&ip("fd00:10:96::b")],
+            "one identity per cluster IP"
+        );
+    }
+
+    #[test]
+    fn a_pod_without_an_ipv6_address_gets_no_ipv6_entry() {
+        let old = pod("ns", "old", [10, 244, 1, 7], &[]);
+        let state = compute(
+            &Cluster {
+                pods: vec![old.clone()],
+                ..Cluster::default()
+            },
+            &[local(4, &old)],
+            &[],
+            &mut Numbering::above(0),
+        );
+        assert!(state.endpoints.contains_key(&4) && state.endpoints6.is_empty());
     }
 }

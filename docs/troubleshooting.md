@@ -97,7 +97,11 @@ wide`), with Geneve and WireGuard as above with the IPv6 pod CIDRs, and `ip -6 r
 proto 113` one /128 per local pod. Check `net.ipv6.conf.all.forwarding` on every node (the
 agent warns when it is 0). A node without an IPv6 pod CIDR keeps its agent waiting and the
 node `NotReady`: the agent logs `waiting for the node's IPv6 pod CIDR inside the cluster CIDR`,
-and kube-controller-manager needs both CIDRs in `--cluster-cidr`.
+and kube-controller-manager needs both CIDRs in `--cluster-cidr`. An agent that exits with
+`plexus-geneve would get MTU …` (or `plexus-wg`) runs on an interface whose MTU leaves the
+device less than the 1280 bytes IPv6 needs: raise the node interface's MTU to the value the
+message names. With policy on, `plexus observe --protocol icmpv6` and `--verdict dropped`
+show what IPv6 traffic the policies refuse, as for IPv4.
 
 ## A network policy refuses or allows the wrong traffic
 

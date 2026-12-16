@@ -36,7 +36,8 @@ same Mac, so it stays within that size and is stopped after each test round.
 ```sh
 scripts/vm up                         # create or start the VM, install kind and kubectl
 scripts/e2e --fresh                   # new 3-node cluster without kube-proxy, build and install plexus, run every check,
-                                      # then the dual-stack checks in a 2-node cluster (plexus-dual) made and deleted for them
+                                      # then the dual-stack checks, policy and flows included, in a 2-node cluster
+                                      # (plexus-dual) made and deleted for them
 scripts/cluster kubectl get pods -A   # kubectl inside the VM
 scripts/cluster down && scripts/vm down
 scripts/vm delete                     # remove the VM and its disk

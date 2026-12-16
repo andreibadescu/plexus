@@ -12,6 +12,13 @@ Usage: frames.py INTERFACE KIND PORT [COUNT]
   laterfrag the SYN's second fragment, the rest of its TCP header at offset 8
   flood   COUNT UDP packets from 192.0.2.1 to 192.0.2.2:9, from source port PORT upwards,
           each a new flow
+  syn6    a TCP SYN from [2001:db8::1]:PORT to [2001:db8::2]:80
+  ext6    the same SYN to port COUNT, behind a hop-by-hop and a destination options header
+  deep6   the same SYN behind seven destination options headers, one more than the
+          programs step over
+  cut6    an IPv6 UDP packet from [2001:db8::1]:PORT whose payload length ends after 2
+          bytes of its header; the frame carries the rest of the header after the packet
+  laterfrag6 the SYN's second IPv6 fragment, the rest of its TCP header at offset 8
 
 Run these as root in the node's network namespace on the host side of a pod's veth. The
 frames leave through the interface's egress hook, where the to_pod program sees them, and
@@ -22,10 +29,11 @@ Usage in a pod's network namespace:
 
   frames.py eth0 spoof PORT SOURCE DESTINATION
           a TCP SYN from SOURCE:PORT to DESTINATION:8080 out of the pod's interface, where
-          the from_pod program sees it on the host side
+          the from_pod program sees it on the host side; IPv6 for IPv6 addresses
   frames.py - udp PORT HOST [MESSAGE]
           sends MESSAGE (default "hostname") to HOST:PORT over UDP and prints "answered",
-          "refused" (an ICMP port-unreachable error arrived) or "timeout"
+          "refused" (an ICMP or ICMPv6 port-unreachable error arrived) or "timeout"; HOST
+          may be an IPv6 address
   frames.py - udpfrom PORT HOST [MESSAGE]
           the same from an unconnected socket; prints "answered from ADDRESS:PORT", the
           source of the reply, or "timeout"
@@ -76,6 +84,22 @@ def ipv4(protocol, payload, src=SRC, dst=DST, total=None, fragment=0, ident=0):
     return header[:10] + struct.pack("!H", checksum(header)) + header[12:] + payload
 
 
+SRC6 = socket.inet_pton(socket.AF_INET6, "2001:db8::1")
+DST6 = socket.inet_pton(socket.AF_INET6, "2001:db8::2")
+HOP_BY_HOP, DESTINATION_OPTIONS, FRAGMENT6 = 0, 60, 44
+
+
+def ipv6(next_header, payload, src=SRC6, dst=DST6, length=None):
+    """An IPv6 packet; length overrides its payload length."""
+    length = len(payload) if length is None else length
+    return struct.pack("!IHBB16s16s", 0x60000000, length, next_header, 64, src, dst) + payload
+
+
+def options(next_header):
+    """An 8-byte hop-by-hop or destination options header: one PadN option."""
+    return struct.pack("!BBBB4x", next_header, 0, 1, 4)
+
+
 def tcp_syn(sport, data_offset, dport=80):
     # 20 bytes whatever the data offset says, so the program can read up to the flags.
     return struct.pack("!HHIIBBHHH", sport, dport, 1, 0, data_offset << 4, 0x02, 65535, 0, 0)
@@ -86,9 +110,10 @@ def udp(sport):
 
 
 def ethernet(payload, vlan=None):
+    kind = 0x86DD if payload[0] >> 4 == 6 else 0x0800
     if vlan is None:
-        return DST_MAC + SRC_MAC + struct.pack("!H", 0x0800) + payload
-    return DST_MAC + SRC_MAC + struct.pack("!HHH", 0x8100, vlan, 0x0800) + payload
+        return DST_MAC + SRC_MAC + struct.pack("!H", kind) + payload
+    return DST_MAC + SRC_MAC + struct.pack("!HHH", 0x8100, vlan, kind) + payload
 
 
 def send(sock, frame):
@@ -101,8 +126,12 @@ def send(sock, frame):
         raise
 
 
+def family(host):
+    return socket.AF_INET6 if ":" in host else socket.AF_INET
+
+
 def udp_probe(port, host, message):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    with socket.socket(family(host), socket.SOCK_DGRAM) as sock:
         sock.settimeout(3)
         sock.connect((host, port))
         try:
@@ -207,9 +236,27 @@ def main():
         http_from(port, sys.argv[4], int(sys.argv[5]))
         return
     count = int(sys.argv[4]) if len(sys.argv) > 4 and kind == "flood" else 1
-    if kind == "spoof":
+    if kind == "spoof" and ":" in sys.argv[4]:
+        src = socket.inet_pton(socket.AF_INET6, sys.argv[4])
+        dst = socket.inet_pton(socket.AF_INET6, sys.argv[5])
+        frames = [ethernet(ipv6(6, tcp_syn(port, 5, dport=8080), src=src, dst=dst))]
+    elif kind == "spoof":
         src, dst = socket.inet_aton(sys.argv[4]), socket.inet_aton(sys.argv[5])
         frames = [ethernet(ipv4(6, tcp_syn(port, 5, dport=8080), src=src, dst=dst))]
+    elif kind == "syn6":
+        frames = [ethernet(ipv6(6, tcp_syn(port, 5)))]
+    elif kind == "ext6":
+        syn = tcp_syn(port, 5, dport=int(sys.argv[4]))
+        frames = [ethernet(ipv6(HOP_BY_HOP, options(DESTINATION_OPTIONS) + options(6) + syn))]
+    elif kind == "deep6":
+        headers = b"".join(options(DESTINATION_OPTIONS) for _ in range(6)) + options(6)
+        frames = [ethernet(ipv6(DESTINATION_OPTIONS, headers + tcp_syn(port, 5)))]
+    elif kind == "cut6":
+        frames = [ethernet(ipv6(17, udp(port), length=2))]
+    elif kind == "laterfrag6":
+        # Offset 1 (8 bytes), no more fragments.
+        fragment = struct.pack("!BBHI", 6, 0, 1 << 3, port)
+        frames = [ethernet(ipv6(FRAGMENT6, fragment + tcp_syn(port, 5)[8:]))]
     elif kind == "syn":
         frames = [ethernet(ipv4(6, tcp_syn(port, 5)))]
     elif kind == "short":

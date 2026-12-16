@@ -73,7 +73,7 @@ plexus: following flows on 3 nodes; Ctrl-C to stop
 | Option | Effect |
 | --- | --- |
 | `NAMESPACE` or `NAMESPACE/POD` | Only flows with a pod of that namespace, or that pod, at either end. |
-| `--protocol tcp\|udp\|icmp` | Only that protocol. |
+| `--protocol tcp\|udp\|icmp\|icmpv6` | Only that protocol. |
 | `--port N` | Only flows with port N at either end. |
 | `--verdict forwarded\|dropped` | Only flows network policies let through, or only those they dropped. |
 | `--last N` | How many recent flows to show (default 20). Each node keeps its last 1,024. |

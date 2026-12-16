@@ -5,12 +5,10 @@
   "required": ["clusterCIDR"],
   "if": { "properties": { "clusterCIDR": { "pattern": ":" } }, "required": ["clusterCIDR"] },
   "then": {
-    "$comment": "Network policy and plexus' Service balancing do not cover IPv6 yet.",
+    "$comment": "plexus' Service balancing does not cover IPv6 yet.",
     "properties": {
-      "policy": { "properties": { "enabled": { "const": false } }, "required": ["enabled"] },
       "services": { "properties": { "enabled": { "const": false } } }
-    },
-    "required": ["policy"]
+    }
   },
   "properties": {
     "clusterCIDR": {

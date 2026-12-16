@@ -220,6 +220,8 @@ pub enum Protocol {
     Udp,
     /// ICMP.
     Icmp,
+    /// ICMPv6.
+    Icmpv6,
     /// Another IP protocol, by number.
     Other(u8),
 }
@@ -232,6 +234,7 @@ impl Protocol {
             6 => Self::Tcp,
             17 => Self::Udp,
             1 => Self::Icmp,
+            58 => Self::Icmpv6,
             other => Self::Other(other),
         }
     }
@@ -243,6 +246,7 @@ impl std::fmt::Display for Protocol {
             Self::Tcp => f.write_str("TCP"),
             Self::Udp => f.write_str("UDP"),
             Self::Icmp => f.write_str("ICMP"),
+            Self::Icmpv6 => f.write_str("ICMPv6"),
             Self::Other(number) => write!(f, "IP/{number}"),
         }
     }
@@ -286,8 +290,8 @@ impl std::fmt::Display for PodName {
 /// One end of a flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
-    /// Its address.
-    pub ip: Ipv4Addr,
+    /// Its address, of either family.
+    pub ip: IpAddr,
     /// Its port, 0 for protocols without ports.
     pub port: u16,
     /// The pod holding the address, when plexus assigned it.
@@ -317,7 +321,7 @@ pub struct Flow {
     /// The packet's TCP flags, such as `SYN,ACK`, for TCP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_flags: Option<String>,
-    /// The packet's ICMP type and code, for ICMP.
+    /// The packet's ICMP or ICMPv6 type and code, for ICMP and ICMPv6.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icmp: Option<(u8, u8)>,
     /// Packets of the flow in this direction so far.
@@ -751,7 +755,7 @@ mod tests {
             event: FlowEvent::New,
             protocol: Protocol::Tcp,
             source: Endpoint {
-                ip: Ipv4Addr::new(10, 244, 1, 2),
+                ip: IpAddr::V4(Ipv4Addr::new(10, 244, 1, 2)),
                 port: 40000,
                 pod: Some(PodName {
                     namespace: "ns".into(),
@@ -759,7 +763,7 @@ mod tests {
                 }),
             },
             destination: Endpoint {
-                ip: Ipv4Addr::new(10, 244, 2, 2),
+                ip: IpAddr::V4(Ipv4Addr::new(10, 244, 2, 2)),
                 port: 8080,
                 pod: None,
             },
@@ -776,8 +780,32 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_str::<ObserveMessage>(&json).unwrap(),
-            ObserveMessage::Flow(Box::new(flow))
+            ObserveMessage::Flow(Box::new(flow.clone()))
         );
+        // IPv6 ends are plain address strings too, and ICMPv6 is a protocol of its own.
+        let ping6 = Flow {
+            protocol: Protocol::from_number(58),
+            source: Endpoint {
+                ip: "fd00:10:244::3".parse().unwrap(),
+                port: 0,
+                pod: None,
+            },
+            destination: Endpoint {
+                ip: "fd00:10:244:1::5".parse().unwrap(),
+                port: 0,
+                pod: None,
+            },
+            tcp_flags: None,
+            icmp: Some((128, 0)),
+            ..flow
+        };
+        let json = serde_json::to_string(&ping6).unwrap();
+        assert!(
+            json.contains(r#""protocol":"icmpv6","source":{"ip":"fd00:10:244::3","port":0},"destination":{"ip":"fd00:10:244:1::5","port":0},"icmp":[128,0]"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<Flow>(&json).unwrap(), ping6);
+        assert_eq!(Protocol::Icmpv6.to_string(), "ICMPv6");
         for message in [
             ObserveMessage::Following,
             ObserveMessage::Lost { count: 3 },

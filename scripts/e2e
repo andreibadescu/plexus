@@ -39,15 +39,15 @@ scripts/dev scripts/manifest --stdout --set image.repository=plexus.local/plexus
     --set logging.format=json --set routing.mode=wireguard \
     --set services.enabled=true --set apiServer.host=plexus-control-plane --set apiServer.port=6443 \
     > .local/e2e/plexus-wireguard.yaml
-# Dual stack, in its own cluster with kube-proxy: network policy and plexus' Services cover
-# IPv4 only, so both are off. Natively, and with WireGuard.
+# Dual stack, in its own cluster with kube-proxy: plexus' Services cover IPv4 only, so they
+# are off; network policy is on, as by default. Natively, and with WireGuard.
 for mode in native wireguard; do
     out=.local/e2e/plexus-dual.yaml
     [ "$mode" = native ] || out=.local/e2e/plexus-dual-$mode.yaml
     scripts/dev scripts/manifest --stdout --set image.repository=plexus.local/plexus \
         --set "image.tag=${tag#*:}" --set image.pullPolicy=Never \
         --set logging.format=json --set "routing.mode=$mode" \
-        --set 'clusterCIDR=10.244.0.0/16\,fd00:10:244::/56' --set policy.enabled=false \
+        --set 'clusterCIDR=10.244.0.0/16\,fd00:10:244::/56' \
         > "$out"
 done
 cp ".local/cli/plexus-linux-${platform#linux/}" .local/e2e/plexus

@@ -3,8 +3,8 @@
 
 # The CIDR every node's pod CIDR comes from. Pod traffic leaving it is masqueraded. For a
 # dual-stack cluster add the IPv6 CIDR after a comma, as the controller manager takes them:
-# 10.244.0.0/16,fd00:10:244::/56. An IPv6 CIDR needs policy.enabled and services.enabled
-# false for now: network policies and plexus' Services cover IPv4 only.
+# 10.244.0.0/16,fd00:10:244::/56. Network policy covers both families; an IPv6 CIDR needs
+# services.enabled false for now: plexus' Services cover IPv4 only.
 clusterCIDR: 10.244.0.0/16
 
 # Masquerade pod traffic leaving clusterCIDR with the node's address. Turn it off only

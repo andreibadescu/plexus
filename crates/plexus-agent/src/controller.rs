@@ -3,7 +3,7 @@
 //! flow log. One task owns the [`Datapath`], so the maps are written in one place.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -217,6 +217,7 @@ impl Controller<'_> {
                     policy::Local {
                         ifindex,
                         ip: lease.map(|l| l.ip),
+                        ip6: lease.and_then(|l| l.ip6),
                         pod: lease
                             .filter(|l| !l.pod.name.is_empty())
                             .map(|l| (l.pod.namespace.clone(), l.pod.name.clone())),
@@ -384,15 +385,13 @@ impl Controller<'_> {
     }
 }
 
-/// The node's own IPv4 addresses.
-async fn host_addresses(handle: &Handle) -> anyhow::Result<Vec<Ipv4Addr>> {
+/// The node's own addresses, of both families, link-local IPv6 addresses included.
+async fn host_addresses(handle: &Handle) -> anyhow::Result<Vec<IpAddr>> {
     let mut out = Vec::new();
     let mut addresses = handle.address().get().execute();
     while let Some(message) = addresses.try_next().await.context("listing addresses")? {
         for attribute in &message.attributes {
-            if let AddressAttribute::Address(IpAddr::V4(ip))
-            | AddressAttribute::Local(IpAddr::V4(ip)) = attribute
-            {
+            if let AddressAttribute::Address(ip) | AddressAttribute::Local(ip) = attribute {
                 out.push(*ip);
             }
         }

@@ -1,4 +1,4 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
-# WireGuard is a product name, not an identifier to put in backticks.
-doc-valid-idents = ["WireGuard", ".."]
+# WireGuard and ICMPv6 are names, not identifiers to put in backticks.
+doc-valid-idents = ["WireGuard", "ICMPv6", ".."]

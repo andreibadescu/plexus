@@ -5,9 +5,13 @@
 //! `PIN_ROOT/NODE/links`, so the programs keep enforcing while no agent runs. A new agent
 //! reuses the maps and replaces the program of each pinned link atomically. With policy off,
 //! nothing is pinned: the links close with the agent.
+//!
+//! The IPv6 maps (`ENDPOINTS6`, `IDENTITIES6`, `CIDRS6`, `CONNTRACK6`) sit next to the IPv4
+//! ones in the same directory and leave their layout unchanged, so an agent from before them
+//! finds its maps as it left them, and a new agent creates the IPv6 maps on first start.
 
 use std::collections::{BTreeSet, HashMap};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail};
@@ -18,7 +22,7 @@ use aya::programs::tc::{SchedClassifierLink, SchedClassifierLinkId};
 use aya::programs::{LinkOrder, SchedClassifier, TcAttach, TcAttachType};
 use aya::util::KernelVersion;
 use aya::{Ebpf, EbpfLoader};
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use tracing::{debug, info, warn};
 
 use crate::policy::{Change, Direction, Endpoint, RuleKey, State};
@@ -36,7 +40,17 @@ const MAPS_VERSION: &str = "v1";
 pub const SERVICES_DIR: &str = "services";
 
 /// The pinned policy maps.
-const POLICY_MAPS: [&str; 5] = ["ENDPOINTS", "IDENTITIES", "CIDRS", "POLICY", "CONNTRACK"];
+const POLICY_MAPS: [&str; 9] = [
+    "ENDPOINTS",
+    "IDENTITIES",
+    "CIDRS",
+    "POLICY",
+    "CONNTRACK",
+    "ENDPOINTS6",
+    "IDENTITIES6",
+    "CIDRS6",
+    "CONNTRACK6",
+];
 
 /// The programs and the hook of the pod interface each runs on.
 const PROGRAMS: [(&str, TcAttachType); 2] = [
@@ -83,6 +97,9 @@ struct PolicyMaps {
     endpoints: BpfHashMap<MapData, u32, [u8; 8]>,
     identities: BpfHashMap<MapData, [u8; 4], u32>,
     cidrs: LpmTrie<MapData, [u8; 4], u32>,
+    endpoints6: BpfHashMap<MapData, u32, [u8; 16]>,
+    identities6: BpfHashMap<MapData, [u8; 16], u32>,
+    cidrs6: LpmTrie<MapData, [u8; 16], u32>,
     rules: LpmTrie<MapData, [u8; 12], u8>,
     drops: PerCpuArray<MapData, u64>,
 }
@@ -228,6 +245,9 @@ impl Datapath {
                 endpoints: BpfHashMap::try_from(take("ENDPOINTS")?)?,
                 identities: BpfHashMap::try_from(take("IDENTITIES")?)?,
                 cidrs: LpmTrie::try_from(take("CIDRS")?)?,
+                endpoints6: BpfHashMap::try_from(take("ENDPOINTS6")?)?,
+                identities6: BpfHashMap::try_from(take("IDENTITIES6")?)?,
+                cidrs6: LpmTrie::try_from(take("CIDRS6")?)?,
                 rules: LpmTrie::try_from(take("POLICY")?)?,
                 drops: PerCpuArray::try_from(take("DROPS")?)?,
             })
@@ -255,14 +275,31 @@ impl Datapath {
         for (ifindex, value) in maps.endpoints.iter().flatten() {
             state.endpoints.insert(ifindex, decode_endpoint(value));
         }
+        for (ifindex, addr) in maps.endpoints6.iter().flatten() {
+            state.endpoints6.insert(ifindex, Ipv6Addr::from(addr));
+        }
         for (addr, identity) in maps.identities.iter().flatten() {
-            state.identities.insert(Ipv4Addr::from(addr), identity);
+            state
+                .identities
+                .insert(Ipv4Addr::from(addr).into(), identity);
+        }
+        for (addr, identity) in maps.identities6.iter().flatten() {
+            state
+                .identities
+                .insert(Ipv6Addr::from(addr).into(), identity);
         }
         for (key, identity) in maps.cidrs.iter().flatten() {
             let prefix = u8::try_from(key.prefix_len()).ok();
             if let Some(net) = prefix.and_then(|p| Ipv4Net::new(Ipv4Addr::from(key.data()), p).ok())
             {
-                state.cidrs.insert(net, identity);
+                state.cidrs.insert(net.into(), identity);
+            }
+        }
+        for (key, identity) in maps.cidrs6.iter().flatten() {
+            let prefix = u8::try_from(key.prefix_len()).ok();
+            if let Some(net) = prefix.and_then(|p| Ipv6Net::new(Ipv6Addr::from(key.data()), p).ok())
+            {
+                state.cidrs.insert(net.into(), identity);
             }
         }
         for key in maps.rules.keys().flatten() {
@@ -503,17 +540,31 @@ fn write(maps: &mut PolicyMaps, changes: &[Change]) -> anyhow::Result<()> {
         let result = match change {
             Change::AddRule(rule) => maps.rules.insert(&encode_rule(rule), &1, 0),
             Change::RemoveRule(rule) => maps.rules.remove(&encode_rule(rule)),
-            Change::SetCidr(net, identity) => maps.cidrs.insert(&encode_cidr(*net), identity, 0),
-            Change::RemoveCidr(net) => maps.cidrs.remove(&encode_cidr(*net)),
-            Change::SetIdentity(addr, identity) => {
+            Change::SetCidr(IpNet::V4(net), identity) => {
+                maps.cidrs.insert(&encode_cidr(*net), identity, 0)
+            }
+            Change::SetCidr(IpNet::V6(net), identity) => {
+                maps.cidrs6.insert(&encode_cidr6(*net), identity, 0)
+            }
+            Change::RemoveCidr(IpNet::V4(net)) => maps.cidrs.remove(&encode_cidr(*net)),
+            Change::RemoveCidr(IpNet::V6(net)) => maps.cidrs6.remove(&encode_cidr6(*net)),
+            Change::SetIdentity(IpAddr::V4(addr), identity) => {
                 maps.identities.insert(&addr.octets(), identity, 0)
             }
-            Change::RemoveIdentity(addr) => maps.identities.remove(&addr.octets()),
+            Change::SetIdentity(IpAddr::V6(addr), identity) => {
+                maps.identities6.insert(&addr.octets(), identity, 0)
+            }
+            Change::RemoveIdentity(IpAddr::V4(addr)) => maps.identities.remove(&addr.octets()),
+            Change::RemoveIdentity(IpAddr::V6(addr)) => maps.identities6.remove(&addr.octets()),
             Change::SetEndpoint(ifindex, endpoint) => {
                 maps.endpoints
                     .insert(ifindex, &encode_endpoint(endpoint), 0)
             }
             Change::RemoveEndpoint(ifindex) => maps.endpoints.remove(ifindex),
+            Change::SetEndpoint6(ifindex, addr) => {
+                maps.endpoints6.insert(ifindex, &addr.octets(), 0)
+            }
+            Change::RemoveEndpoint6(ifindex) => maps.endpoints6.remove(ifindex),
         };
         result.with_context(|| format!("writing {change:?}"))?;
     }
@@ -537,6 +588,11 @@ fn decode_endpoint(value: [u8; 8]) -> Endpoint {
 }
 
 fn encode_cidr(net: Ipv4Net) -> Key<[u8; 4]> {
+    Key::new(u32::from(net.prefix_len()), net.network().octets())
+}
+
+/// `struct cidr6_key`: the prefix length, then the address in network order.
+fn encode_cidr6(net: Ipv6Net) -> Key<[u8; 16]> {
     Key::new(u32::from(net.prefix_len()), net.network().octets())
 }
 
@@ -636,5 +692,13 @@ mod tests {
         assert_eq!(decode_endpoint(value), endpoint);
         let cidr = encode_cidr("10.244.0.0/16".parse().unwrap());
         assert_eq!((cidr.prefix_len(), cidr.data()), (16, [10, 244, 0, 0]));
+        let cidr6 = encode_cidr6("fd00:10:244::/56".parse().unwrap());
+        assert_eq!(cidr6.prefix_len(), 56);
+        assert_eq!(
+            Ipv6Addr::from(cidr6.data()),
+            "fd00:10:244::".parse::<Ipv6Addr>().unwrap(),
+            "the address in network order, as the trie compares it"
+        );
+        assert_eq!(&cidr6.data()[..4], &[0xfd, 0, 0, 0x10]);
     }
 }

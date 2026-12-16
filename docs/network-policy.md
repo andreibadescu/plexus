@@ -13,17 +13,28 @@ pod's interface. It is on by default (`policy.enabled`, see [configuration](conf
   Selectors support `matchLabels` and the `In`, `NotIn`, `Exists` and `DoesNotExist`
   expressions; `kubernetes.io/metadata.name` selects a namespace by name. Address blocks
   match pod addresses too.
+- **Both families.** In a [dual-stack](installation.md#dual-stack) cluster, IPv6 is judged
+  by the same rules as IPv4: a selector matches both addresses of a pod, and an `ipBlock`
+  matches addresses of its own family only, so `10.0.0.0/8` never admits IPv6 and
+  `fd00::/8` never admits IPv4.
 - **Ports** by protocol (TCP, UDP, SCTP), number, name and range (`endPort`). A rule without
-  ports allows every port and protocol, ICMP included.
-- **Replies pass.** Replies to an allowed connection, and ICMP errors about it, pass in both
-  directions whatever the other side's policies.
+  ports allows every port and protocol, ICMP and ICMPv6 included. IPv6 extension headers do
+  not hide the ports: the programs step over up to six of them, and drop a packet whose
+  transport header they cannot find.
+- **Replies pass.** Replies to an allowed connection, and ICMP or ICMPv6 errors about it,
+  pass in both directions whatever the other side's policies.
+- **Pods keep their own addresses.** A pod's packets with a source other than its own
+  address of that family are dropped, and IPv6 from a pod without an IPv6 address (one
+  started before its node had an IPv6 pod CIDR) too. IPv6 neighbour discovery and multicast
+  listener messages addressed within the link pass, as ARP does.
 - **The pod's node** can always reach the pod and be reached from it, so kubelet probes work
   under any policy.
 - **Services.** An egress rule judges a connection to a Service's cluster IP by its backends:
   it is allowed when every ready backend of that port is allowed. Egress rules can therefore
   name the pods behind a Service, and a pod reaches it by name once DNS is allowed too. The
   backends are the ones kube-proxy uses: endpoint slice ports without a name, without a
-  number or numbered 0 give none, and a Service port without backends is refused. With
+  number or numbered 0 give none, and a Service port without backends is refused. Each
+  cluster IP of a dual-stack Service follows the backends of its own family. With
   plexus balancing Services (`services.enabled`), the pod's packets already carry the address
   of the backend chosen, so that backend decides.
 - **From the first packet.** A new pod's ADD returns only once its rules are in place, so its
@@ -94,7 +105,8 @@ so replies and the rest of a connection pass without another decision.
 
 ## Limits
 
-- IPv4 only. Other traffic is not filtered; plexus routes only IPv4.
+- IPv4 and IPv6 are filtered; other traffic, such as ARP, passes. ICMP and ICMPv6 cannot
+  be allowed by type: a rule allows them with every protocol or not at all.
 - Host-network pods are not selected: their traffic is their node's, and other nodes'
   addresses are matched by `ipBlock` rules or rules for every peer. NodePort traffic that
   kube-proxy rewrote to a node's address counts as that node's.
@@ -111,14 +123,16 @@ so replies and the rest of a connection pass without another decision.
 - A connection allowed once stays allowed while its entry in the connection table lasts,
   even if a policy change would now refuse it. An entry lasts until 6 hours (TCP) or 2
   minutes (other protocols) pass without a packet, or until the table, which holds 65,536
-  connections per node, needs the room for newer ones and evicts the least recently used. A
+  connections per node and family, needs the room for newer ones and evicts the least
+  recently used. A
   connection whose entry is gone is judged again at its next packet, by the policies then in
   force.
 - Only a fragmented packet's first fragment is judged. Later fragments carry no ports and
   pass, and without the first fragment the receiver cannot reassemble the packet.
 - Named ports in egress rules resolve per identity: if pods with the same labels name a port
   differently, every number is allowed.
-- The maps hold 65,536 rules, 4,096 address prefixes and 1,024 pod interfaces per node, far
+- The maps hold 65,536 rules, 4,096 address prefixes of each family and 1,024 pod
+  interfaces per node, far
   above the kubelet's default of 110 pods. A sync that does not fit fails
   (`plexus_policy_syncs_total{result="error"}`) and leaves the entries that fit; a pod
   interface without an entry has all its traffic dropped.

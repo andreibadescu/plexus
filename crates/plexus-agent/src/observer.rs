@@ -4,7 +4,7 @@
 //! and reported to flow requests, and pod networking carries on.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -92,21 +92,20 @@ pub async fn publish(shared: &Shared, datapath: &Datapath, batch: &[RawEvent]) {
     if batch.is_empty() {
         return;
     }
-    let pods: HashMap<Ipv4Addr, PodName> = shared
+    let pods: HashMap<IpAddr, PodName> = shared
         .pool
         .lock()
         .await
         .leases()
         .into_iter()
         .filter(|lease| !lease.pod.name.is_empty())
-        .map(|lease| {
-            (
-                lease.ip,
-                PodName {
-                    namespace: lease.pod.namespace,
-                    name: lease.pod.name,
-                },
-            )
+        .flat_map(|lease| {
+            let name = PodName {
+                namespace: lease.pod.namespace,
+                name: lease.pod.name,
+            };
+            let ip6 = lease.ip6.map(|ip6| (IpAddr::V6(ip6), name.clone()));
+            std::iter::once((IpAddr::V4(lease.ip), name)).chain(ip6)
         })
         .collect();
     let now = SystemTime::now()

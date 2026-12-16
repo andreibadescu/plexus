@@ -608,20 +608,23 @@ async fn set_up_routing(
     if !matches!(config.routing, Routing::WireGuard { .. }) {
         remove_device(wireguard::DEVICE, wireguard::remove(handle).await);
     }
-    let (why, overhead) = match config.routing {
+    let (why, overhead, device) = match config.routing {
         Routing::Native => return Ok((None, None)),
         Routing::Geneve { .. } => (
             "the Geneve overlay cannot be set up on this node (routing.mode=native routes without it)",
             overlay::OVERHEAD,
+            overlay::DEVICE,
         ),
         Routing::WireGuard { .. } => (
             "WireGuard cannot be set up on this node (routing.mode=native routes without it)",
             wireguard::OVERHEAD,
+            wireguard::DEVICE,
         ),
     };
     let local = internal_ip.context("the node has no InternalIP")?;
     let underlay = overlay::underlay_mtu(handle, local).await.context(why)?;
     let mtu = underlay.saturating_sub(overhead);
+    overlay::check_ipv6_mtu(pod_cidr6.is_some(), device, mtu, underlay)?;
     if config.mtu.is_some_and(|m| m > mtu) {
         warn!(
             pod_mtu = config.mtu,

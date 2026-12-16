@@ -65,6 +65,26 @@ pub const fn inner_mtu(underlay: u32) -> u32 {
     underlay.saturating_sub(OVERHEAD)
 }
 
+/// The smallest MTU IPv6 works with; Linux turns IPv6 off on a device below it.
+pub const IPV6_MIN_MTU: u32 = 1280;
+
+/// Refuses, in a dual-stack cluster (`ipv6`), an overlay or WireGuard `device` whose MTU,
+/// `underlay` less the encapsulation, is below [`IPV6_MIN_MTU`]: the device would carry IPv4
+/// alone between the nodes.
+///
+/// # Errors
+///
+/// Names both MTUs and the underlay MTU that would do.
+pub fn check_ipv6_mtu(ipv6: bool, device: &str, mtu: u32, underlay: u32) -> anyhow::Result<()> {
+    if ipv6 && mtu < IPV6_MIN_MTU {
+        bail!(
+            "{device} would get MTU {mtu}, the node interface's {underlay} less the encapsulation, below the {IPV6_MIN_MTU} IPv6 needs in a dual-stack cluster; the node interface needs an MTU of at least {}",
+            underlay + (IPV6_MIN_MTU - mtu)
+        );
+    }
+    Ok(())
+}
+
 /// What changed since the overlay was set up from the node's address `local` and the MTU
 /// `underlay` of the interface holding it, given the address and MTU found now (`None`:
 /// not known now). The agent then exits, and the next one sets the overlay up again.
@@ -336,6 +356,31 @@ mod tests {
             LinkInfo::Data(InfoData::Geneve(data)),
         ]));
         link
+    }
+
+    #[test]
+    fn an_overlay_mtu_below_1280_stops_a_dual_stack_agent() {
+        // Geneve on a 1300-byte interface leaves 1264; WireGuard on 1330 leaves 1270.
+        let geneve = check_ipv6_mtu(true, DEVICE, inner_mtu(1300), 1300).unwrap_err();
+        let text = geneve.to_string();
+        assert!(
+            text.contains("plexus-geneve would get MTU 1264")
+                && text.contains("interface's 1300")
+                && text.contains("at least 1316"),
+            "{text}"
+        );
+        let text = check_ipv6_mtu(true, "plexus-wg", 1270, 1330)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains("MTU 1270") && text.contains("at least 1340"),
+            "{text}"
+        );
+        assert!(check_ipv6_mtu(true, DEVICE, IPV6_MIN_MTU, 1316).is_ok());
+        assert!(
+            check_ipv6_mtu(false, DEVICE, inner_mtu(1300), 1300).is_ok(),
+            "an IPv4 cluster sets the device up"
+        );
     }
 
     #[test]

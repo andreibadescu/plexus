@@ -36,9 +36,9 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
   admission policy keeps each agent to its own node: it may set only that node's WireGuard
   key.
 - **NetworkPolicy in eBPF.** Pod and namespace selectors, address blocks, named ports and
-  ranges, ingress and egress, decided by label identities with a few map lookups per new
-  connection. Stateful, enforced from a pod's first packet, and kept in force while the agent
-  restarts.
+  ranges, ingress and egress, for IPv4 and IPv6, decided by label identities with a few map
+  lookups per new connection. Stateful, enforced from a pod's first packet, and kept in force
+  while the agent restarts.
 - **Services without kube-proxy.** Cluster IPs are balanced where pods and the node connect,
   so packets carry the backend's address from the first one; NodePorts, external and
   load-balancer IPs are translated on the node's interfaces. Backends and traffic policies as
@@ -55,8 +55,9 @@ kubectl apply -f https://github.com/andreibadescu/plexus/releases/latest/downloa
   kube-proxy: 105 checks, from "pods on different nodes connect" to "policy holds while the
   agent is away" and pods across a network that drops their addresses, over Geneve and
   WireGuard, with nothing readable on the wire, and pods and Services reached from an FRR
-  router that learned their routes over BGP. Then 10 more in a dual-stack cluster: IPv6
-  between pods natively, over Geneve and in WireGuard, IPv6 Services and masquerade.
+  router that learned their routes over BGP. Then 21 more in a dual-stack cluster: IPv6
+  between pods natively, over Geneve and in WireGuard, IPv6 Services and masquerade, and
+  network policy, spoofed sources and flows over IPv6.
 
 ## How it works
 
@@ -132,7 +133,8 @@ plexus-worker         ready  0.3.0    10.244.1.0/24  2/253      2       ok, 12s 
 | Agents limited to their own node's key annotation (admission policy) | done |
 | BGP: Service load-balancer and external IPs, peers chosen per node | done |
 | IPv6 and dual stack: pod addresses, routing and masquerade | done |
-| IPv6 and dual stack: network policy and flows, Services, BGP | next |
+| IPv6 and dual stack: network policy and flows | done |
+| IPv6 and dual stack: Services, BGP | next |
 | Services: session affinity and health-check node ports | planned |
 | WireGuard key rotation on a schedule | planned |
 

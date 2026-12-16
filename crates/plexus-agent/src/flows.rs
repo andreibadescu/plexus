@@ -4,14 +4,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
 use plexus_api::{Direction, Endpoint, Flow, FlowEvent, PodName, Protocol, Verdict};
 use tokio::sync::broadcast;
 
 /// The size of `struct flow_event` in `bpf/datapath.bpf.c`.
-pub const EVENT_SIZE: usize = 40;
+pub const EVENT_SIZE: usize = 64;
 
 /// How many recent flows each agent keeps for `plexus observe`.
 pub const RECENT: usize = 1024;
@@ -25,9 +25,9 @@ pub struct RawEvent {
     /// The interface it crossed.
     pub ifindex: u32,
     /// Source address.
-    pub saddr: Ipv4Addr,
+    pub saddr: IpAddr,
     /// Destination address.
-    pub daddr: Ipv4Addr,
+    pub daddr: IpAddr,
     /// Source port, 0 without ports.
     pub sport: u16,
     /// Destination port, 0 without ports.
@@ -53,7 +53,9 @@ pub struct RawEvent {
 }
 
 /// Decodes one event, laid out as `struct flow_event` in native byte order with addresses in
-/// network order. Returns `None` for a record of the wrong size or with unknown values.
+/// network order: 16 bytes each, of which an IPv4 address takes the first 4, and the family
+/// (4 or 6) in the last byte. Returns `None` for a record of the wrong size or with unknown
+/// values.
 #[must_use]
 pub fn decode(bytes: &[u8]) -> Option<RawEvent> {
     let bytes: &[u8; EVENT_SIZE] = bytes.try_into().ok()?;
@@ -65,22 +67,31 @@ pub fn decode(bytes: &[u8]) -> Option<RawEvent> {
         word.copy_from_slice(&bytes[at..at + 8]);
         u64::from_ne_bytes(word)
     };
-    let ip_at = |at: usize| Ipv4Addr::new(bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]);
+    let family = bytes[63];
+    let ip_at = |at: usize| -> Option<IpAddr> {
+        let mut octets = [0; 16];
+        octets.copy_from_slice(&bytes[at..at + 16]);
+        match family {
+            4 => Some(Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]).into()),
+            6 => Some(Ipv6Addr::from(octets).into()),
+            _ => None,
+        }
+    };
     let event = RawEvent {
         ifindex: u32_at(0),
-        saddr: ip_at(4),
-        daddr: ip_at(8),
-        sport: u16_at(12),
-        dport: u16_at(14),
-        packets: u64_at(16),
-        bytes: u64_at(24),
-        protocol: bytes[32],
-        direction: bytes[33],
-        kind: bytes[34],
-        tcp_flags: bytes[35],
-        icmp_type: bytes[36],
-        icmp_code: bytes[37],
-        verdict: bytes[38],
+        saddr: ip_at(4)?,
+        daddr: ip_at(20)?,
+        sport: u16_at(36),
+        dport: u16_at(38),
+        packets: u64_at(40),
+        bytes: u64_at(48),
+        protocol: bytes[56],
+        direction: bytes[57],
+        kind: bytes[58],
+        tcp_flags: bytes[59],
+        icmp_type: bytes[60],
+        icmp_code: bytes[61],
+        verdict: bytes[62],
     };
     (event.direction <= 1 && (1..=2).contains(&event.kind) && event.verdict <= 1).then_some(event)
 }
@@ -118,10 +129,10 @@ pub fn flow<S: BuildHasher>(
     node: &str,
     interface: &str,
     time_ms: u64,
-    pods: &HashMap<Ipv4Addr, PodName, S>,
+    pods: &HashMap<IpAddr, PodName, S>,
 ) -> Flow {
     let protocol = Protocol::from_number(event.protocol);
-    let endpoint = |ip: Ipv4Addr, port: u16| Endpoint {
+    let endpoint = |ip: IpAddr, port: u16| Endpoint {
         ip,
         port,
         pod: pods.get(&ip).cloned(),
@@ -144,7 +155,8 @@ pub fn flow<S: BuildHasher>(
         source: endpoint(event.saddr, event.sport),
         destination: endpoint(event.daddr, event.dport),
         tcp_flags: (protocol == Protocol::Tcp).then(|| tcp_flags(event.tcp_flags)),
-        icmp: (protocol == Protocol::Icmp).then_some((event.icmp_type, event.icmp_code)),
+        icmp: matches!(protocol, Protocol::Icmp | Protocol::Icmpv6)
+            .then_some((event.icmp_type, event.icmp_code)),
         packets: event.packets,
         bytes: event.bytes,
         verdict: if event.verdict == 0 {
@@ -204,16 +216,37 @@ impl FlowLog {
 mod tests {
     use super::*;
 
+    fn address(octets: &[u8]) -> [u8; 16] {
+        let mut padded = [0; 16];
+        padded[..octets.len()].copy_from_slice(octets);
+        padded
+    }
+
     fn event_bytes() -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(&7u32.to_ne_bytes());
-        b.extend_from_slice(&[10, 244, 1, 5]);
-        b.extend_from_slice(&[10, 244, 2, 3]);
+        b.extend_from_slice(&address(&[10, 244, 1, 5]));
+        b.extend_from_slice(&address(&[10, 244, 2, 3]));
         b.extend_from_slice(&40312u16.to_ne_bytes());
         b.extend_from_slice(&8080u16.to_ne_bytes());
         b.extend_from_slice(&6u64.to_ne_bytes());
         b.extend_from_slice(&518u64.to_ne_bytes());
-        b.extend_from_slice(&[6, 0, 2, 0x11, 0, 0, 0, 0]);
+        b.extend_from_slice(&[6, 0, 2, 0x11, 0, 0, 0, 4]);
+        b
+    }
+
+    fn event6_bytes() -> Vec<u8> {
+        let source: Ipv6Addr = "fd00:10:244::3".parse().unwrap();
+        let destination: Ipv6Addr = "fd00:10:244:1::5".parse().unwrap();
+        let mut b = Vec::new();
+        b.extend_from_slice(&9u32.to_ne_bytes());
+        b.extend_from_slice(&source.octets());
+        b.extend_from_slice(&destination.octets());
+        b.extend_from_slice(&0u16.to_ne_bytes());
+        b.extend_from_slice(&0u16.to_ne_bytes());
+        b.extend_from_slice(&1u64.to_ne_bytes());
+        b.extend_from_slice(&118u64.to_ne_bytes());
+        b.extend_from_slice(&[58, 0, 1, 0, 128, 0, 1, 6]);
         b
     }
 
@@ -223,34 +256,55 @@ mod tests {
         assert_eq!(bytes.len(), EVENT_SIZE);
         let event = decode(&bytes).unwrap();
         assert_eq!(event.ifindex, 7);
-        assert_eq!(event.saddr, Ipv4Addr::new(10, 244, 1, 5));
-        assert_eq!(event.daddr, Ipv4Addr::new(10, 244, 2, 3));
+        assert_eq!(event.saddr, IpAddr::from([10, 244, 1, 5]));
+        assert_eq!(event.daddr, IpAddr::from([10, 244, 2, 3]));
         assert_eq!((event.sport, event.dport), (40312, 8080));
         assert_eq!((event.packets, event.bytes), (6, 518));
         assert_eq!((event.protocol, event.direction, event.kind), (6, 0, 2));
         assert_eq!(tcp_flags(event.tcp_flags), "FIN,ACK");
         assert_eq!(event.verdict, 0);
         let mut dropped = event_bytes();
-        dropped[38] = 1;
+        dropped[62] = 1;
         let event = decode(&dropped).unwrap();
         assert_eq!(
             flow(&event, "n1", "plx0", 0, &HashMap::new()).verdict,
             Verdict::Dropped
         );
+        // An IPv6 event: a dropped ICMPv6 echo request.
+        let bytes = event6_bytes();
+        assert_eq!(bytes.len(), EVENT_SIZE);
+        let event = decode(&bytes).unwrap();
+        assert_eq!(event.ifindex, 9);
+        assert_eq!(event.saddr, "fd00:10:244::3".parse::<IpAddr>().unwrap());
+        assert_eq!(event.daddr, "fd00:10:244:1::5".parse::<IpAddr>().unwrap());
+        assert_eq!((event.packets, event.bytes, event.protocol), (1, 118, 58));
+        let ping = flow(&event, "n1", "plx1", 0, &HashMap::new());
+        assert_eq!(ping.protocol, Protocol::Icmpv6);
+        assert_eq!(ping.icmp, Some((128, 0)));
+        assert_eq!(ping.verdict, Verdict::Dropped);
+        assert_eq!(ping.event, FlowEvent::New);
     }
 
     #[test]
     fn malformed_events_are_ignored() {
         let bytes = event_bytes();
-        assert_eq!(decode(&bytes[..39]), None);
+        assert_eq!(decode(&bytes[..63]), None);
+        assert_eq!(
+            decode(&bytes[..40]),
+            None,
+            "the IPv4-only layout of earlier versions"
+        );
         let mut bad = bytes.clone();
-        bad[33] = 2; // direction
+        bad[57] = 2; // direction
         assert_eq!(decode(&bad), None);
         let mut bad = bytes.clone();
-        bad[34] = 0; // kind
+        bad[58] = 0; // kind
+        assert_eq!(decode(&bad), None);
+        let mut bad = bytes.clone();
+        bad[62] = 2; // verdict
         assert_eq!(decode(&bad), None);
         let mut bad = bytes;
-        bad[38] = 2; // verdict
+        bad[63] = 5; // family
         assert_eq!(decode(&bad), None);
     }
 
@@ -258,7 +312,7 @@ mod tests {
     fn flows_name_known_pods_and_protocol_details() {
         let event = decode(&event_bytes()).unwrap();
         let pods = HashMap::from([(
-            Ipv4Addr::new(10, 244, 1, 5),
+            IpAddr::from([10, 244, 1, 5]),
             PodName {
                 namespace: "ns".into(),
                 name: "client".into(),
