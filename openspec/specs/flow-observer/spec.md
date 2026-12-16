@@ -10,12 +10,12 @@ packet, and with policy off pod networking never depends on it.
 
 ### Requirement: Flows on pod interfaces
 
-Every agent SHALL observe IPv4 traffic on both hooks of the host side of every pod's veth,
-including pods started after it, and SHALL report the first packet of each flow in each
-direction and every TCP SYN, FIN or RST not yet reported for that flow, with the node, the
-direction seen from the pod, addresses, ports, protocol, packets and bytes so far, and the
-verdict: `forwarded`, or `dropped` when NetworkPolicy refused it. Observing SHALL never
-change or drop a packet.
+Every agent SHALL observe IPv4 and IPv6 traffic on both hooks of the host side of every
+pod's veth, including pods started after it, and SHALL report the first packet of each flow
+in each direction and every TCP SYN, FIN or RST not yet reported for that flow, with the
+node, the direction seen from the pod, addresses, ports, protocol, packets and bytes so far,
+and the verdict: `forwarded`, or `dropped` when NetworkPolicy refused it. Observing SHALL
+never change or drop a packet.
 
 #### Scenario: A connection between pods on different nodes is observed on both nodes
 
@@ -39,6 +39,13 @@ change or drop a packet.
 - **WHEN** a policy refuses client-a's connection to server-a
 - **THEN** `plexus observe --verdict dropped` shows the SYN as dropped ingress on server-a's
   node
+
+#### Scenario: IPv6 connections are observed on both nodes
+
+- **WHEN** client-a connects to server-b's port 8080 over IPv6 in the dual-stack cluster,
+  and a policy then refuses its IPv6 connection to server-a
+- **THEN** `plexus observe` shows the SYN as egress on client-a's node and as ingress on
+  server-b's node with both pods' names, and the SYN to server-a as dropped ingress
 
 ### Requirement: Observation follows the agent
 
@@ -71,9 +78,9 @@ pods, report the reason to flow requests and set its observer metric to 0.
 
 ### Requirement: Headers the observer reads
 
-The programs SHALL read untagged Ethernet frames carrying IPv4. They SHALL skip a frame that
-still carries an 802.1Q or 802.1ad tag when it reaches them, and a TCP segment whose data
-offset gives a header shorter than 20 bytes, without reporting either.
+The programs SHALL read untagged Ethernet frames carrying IPv4 or IPv6. They SHALL skip a
+frame that still carries an 802.1Q or 802.1ad tag when it reaches them, and a TCP segment
+whose data offset gives a header shorter than 20 bytes, without reporting either.
 
 #### Scenario: A TCP header shorter than 20 bytes is not reported
 
@@ -84,6 +91,12 @@ offset gives a header shorter than 20 bytes, without reporting either.
 
 - **WHEN** a TCP SYN behind an 802.1Q tag reaches a pod interface
 - **THEN** `plexus observe` shows nothing for it
+
+#### Scenario: Kernel events of both families decode
+
+- **WHEN** 64-byte flow events carrying an IPv4 and an IPv6 flow are decoded, and records of
+  the wrong size, family or values
+- **THEN** both give their addresses, ports, counts and verdicts, and the others are ignored
 
 ### Requirement: Stalled flow clients are disconnected
 
